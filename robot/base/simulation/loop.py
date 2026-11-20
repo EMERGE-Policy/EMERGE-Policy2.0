@@ -4,9 +4,11 @@ The simulation goes round one cycle:
 
     snapshot -> nodes decide and send actions -> execute them, tick by tick -> all ended -> snapshot -> ...
 
-**Bodies.** The driver's manifest says which body owns which arm and camera; the simulation checks it against
-the driver at start and refuses to run when they differ. Every body has a folder of its own, with its own
-action.json, snapshots and description. There is still one clock: the bodies share one world, stepped together.
+**Bodies.** The driver's manifest says which body owns which arm and camera and may send which action types;
+the simulation checks it against the driver at start and refuses to run when they differ. Every body has a
+folder of its own, with its own action.json and snapshots, and its body.json: what the body is, written once
+at start from the manifest and the driver's words for each arm, camera and action type. There is still one
+clock: the bodies share one world, stepped together.
 
 **Starting an execution.** While the world stands still, the simulation waits until every held arm of every
 body has an action (a held arm without one belongs to a node still deciding on the snapshot), then starts them
@@ -27,8 +29,9 @@ manifest, in case a file was written without a client: an arm the body does not 
 it may not send fails. Poses in an action are the body's frame; they are turned into the world's before the
 driver sees them. A result is written to the body that asked, with other bodies' arm names taken out.
 
-Between ticks the simulation carries out a front end's command (command.json), and after every tick it
-saves the scene over `robot/scene`, from which a simulation started again carries on.
+**Scenes.** The driver starts in the scene its config names. After every tick the simulation saves the
+scene over `robot/scene`, from which a simulation started again carries on. Starting over is not done here:
+a front end stops the simulation, drops the saved scene and starts it again (`frontend.launch`).
 
 **Writing files.** What only the disk needs (encoding images, JSON, saving the scene) is done by one writer
 thread (`writer.Writer`), so the clock does not wait for it. The simulation thread takes the snapshot or the
@@ -46,7 +49,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 import signal
 import time
 from collections.abc import Callable, Iterator
@@ -56,16 +58,11 @@ from pathlib import Path
 import numpy as np
 
 from robot.base.config import Config
-from robot.base.errors import RobotError
 from robot.base.protocol import snapshots
-from robot.base.protocol.actions import Action, ActionFile, Arm
-from robot.base.protocol.commands import RESET, Command
-from robot.base.protocol.fileio import write_json, write_text
+from robot.base.protocol.actions import Action, ActionFile, Arm, Status
+from robot.base.protocol.fileio import write_json
 from robot.base.protocol.frames import pose_to_world
-from robot.base.protocol.lifecycle import Request, Status
-from robot.base.protocol.paths import (
-    body_dir, body_path, description_path, history_path, manifest_path, robot_dir, scene_path,
-)
+from robot.base.protocol.paths import body_dir, body_path, history_path, robot_dir, scene_path
 from robot.base.simulation.capture import cut, take
 from robot.base.simulation.driver import RobotDriver
 from robot.base.simulation.writer import Writer
@@ -73,19 +70,17 @@ from robot.base.simulation.writer import Writer
 logger = logging.getLogger(__name__)
 
 
-def run_simulation(
-    driver: RobotDriver, session_dir: Path | str, first_scene: Path | str, *, config: Config | None = None
-) -> None:
+def run_simulation(driver: RobotDriver, session_dir: Path | str, *, config: Config | None = None) -> None:
     """Start the simulator, serve the conversation in `session_dir` until it is finished, then close it.
 
-    The world starts from `robot/scene`; when the conversation has none yet, it is first copied from
-    `first_scene`, which the reset command also goes back to. Returns once `driver.is_finished()` is
-    true; a driver error or a KeyboardInterrupt ends it too, and propagates. Actions and a command that
-    have not ended by then are failed. `config` (the defaults when not given) holds the knobs.
+    The driver starts in the scene its config names; when the conversation has a saved scene (`robot/scene`),
+    it is brought back over that, so a simulation started again carries on. Returns once
+    `driver.is_finished()` is true; a driver error or a KeyboardInterrupt ends it too, and propagates.
+    Actions that have not ended by then are failed. `config` (the defaults when not given) holds the knobs.
     """
     config = config or Config.read()
     # Absolute from here on: a driver may change the working directory when it starts.
-    session_dir, first_scene = Path(session_dir).resolve(), Path(first_scene).resolve()
+    session_dir = Path(session_dir).resolve()
     folder = robot_dir(session_dir)
     simulation: _Simulation | None = None
     try:
@@ -93,11 +88,12 @@ def run_simulation(
         driver.start()
         _take_back_sigint()
         folder.mkdir(parents=True, exist_ok=True)
-        if not scene_path(folder).exists():
-            shutil.copyfile(first_scene, scene_path(folder))
-            logger.info("first scene of %s: copied from %s", session_dir, first_scene)
-        driver.load_scene(scene_path(folder))
-        simulation = _Simulation(driver, session_dir, first_scene, config)
+        if scene_path(folder).exists():
+            driver.load_scene(scene_path(folder))
+            logger.info("carrying on from the saved scene %s", scene_path(folder))
+        else:
+            logger.info("starting from the scene the driver's config names")
+        simulation = _Simulation(driver, session_dir, config)
         simulation.run()
     except BaseException as e:
         if not isinstance(e, KeyboardInterrupt):
@@ -105,15 +101,12 @@ def run_simulation(
         raise
     finally:
         if simulation is not None:
-            # Let the writer finish what it was given, then fail what has not ended, the actions and the
-            # command, so a node waiting on one sees it end.
+            # Let the writer finish what it was given, then fail the actions that have not ended, so a node
+            # waiting on one sees it end.
             simulation.writer.close()
             with simulation.edit_all() as files:
                 for arm, action in _unfinished(files).items():
                     simulation._finish(arm, action, "Failed: simulation stopped.")
-            with Command.edit(folder) as command:
-                if command.unfinished:
-                    simulation._end(command, "Failed: simulation stopped.")
         # Logged before closing: closing may end the whole process (Isaac Sim's does).
         logger.info("closing the simulator")
         driver.close()
@@ -143,21 +136,25 @@ def _unfinished(files: dict[str, ActionFile], status: Status | None = None) -> d
 class _Simulation:
     """The clock of one conversation, and what moves it on."""
 
-    def __init__(self, driver: RobotDriver, session_dir: Path, first_scene: Path, config: Config) -> None:
+    def __init__(self, driver: RobotDriver, session_dir: Path, config: Config) -> None:
         self.driver = driver
         self.session_dir = session_dir
         self.folder = robot_dir(session_dir)
-        self.first_scene = first_scene
         self.config = config
         self.manifest = driver.manifest()
-        self.manifest.check(driver.arm_names(), driver.camera_names())
+        arms, cameras, self.action_types = driver.arms(), driver.cameras(), driver.actions()
+        self.manifest.check(arms, cameras, self.action_types)
+        # The action types each body may send, as its body.json lists them: the manifest's choice, else all of the
+        # driver's. No other reaches the driver.
+        self.allowed = {body.name: tuple(self.action_types if body.allowed_actions is None else body.allowed_actions)
+                        for body in self.manifest.bodies.values()}
         self.folders = {name: body_dir(self.folder, name) for name in self.manifest.bodies}
         self.tick = snapshots.next_tick(self.folder)
         # The tick of the latest snapshot published: one stop gets one snapshot.
         self.published: int | None = None
         # The run being served; None until one shows up.
         self.run_id: str | None = None
-        # When each running action or command started (time.monotonic()), for its duration.
+        # When each running action started (time.monotonic()), for its duration.
         self.started: dict[str, float] = {}
         # Each arm's unfinished action as last seen, by arm: one that is gone the next time was replaced
         # (by another run's node) and ends in history.jsonl all the same.
@@ -165,18 +162,14 @@ class _Simulation:
         # Writes snapshots and scenes while the clock goes on.
         self.writer = Writer()
 
-        # Say who owns what, close what the last start left open, and publish the first snapshots.
-        write_json(manifest_path(self.folder), {
-            "bodies": {body.name: {"arms": list(body.arms), "cameras": list(body.cameras)}
-                       for body in self.manifest.bodies.values()},
-        })
+        # Say what each body is, close what the last start left open, and publish the first snapshots. A body's
+        # body.json holds its own share of the robot only, each part in the driver's words.
         for body in self.manifest.bodies.values():
-            folder = self.folders[body.name]
-            write_text(description_path(folder), driver.describe(body.name))
-            write_json(body_path(folder), {
-                "arms": list(body.arms),
-                "cameras": list(body.cameras),
-                "allowed_actions": None if body.allowed_actions is None else list(body.allowed_actions),
+            write_json(body_path(self.folders[body.name]), {
+                "base_pose": None if body.base_pose is None else list(body.base_pose),
+                "arms": {arm: arms[arm] for arm in body.arms},
+                "cameras": {camera: cameras[camera] for camera in body.cameras},
+                "actions": {name: self.action_types[name].text for name in self.allowed[body.name]},
             })
         with self.edit_all() as files:
             # Each body's arms, in the manifest's order; each arm's current action stays. Holders belonged to
@@ -187,9 +180,6 @@ class _Simulation:
                                     for arm in self.manifest.body(name).arms}
             for arm, action in _unfinished(files).items():
                 self._finish(arm, action, "Failed: simulation restarted.")
-        with Command.edit(self.folder) as command:
-            if command.unfinished:
-                self._end(command, "Failed: simulation restarted.")
         self._publish_snapshot()
         logger.info("simulation running for %s at tick %d: bodies %s, arms %s, cameras %s",
                     session_dir, self.tick, list(self.manifest.bodies), self.manifest.arms, self.manifest.cameras)
@@ -206,8 +196,6 @@ class _Simulation:
             # it, are written. In steps, so Ctrl+C is not held up.
             while not self.writer.quiet.wait(0.1):
                 pass
-            if self._serve_command():
-                continue
             if not self._step():
                 time.sleep(self.config.poll_interval)
 
@@ -230,14 +218,15 @@ class _Simulation:
                 actions = {} if deciding else pending
             for action in actions.values():
                 if action.status == Status.PENDING:
-                    self._start(action)
+                    action.start()
+                    self.started[action.id] = time.monotonic()
             execution = {}
             for arm, action in actions.items():
                 # Poses come in the body's frame; the driver works in the world's. Anything that is not a pose
                 # stays as sent: the driver refuses it in its own words.
                 parameters = dict(action.parameters)
                 base = self.manifest.body_of_arm(arm).base_pose
-                for key in self.driver.pose_parameters().get(action.action_type, ()):
+                for key in self.action_types[action.action_type].poses:
                     try:
                         pose = np.asarray(parameters.get(key), dtype=float)
                     except (TypeError, ValueError):
@@ -325,43 +314,11 @@ class _Simulation:
                 logger.warning("%s lists arm %r, which body %r does not own: dropped", name, arm, name)
                 del action_file.arms[arm]
             for arm, action in action_file.unfinished(Status.PENDING).items():
-                if body.allowed_actions is not None and action.action_type not in body.allowed_actions:
+                if action.action_type not in self.allowed[name]:
                     logger.warning("body %r sent %r, which it may not: failed", name, action.action_type)
                     self._finish(arm, action, f"Failed: body {name!r} may not send {action.action_type!r}.")
 
-    # -- commands ---------------------------------------------------------------------
-
-    def _serve_command(self) -> bool:
-        """Carry out the pending command, if there is one. Returns whether one was carried out."""
-        with Command.edit(self.folder) as command:
-            if command.status != Status.PENDING:
-                return False
-            self._start(command)
-            command_id, op = command.id, command.op
-        logger.info("command %s: %s", command_id, op)
-        try:
-            if op != RESET:
-                raise RobotError(f"unknown command {op!r}")
-            self.driver.load_scene(self.first_scene)
-        except Exception as e:
-            logger.warning("command %s failed: %s: %s", command_id, type(e).__name__, e)
-            result = f"Error: {type(e).__name__}: {e}"
-        else:
-            # A changed scene is a new moment: publish it, then end the actions meant for the old one.
-            self.tick += 1
-            self._publish_snapshot()
-            self.writer.flush()
-            with self.edit_all() as files:
-                for arm, action in _unfinished(files).items():
-                    self._finish(arm, action, "Failed: scene changed.")
-            self._save_scene()
-            result = "Scene reset."
-        with Command.edit(self.folder) as command:
-            if command.id == command_id:
-                self._end(command, result)
-        return True
-
-    # -- what every tick, start and ending goes through ---------------------------------
+    # -- what every tick and every ending goes through ----------------------------------
 
     def _publish_snapshot(self, then: Callable[[], None] | None = None) -> None:
         """Take this tick's snapshot now and hand it to the writer; `then` runs once its files are in place."""
@@ -384,20 +341,13 @@ class _Simulation:
             logger.exception("saving the scene at tick %d failed; robot/scene keeps the previous one", self.tick)
             temporary.unlink(missing_ok=True)
 
-    def _start(self, request: Request) -> None:
-        request.start()
-        self.started[request.id] = time.monotonic()
-
     def _finish(self, arm: str, action: Action, result: str) -> None:
         """End `arm`'s `action` with `result`, and add it to its body's history.jsonl: every action that ends
         goes through here, once."""
-        self._end(action, result)
+        started = self.started.pop(action.id, None)
+        action.end(result, None if started is None else round((time.monotonic() - started) * 1000))
         self.seen.pop(arm, None)
         # Only this process adds to history.jsonl, and only adds lines: no lock.
         history = history_path(self.folders[self.manifest.body_of_arm(arm).name])
         with history.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({"arm": arm, **action.to_json()}, ensure_ascii=False) + "\n")
-
-    def _end(self, request: Request, result: str) -> None:
-        started = self.started.pop(request.id, None)
-        request.end(result, None if started is None else round((time.monotonic() - started) * 1000))

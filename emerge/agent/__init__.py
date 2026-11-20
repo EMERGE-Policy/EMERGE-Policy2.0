@@ -5,15 +5,18 @@ from emerge.agent.context import ContextBuilder, Compactor, RequestBuilder, call
 from emerge.agent.loop import AgentLoop, FinishReason, TurnResult
 from emerge.agent.messages import History, HistoryListener, Turn
 from emerge.agent.middleware import AgentMiddleware, CompactionMiddleware, MiddlewareChain
+from emerge.agent.permissions import PERMISSION_MODES, Approval, ApprovalRequest, Approver, Decision, PermissionMode
 from emerge.agent.skills import Skill, SkillStore
 from emerge.agent.state import RunContext, RunLimits
 from emerge.agent.tool import Tool, ToolResult, Toolset, error_result, tool
 
 if TYPE_CHECKING:
     from emerge.agent.agent import (
+        AGENT_APPROVAL,
         AGENT_CONTROL,
         AGENT_FORK,
         AGENT_INBOX,
+        AGENT_PERMISSIONS,
         AGENT_TURN,
         MainAgent,
         PromptCacheKey,
@@ -28,9 +31,11 @@ if TYPE_CHECKING:
 # agent nodes and must not, so the main agent's names load only when first used.
 _MAIN_AGENT = {
     "emerge.agent.agent": (
+        "AGENT_APPROVAL",
         "AGENT_CONTROL",
         "AGENT_FORK",
         "AGENT_INBOX",
+        "AGENT_PERMISSIONS",
         "AGENT_TURN",
         "MainAgent",
         "PromptCacheKey",
@@ -54,18 +59,25 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "AGENT_APPROVAL",
     "AGENT_CONTROL",
     "AGENT_FORK",
     "AGENT_INBOX",
+    "AGENT_PERMISSIONS",
     "AGENT_TURN",
+    "PERMISSION_MODES",
     "AgentLoop",
     "AgentMiddleware",
+    "Approval",
+    "ApprovalRequest",
+    "Approver",
     "CompactionMiddleware",
     "Compactor",
     "ContextBuilder",
     "ControlAction",
     "ControlResult",
     "Controller",
+    "Decision",
     "FinishReason",
     "History",
     "HistoryListener",
@@ -77,6 +89,7 @@ __all__ = [
     "MemoryResult",
     "MemoryStore",
     "MiddlewareChain",
+    "PermissionMode",
     "PromptCacheKey",
     "RequestBuilder",
     "RunContext",

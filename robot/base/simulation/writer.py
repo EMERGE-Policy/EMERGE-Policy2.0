@@ -42,10 +42,6 @@ class Writer:
             self.quiet.clear()
         self._jobs.put([write] if then is None else [write, then])
 
-    def flush(self) -> None:
-        """Wait until every snapshot handed over so far is written."""
-        self._jobs.join()
-
     def close(self) -> None:
         """Write what is left, then stop the thread. Safe twice."""
         if self._thread.is_alive():
@@ -63,4 +59,3 @@ class Writer:
                 self._waiting -= 1
                 if self._waiting == 0:
                     self.quiet.set()
-            self._jobs.task_done()

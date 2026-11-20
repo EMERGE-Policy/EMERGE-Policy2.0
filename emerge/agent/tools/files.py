@@ -14,18 +14,15 @@ After symlinks are followed a path must still be inside that folder, so the work
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
+from emerge.agent.state import RunContext
 from emerge.agent.tool import Tool, ToolResult, tool
 from emerge.agent.tools import ToolContext
 from emerge.exceptions import ToolError
-from emerge.models.types import ToolCall
 
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 DEFAULT_LIMIT = 2000
 MAX_LINE = 2000
-# Tools here that can write a graph file, which the stale-call check covers.
-WRITING_TOOLS = frozenset({"edit_file", "write_file"})
 
 
 def resolve_path(session_dir: Path, path: str) -> Path:
@@ -42,121 +39,119 @@ def resolve_path(session_dir: Path, path: str) -> Path:
     return resolved
 
 
-def is_graph_file(session_dir: Path, path: Any) -> bool:
-    """Whether `path` is a run's graph file, `runs/<run_id>/graph.json`."""
-    if not isinstance(path, str):
-        return False
-    root = session_dir.resolve()
-    candidate = Path(path).expanduser()
-    resolved = (candidate if candidate.is_absolute() else root / candidate).resolve()
-    if not resolved.is_relative_to(root):
-        return False
-    parts = resolved.relative_to(root).parts
-    return len(parts) == 3 and parts[0] == "runs" and parts[2] == "graph.json"
+@tool
+def read_file(ctx: RunContext[ToolContext], path: str, offset: int | None = None, limit: int | None = None) -> ToolResult:
+    """Read a file of this conversation's folder: a text file comes back with line numbers, an image
+    as the image itself, so you see it.
+
+    Use it for the graph file before editing it, node code you generated, MEMORY.md, what nodes
+    produced, and any image a message, a node or a memory entry points to. The line numbers are only
+    for reading: they are not part of the file, so never copy them into edit_file's old_text. A long
+    file comes back 2000 lines at a time; read the rest with offset and limit.
+
+    Args:
+        path: The file, relative to this conversation's folder (e.g. runs/<run_id>/graph.json) or
+            absolute inside it. Nothing outside the folder can be read, and .emerge/ (the runtime's
+            database) is off limits.
+        offset: The first line to show, counting from 1; leave out to start at the top.
+        limit: How many lines to show; 2000 when left out.
+    """
+    root = ctx.deps.session_dir
+    target = resolve_path(root, path)
+    if not target.is_file():
+        raise ToolError(f"{path} does not exist" if not target.exists() else f"{path} is a directory")
+    if target.suffix.lower() in IMAGE_SUFFIXES:
+        return ToolResult(content=f"Image: {_shown(root, target)}", images=[_shown(root, target)])
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except UnicodeDecodeError:
+        raise ToolError(f"{path} is not a text file") from None
+    if not lines:
+        return ToolResult(content=f"{_shown(root, target)} is empty")
+    start = max(1, offset or 1)
+    if start > len(lines):
+        raise ToolError(f"{path} has {len(lines)} lines; offset {start} is past the end")
+    count = limit if limit is not None and limit > 0 else DEFAULT_LIMIT
+    chosen = lines[start - 1 : start - 1 + count]
+    body = "\n".join(
+        f"{number:6d}\t{line if len(line) <= MAX_LINE else line[:MAX_LINE] + ' ...(line cut)'}"
+        for number, line in enumerate(chosen, start=start)
+    )
+    end = start + len(chosen) - 1
+    more = f"; {len(lines) - end} more after line {end}" if end < len(lines) else ""
+    return ToolResult(content=f"{_shown(root, target)}, lines {start}-{end} of {len(lines)}{more}:\n{body}")
 
 
-def writes_graph_file(session_dir: Path, call: ToolCall) -> bool:
-    return call.name in WRITING_TOOLS and is_graph_file(session_dir, call.arguments.get("path"))
+@tool
+def edit_file(ctx: RunContext[ToolContext], path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
+    """Replace exact text in a file of this conversation's folder.
 
+    Read the file first, and again after anything may have rewritten it: every successful
+    commit_graph rewrites the graph file at the new version. old_text must appear in the file exactly
+    once, character for character, whitespace included and without the line numbers read_file shows;
+    when it appears several times, take in more of the surrounding text, or set replace_all.
 
-def make_tools(ctx: ToolContext) -> list[Tool]:
-    root = ctx.session_dir
+    An edit changes nothing by itself: the graph file takes effect with commit_graph, node code with
+    register_node_code. The result says what is still needed.
 
-    def resolve(path: str) -> Path:
-        return resolve_path(root, path)
-
-    def shown(path: Path) -> str:
-        return path.relative_to(root.resolve()).as_posix()
-
-    @tool
-    def read_file(path: str, offset: int | None = None, limit: int | None = None) -> ToolResult:
-        """Read a file. Text comes back with line numbers; an image comes back as the image.
-
-        Line numbers are only for reading: they are not part of the file, so never put them into
-        edit_file's old_text. Read long files in parts with offset and limit.
-
-        Args:
-            path: Relative to this conversation's folder, e.g. runs/<run_id>/graph.json.
-            offset: First line to show, counting from 1.
-            limit: How many lines to show (2000 when left out).
-        """
-        target = resolve(path)
-        if not target.is_file():
-            raise ToolError(f"{path} does not exist" if not target.exists() else f"{path} is a directory")
-        if target.suffix.lower() in IMAGE_SUFFIXES:
-            return ToolResult(content=f"Image: {shown(target)}", images=[shown(target)])
-        try:
-            lines = target.read_text(encoding="utf-8").splitlines()
-        except UnicodeDecodeError:
-            raise ToolError(f"{path} is not a text file") from None
-        if not lines:
-            return ToolResult(content=f"{shown(target)} is empty")
-        start = max(1, offset or 1)
-        if start > len(lines):
-            raise ToolError(f"{path} has {len(lines)} lines; offset {start} is past the end")
-        count = limit if limit is not None and limit > 0 else DEFAULT_LIMIT
-        chosen = lines[start - 1 : start - 1 + count]
-        body = "\n".join(
-            f"{number:6d}\t{line if len(line) <= MAX_LINE else line[:MAX_LINE] + ' ...(line cut)'}"
-            for number, line in enumerate(chosen, start=start)
+    Args:
+        path: The file, relative to this conversation's folder or absolute inside it; .emerge/ is off
+            limits. The file must exist: write_file creates files.
+        old_text: The text to replace, copied exactly from the file.
+        new_text: The text that replaces it.
+        replace_all: Replace every occurrence of old_text instead of requiring exactly one.
+    """
+    root = ctx.deps.session_dir
+    target = resolve_path(root, path)
+    if not target.is_file():
+        raise ToolError(f"{path} does not exist; write_file creates a file")
+    if not old_text:
+        raise ToolError("old_text is empty; use write_file to write a whole file")
+    if old_text == new_text:
+        raise ToolError("old_text and new_text are the same; nothing would change")
+    text = target.read_text(encoding="utf-8")
+    found = text.count(old_text)
+    if found == 0:
+        raise ToolError(f"old_text does not appear in {path}; read the file again and copy the text exactly")
+    if found > 1 and not replace_all:
+        raise ToolError(
+            f"old_text appears {found} times in {path}; include more surrounding text to make it unique, "
+            "or set replace_all"
         )
-        end = start + len(chosen) - 1
-        more = f"; {len(lines) - end} more after line {end}" if end < len(lines) else ""
-        return ToolResult(content=f"{shown(target)}, lines {start}-{end} of {len(lines)}{more}:\n{body}")
+    target.write_text(text.replace(old_text, new_text), encoding="utf-8")
+    return f"Edited {_shown(root, target)}: replaced {found if replace_all else 1} occurrence(s). {_effect(target, root)}"
 
-    @tool
-    def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
-        """Replace exact text in a file.
 
-        old_text must appear in the file exactly once, character for character (whitespace included,
-        no line numbers); with replace_all every occurrence is replaced. Read the file first: after a
-        commit the graph file is rewritten and what you read before may be out of date.
+@tool
+def write_file(ctx: RunContext[ToolContext], path: str, content: str) -> str:
+    """Write a whole file of this conversation's folder, creating it and its folders, or replacing
+    everything it held.
 
-        Args:
-            path: Relative to this conversation's folder.
-            old_text: The text to replace, copied from the file.
-            new_text: What replaces it.
-            replace_all: Replace every occurrence instead of requiring exactly one.
-        """
-        target = resolve(path)
-        if not target.is_file():
-            raise ToolError(f"{path} does not exist; write_file creates a file")
-        if not old_text:
-            raise ToolError("old_text is empty; use write_file to write a whole file")
-        if old_text == new_text:
-            raise ToolError("old_text and new_text are the same; nothing would change")
-        text = target.read_text(encoding="utf-8")
-        found = text.count(old_text)
-        if found == 0:
-            raise ToolError(f"old_text does not appear in {path}; read the file again and copy the text exactly")
-        if found > 1 and not replace_all:
-            raise ToolError(
-                f"old_text appears {found} times in {path}; include more surrounding text to make it unique, "
-                "or set replace_all"
-            )
-        target.write_text(text.replace(old_text, new_text), encoding="utf-8")
-        return f"Edited {shown(target)}: replaced {found if replace_all else 1} occurrence(s). {_effect(target, root)}"
+    Prefer edit_file for a small change to an existing file. Like an edit, writing changes nothing by
+    itself: the graph file takes effect with commit_graph, node code with register_node_code.
 
-    @tool
-    def write_file(path: str, content: str) -> str:
-        """Write a whole file, creating it (and its folders) or replacing what it held.
+    Args:
+        path: The file, relative to this conversation's folder or absolute inside it; .emerge/ is off
+            limits.
+        content: The complete new content of the file.
+    """
+    root = ctx.deps.session_dir
+    target = resolve_path(root, path)
+    if target.is_dir():
+        raise ToolError(f"{path} is a directory")
+    existed = target.exists()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    verb = "Replaced" if existed else "Created"
+    return f"{verb} {_shown(root, target)} ({len(content.splitlines())} lines). {_effect(target, root)}"
 
-        Prefer edit_file for small changes to an existing file.
 
-        Args:
-            path: Relative to this conversation's folder.
-            content: The complete new content.
-        """
-        target = resolve(path)
-        if target.is_dir():
-            raise ToolError(f"{path} is a directory")
-        existed = target.exists()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        verb = "Replaced" if existed else "Created"
-        return f"{verb} {shown(target)} ({len(content.splitlines())} lines). {_effect(target, root)}"
+TOOLS: list[Tool] = [read_file, edit_file, write_file]
 
-    return [read_file, edit_file, write_file]
+
+def _shown(root: Path, path: Path) -> str:
+    """`path` as the model writes it: relative to the conversation's folder."""
+    return path.relative_to(root.resolve()).as_posix()
 
 
 def _effect(target: Path, root: Path) -> str:

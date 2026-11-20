@@ -7,9 +7,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from emerge.agent.memory import MemoryImage
+from emerge.agent.state import RunContext
 from emerge.agent.tool import Tool, tool
 from emerge.agent.tools import ToolContext
 from emerge.agent.tools.files import IMAGE_SUFFIXES, resolve_path
@@ -19,59 +20,63 @@ from emerge.exceptions import ToolError
 class ImageToKeep(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    # An image file in the conversation's folder, or a reference directory holding exactly one image.
-    path: str
-    # One line saying what the image shows.
-    description: str
+    path: str = Field(
+        description="An image file in this conversation's folder, or a node's reference directory "
+        "(runs/<run>/nodes/<node>/<instance>/<port>/<key>/) holding exactly one image."
+    )
+    description: str = Field(description="One line saying what the image shows.")
 
 
-def make_tools(ctx: ToolContext) -> list[Tool]:
-    memory = ctx.memory
+@tool
+async def write_memory(ctx: RunContext[ToolContext], text: str, images: list[ImageToKeep] | None = None) -> str:
+    """Keep something in this conversation's memory, as one entry of its MEMORY.md, optionally with
+    images.
 
-    @tool
-    async def write_memory(text: str, images: list[ImageToKeep] | None = None) -> str:
-        """Keep something in memory as one entry of MEMORY.md, optionally with images.
+    Keep what will matter later and is not already in the conversation's files: a preference or
+    correction from the user, a fact about the environment or a node type that took effort to find
+    out, a lesson from a failure. Images are copied into memory, so they stay as they were when the
+    original changes. To correct or remove an entry, edit memory/MEMORY.md with edit_file: searches
+    see the change at once, the memory in your instructions after the next compaction.
 
-        Images are copied into the memory's asset folder, so later changes to the original file do
-        not change what memory shows.
-
-        Args:
-            text: The entry: one fact, preference or lesson, written so it makes sense on its own later.
-            images: Images to keep with it: the path of an image file, or a node's reference
-                directory (runs/<run>/nodes/<node>/<instance>/<port>/<key>/) holding one image, each
-                with a one-line description.
-        """
-        if not text.strip():
-            raise ToolError("the entry is empty")
-        kept = [MemoryImage(_image_file(ctx, image.path), image.description.strip(), image.path) for image in images or ()]
-        block = await memory.write(text, kept)
-        return f"Written to {ctx.relative(memory.path)}:\n{block}"
-
-    @tool
-    async def search_memory(query: str, limit: int = 10) -> str:
-        """Search memory by keywords (words or Chinese text).
-
-        Returns matching entries, best first, with the paths of the images they keep; open an image
-        with read_file when you need to see it.
-
-        Args:
-            query: Keywords; every one must appear in an entry.
-            limit: The most entries to return.
-        """
-        results = await memory.search(query, limit=max(1, limit))
-        if not results:
-            return f"No memory entry matches {query!r}."
-        lines = []
-        for result in results:
-            lines.append(result.text)
-            lines += [f"    image {asset.path}: {asset.description}" for asset in result.images]
-        return "\n".join(lines)
-
-    return [write_memory, search_memory]
+    Args:
+        text: The entry: one fact, preference or lesson, written so it makes sense on its own later.
+        images: Images to keep with the entry.
+    """
+    if not text.strip():
+        raise ToolError("the entry is empty")
+    deps = ctx.deps
+    kept = [MemoryImage(_image_file(deps.session_dir, image.path), image.description.strip(), image.path) for image in images or ()]
+    block = await deps.memory.write(text, kept)
+    return f"Written to {deps.relative(deps.memory.path)}:\n{block}"
 
 
-def _image_file(ctx: ToolContext, path: str) -> Path:
-    target = resolve_path(ctx.session_dir, path)
+@tool
+async def search_memory(ctx: RunContext[ToolContext], query: str, limit: int = 10) -> str:
+    """Search this conversation's memory by keywords (words or Chinese text), when earlier knowledge
+    may help and the memory in your instructions does not show it.
+
+    Returns the matching entries, best first, with the paths of the images they keep; open an image
+    with read_file to see it.
+
+    Args:
+        query: Keywords; every one must appear in an entry.
+        limit: The most entries to return.
+    """
+    results = await ctx.deps.memory.search(query, limit=max(1, limit))
+    if not results:
+        return f"No memory entry matches {query!r}."
+    lines = []
+    for result in results:
+        lines.append(result.text)
+        lines += [f"    image {asset.path}: {asset.description}" for asset in result.images]
+    return "\n".join(lines)
+
+
+TOOLS: list[Tool] = [write_memory, search_memory]
+
+
+def _image_file(session_dir: Path, path: str) -> Path:
+    target = resolve_path(session_dir, path)
     if target.is_dir():
         images = sorted(p for p in target.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)
         if len(images) != 1:

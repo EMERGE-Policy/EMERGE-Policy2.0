@@ -16,7 +16,7 @@ run paused before leaving is the same case. Everything needed is stored when it 
 - the system text the session sends, replaced only when compaction rebuilds it.
 
 `Session.close()`: the main agent finishes as `AgentLoop.close_turn()` describes (a reply still
-streaming is dropped, a running tool finishes, calls not run get "not executed: session closed"),
+streaming is dropped, a running tool finishes, calls not run get `loop.NOT_EXECUTED_CLOSED`),
 node questions being answered on the side are cancelled, every run of the session still open is
 closed (`RuntimeService.close_run`), and the queued writes are written. The session stays
 `turn_open` if a turn was in progress, `idle` otherwise.
@@ -34,7 +34,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -75,6 +75,8 @@ class Session:
         self.record = record
         self.history = history
         self.status: SessionStatus = record.status
+        # The record's free-form part, kept current here: written whole when any of it changes.
+        self.metadata: dict[str, Any] = dict(record.metadata)
         # The run graph and execution tools act on; one at a time (Storage.create_run sets it).
         self.current_run_id = record.current_run_id
         self.agent: MainAgent | None = None
@@ -173,6 +175,16 @@ class Session:
 
     def set_usage(self, usage: Usage) -> None:
         self._queue(partial(self.storage.update_session, usage=usage))
+
+    @property
+    def permissions(self) -> dict[str, Any]:
+        """The permission mode and the tools allowed for the rest of the conversation, as last kept:
+        {"mode", "allowed"}; empty while the conversation has the workspace's default."""
+        return dict(self.metadata.get("permissions", {}))
+
+    def set_permissions(self, mode: str, allowed: Iterable[str]) -> None:
+        self.metadata["permissions"] = {"mode": mode, "allowed": sorted(allowed)}
+        self._queue(partial(self.storage.update_session, metadata=dict(self.metadata)))
 
     def save_system(self, system: str) -> None:
         self._queue(partial(self.storage.set_system_snapshot, system))

@@ -6,15 +6,20 @@ as one turn, and sleeps again. It never blocks in a tool waiting for nodes; what
 reaches it as notifications (see inbox.py).
 
 - System text, built when the session starts and rebuilt only after compaction: prompts/system.md,
-  graph.md, tools.md, the workspace's AGENTS.md and USER.md, then prompts/memory.md followed by the
+  graph.md, the workspace's AGENTS.md and USER.md, then prompts/memory.md followed by the
   conversation's MEMORY.md. Edits to those files take effect at the next compaction or in a new
-  session.
+  session. What each tool does is not in it: every tool's definition says that itself (agent/tool.py).
 - Everything the agent reads and writes for the conversation (files, memory, runs) is inside the
   conversation's folder, `storage.session_dir`; only the settings come from the workspace.
 - Runtime info: the current run's summary and whether its graph file holds uncommitted edits,
   appended to the conversation whenever it changed (never put into the system text).
-- Middleware, outermost first: `TurnControl` (so a turn can be interrupted), `StaleCallGuard`,
-  `PromptCacheKey`, and compaction.
+- Middleware, outermost first: `TurnControl` (so a turn can be interrupted), `StaleCallGuard` (a call
+  the model decided on before the user's latest message or command does not run: the model decides
+  again, having read it), `Approval` (the permission modes of agent/permissions.py: in `ask`, a call
+  that needs approval waits for the user), `PromptCacheKey`, and compaction.
+- Tools are the plain functions of agent/tools/, each handed the turn's `RunContext`, whose `deps` is
+  this conversation's `ToolContext`. The interface asks the user through `approver`; without one, a
+  call that needs approval in the `ask` mode is denied.
 - A node's question (`ask_main_agent`) is answered on the side, like Claude Code's /btw: a request
   with the same prefix as the main conversation (system text, tool definitions, the messages done so
   far) plus the question, with tools turned off. It neither waits for nor interrupts the running
@@ -41,10 +46,11 @@ from emerge.agent.loop import AgentLoop, TurnResult
 from emerge.agent.memory import MemoryStore
 from emerge.agent.messages import History
 from emerge.agent.middleware import AgentMiddleware, CompactionMiddleware, MiddlewareChain, ModelHandler, ToolHandler
+from emerge.agent.permissions import Approval, Approver, PermissionMode
 from emerge.agent.skills import SkillStore
 from emerge.agent.state import RunContext, RunLimits
 from emerge.agent.tool import Tool, ToolResult, Toolset, error_result
-from emerge.agent.tools import ToolContext, catalog, execution, files, graph, memory
+from emerge.agent.tools import ToolContext, catalog, execution, files, graph, memory, robot
 from emerge.callbacks import CallbackView, EventEmitter
 from emerge.config import WorkspaceConfig
 from emerge.events import Event
@@ -77,10 +83,14 @@ AGENT_INBOX = "agent.inbox"
 AGENT_FORK = "agent.fork"
 # A control command was carried out: payload {action, node_id, done, text}.
 AGENT_CONTROL = "agent.control"
+# A call that needs approval: payload {phase: asked | answered | unasked, call_id, tool, text | decision}.
+AGENT_APPROVAL = "agent.approval"
+# The permission mode or the tools allowed for the rest of the conversation changed: payload {mode, allowed}.
+AGENT_PERMISSIONS = "agent.permissions"
 
 STALE_CALL = (
-    "not executed: the user said something new, or used the control channel, after this call was made. "
-    "Read the latest messages and decide again whether it is still wanted."
+    "not executed: the user said something new, or used the control channel, after you decided on this call. "
+    "Read the latest messages, then decide again whether it is still wanted."
 )
 
 REOPENED = (
@@ -91,24 +101,24 @@ REOPENED = (
 )
 REOPENED_TURN = (
     " This turn was in progress when the session closed. Everything it did before is above: do not "
-    "repeat it. A tool result 'not executed: session closed' means that call never ran; call it again "
-    "only if it is still needed."
+    "repeat it."
 )
 
 AgentStatus = Literal["detached", "sleeping", "working", "closing"]
 
 
 class StaleCallGuard(AgentMiddleware):
-    """Refuses graph and execution tool calls made before the user's latest message or command.
+    """Refuses every tool call the model decided on before the user's latest message or command.
 
-    Each tool call is stamped with the intent count of the request that produced it (what the model
-    had seen); if the count has moved by the time the call is about to run, a guarded call is
-    answered with a refusal instead of running.
+    LangGraph's "interrupt" way with a message that comes in while the agent works: what the model planned
+    without having read it does not run, and the model decides again with it. Each tool call is stamped with
+    the intent count of the request that produced it (what the model had seen); when the count has moved by
+    the time the call is about to run, the call is answered with a refusal instead of running. Every call
+    alike: no tool is singled out, so a new tool needs nothing here.
     """
 
-    def __init__(self, intent: Callable[[], int], guarded: Callable[[ToolCall], bool]) -> None:
+    def __init__(self, intent: Callable[[], int]) -> None:
         self.intent = intent
-        self.guarded = guarded
         self._stamps: dict[str, int] = {}
 
     async def wrap_model_call(self, ctx: RunContext, request: ModelRequest, handler: ModelHandler) -> ModelResponse:
@@ -120,7 +130,7 @@ class StaleCallGuard(AgentMiddleware):
 
     async def wrap_tool_call(self, ctx: RunContext, call: ToolCall, handler: ToolHandler) -> ToolResult:
         stamp = self._stamps.pop(call.id, None)
-        if stamp is not None and stamp != self.intent() and self.guarded(call):
+        if stamp is not None and stamp != self.intent():
             return error_result(call.name, STALE_CALL)
         return await handler(ctx, call)
 
@@ -205,8 +215,13 @@ class MainAgent:
         callbacks: EventEmitter | None = None,
         stream: bool = True,
         extra_tools: Iterable[Tool] = (),
+        approver: Approver | None = None,
     ) -> None:
-        """Without `client`, a client of the configured model is made, on `provider` when one is given."""
+        """Without `client`, a client of the configured model is made, on `provider` when one is given.
+
+        `approver` is how the interface asks the user to approve a call (agent/permissions.py); it may also
+        be set later, as the interface attaches.
+        """
         self.config = config
         # The conversation's folder, where its files, memory and runs live.
         self.session_dir = storage.session_dir
@@ -220,6 +235,7 @@ class MainAgent:
         self.client = client
         self.stream = stream
         self.extra_tools = tuple(extra_tools)
+        self.approver = approver
         self.session: Session | None = None
         self.inbox = Inbox()
         self.turns = TurnControl()
@@ -252,6 +268,17 @@ class MainAgent:
         pending = await session.add_pending(message)
         self.inbox.put_user(message, pending_seq=pending.seq)
         session.set_intent(self.inbox.intent)
+
+    @property
+    def permission_mode(self) -> PermissionMode:
+        """`ask` or `full` (agent/permissions.py): the conversation's, or the workspace's before one is open."""
+        return self.approval.mode if self.session is not None else self.config.agent.permission_mode
+
+    def set_permission_mode(self, mode: PermissionMode) -> None:
+        """Ask the user before calls that act on the real world, or run every call at once; kept with the
+        conversation. A call already waiting for the user stays waiting: the interface answers it."""
+        self._require_session()
+        self.approval.set_mode(mode)
 
     async def control(self, action: ControlAction, node_id: str | None = None) -> ControlResult:
         """Carry out an explicit command at once, without the model (see control.py)."""
@@ -302,7 +329,8 @@ class MainAgent:
         self.context = ContextBuilder(
             self._instructions(), runtime_info=self._runtime_info, system=session.record.system
         )
-        tools = ToolContext(
+        # What the tools work on: the deps of every turn's run context.
+        self.tool_context = ToolContext(
             session_dir=self.session_dir,
             config=self.config,
             storage=self.storage,
@@ -312,20 +340,32 @@ class MainAgent:
             memory=self.memory,
             skills=self.skills,
         )
+        use_skill = catalog.use_skill_tool(self.skills.list())
         self.tools = Toolset(
             [
-                *catalog.make_tools(tools),
-                *files.make_tools(tools),
-                *graph.make_tools(tools),
-                *execution.make_tools(tools),
-                *memory.make_tools(tools),
+                *catalog.TOOLS,
+                *([use_skill] if use_skill is not None else []),
+                *robot.TOOLS,
+                *files.TOOLS,
+                *graph.TOOLS,
+                *execution.TOOLS,
+                *memory.TOOLS,
                 *self.extra_tools,
             ]
         )
         self.history: History = session.history
         self.builder = RequestBuilder(self.context, self.history, self.tools.specs())
         self.turns = TurnControl()
-        guard = StaleCallGuard(lambda: self.inbox.intent, self._guarded)
+        guard = StaleCallGuard(lambda: self.inbox.intent)
+        kept = session.permissions
+        self.approval = Approval(
+            self.tools,
+            mode=kept.get("mode", self.config.agent.permission_mode),
+            allowed=kept.get("allowed", ()),
+            approver=lambda: self.approver,
+            on_change=self._permissions_changed,
+            on_event=lambda **payload: self._emit(AGENT_APPROVAL, **payload),
+        )
         compaction = CompactionMiddleware(
             self._side_client("compaction"),
             self.context,
@@ -341,7 +381,7 @@ class MainAgent:
             self.tools,
             self.builder,
             self.history,
-            MiddlewareChain([self.turns, guard, PromptCacheKey(self._cache_key), compaction]),
+            MiddlewareChain([self.turns, guard, self.approval, PromptCacheKey(self._cache_key), compaction]),
             RunLimits.from_config(self.config.agent.limits),
             callbacks=self.events,
             stream=self.stream,
@@ -415,7 +455,7 @@ class MainAgent:
 
     async def _run_turn(self, messages: Message | list[Message], *, continued: bool) -> None:
         session = self._require_session()
-        ctx = RunContext.create(self.session_dir, intent_counter=self.inbox.intent, run_id=session.id)
+        ctx = RunContext.create(self.session_dir, deps=self.tool_context, intent_counter=self.inbox.intent, run_id=session.id)
         start = self.loop.continue_turn if continued else self.loop.run_turn
         task: asyncio.Task[TurnResult] = asyncio.create_task(
             start(messages, ctx, boundary_hook=self._at_boundary), name="main-agent-turn"
@@ -529,7 +569,6 @@ class MainAgent:
         return [
             lambda: _prompt("system.md"),
             lambda: _prompt("graph.md"),
-            lambda: _prompt("tools.md"),
             lambda: _contents(config.agents_md, "AGENTS.md", "workspace instructions from the user"),
             lambda: _contents(config.user_md, "USER.md", "about the user"),
             self._memory_text,
@@ -584,10 +623,10 @@ class MainAgent:
             callbacks=_Tagged(self.events, side=side),
         )
 
-    def _guarded(self, call: ToolCall) -> bool:
-        if call.name in graph.GUARDED or call.name in execution.GUARDED:
-            return True
-        return files.writes_graph_file(self.session_dir, call)
+    def _permissions_changed(self, mode: PermissionMode, allowed: frozenset[str]) -> None:
+        if self.session is not None:
+            self.session.set_permissions(mode, allowed)
+        self._emit(AGENT_PERMISSIONS, mode=mode, allowed=sorted(allowed))
 
     def _add_usage(self, usage: Usage) -> None:
         self.usage = self.usage + usage

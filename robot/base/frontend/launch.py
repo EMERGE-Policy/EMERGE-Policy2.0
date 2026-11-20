@@ -1,11 +1,15 @@
 """How a conversation's simulation is started, kept in its robot folder so it can be started again.
 
-    robot/launch.json   {"driver": "robodojo", "config": {"task": "stack_bowls"}}
-    robot/first_scene   the scene the conversation began with
+    robot/launch.json   {"driver": "robodojo", "config": {"task": "stack_bowls", "layout_id": 0}}
 
-Recording a launch starts the conversation over: the scene saved by an earlier simulation is dropped, so
-the next start begins from the new first scene. Starting again without recording carries on from the
-saved scene. `SimulationProcess` runs the recorded launch as a process of its own
+The driver's config names everything the world starts as, the scene included (for RoboDojo, the task and
+one of its layouts): a driver started on it stands in that scene. Starting again carries on from the scene
+the simulation saved, robot/scene. Recording a launch starts the conversation over: the saved scene is
+dropped, so the next start begins from the launch's own scene.
+
+Resetting a conversation's simulation is starting it over: stop it, record its launch again, start it. A
+simulator cannot do it in its own process (Isaac Sim's close releases its framework for good), so it is a
+front end's work. `SimulationProcess` runs the recorded launch as a process of its own
 (`python -m robot --session <conversation>`), for a front end that owns the simulation's lifetime.
 """
 
@@ -20,8 +24,8 @@ from pathlib import Path
 from typing import Any
 
 from robot.base.errors import RobotError
-from robot.base.protocol.fileio import read_json, write_bytes, write_json
-from robot.base.protocol.paths import first_scene_path, launch_path, log_path, robot_dir, scene_path, tick_path
+from robot.base.protocol.fileio import read_json, write_json
+from robot.base.protocol.paths import launch_path, log_path, robot_dir, scene_path, tick_path
 
 
 @dataclass(frozen=True)
@@ -32,10 +36,13 @@ class Launch:
     config: dict[str, Any] = field(default_factory=dict)
 
 
-def record_launch(session_dir: Path, launch: Launch, first_scene: bytes) -> None:
-    """Make `launch`, from `first_scene`, the conversation's simulation; it starts over from that scene."""
+def record_launch(session_dir: Path, launch: Launch) -> None:
+    """Make `launch` the conversation's simulation, starting over: its next start begins from the launch's scene.
+
+    Recording the launch the conversation already has resets it. Stop its simulation first: one still
+    running saves its scene again after every tick.
+    """
     folder = robot_dir(session_dir)
-    write_bytes(first_scene_path(folder), first_scene)
     scene_path(folder).unlink(missing_ok=True)
     write_json(launch_path(folder), {"driver": launch.driver, "config": launch.config})
 

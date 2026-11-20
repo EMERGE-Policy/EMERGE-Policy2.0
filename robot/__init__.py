@@ -8,10 +8,10 @@ The beat, the file formats and the driver contract are described in docs/robot-i
 """
 
 from robot.base import (
+    ActionSpec,
     ArmBusy,
     ArmHeld,
     BodyViolation,
-    CommandBusy,
     ManifestError,
     Launch,
     RobotClient,
@@ -19,21 +19,20 @@ from robot.base import (
     RobotError,
     SceneChoice,
     SimulationProcess,
+    body_names,
     environment_names,
     load_client_class,
     load_driver_class,
-    read_command,
     record_launch,
     recorded_launch,
     run_simulation,
-    send_command,
 )
 
 __all__ = [
+    "ActionSpec",
     "ArmBusy",
     "ArmHeld",
     "BodyViolation",
-    "CommandBusy",
     "ManifestError",
     "Launch",
     "RobotClient",
@@ -41,12 +40,11 @@ __all__ = [
     "RobotError",
     "SceneChoice",
     "SimulationProcess",
+    "body_names",
     "environment_names",
     "load_client_class",
     "load_driver_class",
-    "read_command",
     "record_launch",
     "recorded_launch",
     "run_simulation",
-    "send_command",
 ]

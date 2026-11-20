@@ -14,8 +14,18 @@ usual way and open runs carry on when it is opened again.
 
 The robot: each conversation can have a simulation, run as a process of its own on the conversation's
 folder (`robot.SimulationProcess`). /new asks which robot and scene the new conversation starts from;
-opening a conversation (/sessions) starts its simulation again where it was; switching or quitting
-stops it first.
+opening a conversation (/sessions) starts its simulation again where it was; /reset starts it over from
+the scene the conversation began in: stopped, its launch recorded again (which drops the saved scene),
+started again, since a simulator cannot restart within its own process. Switching or quitting stops it
+first. Once a simulation's first snapshot is out, the transcript says it is up, with its bodies. A
+simulation whose process ends before that did not start: the transcript says so in red, with where its log is. Not by the exit code: a simulator may end the process itself
+while closing (Isaac Sim does), so a failed start can exit with 0.
+
+Permissions (emerge/agent/permissions.py): in the `ask` mode a call that acts on the real world (sending
+the robot actions, committing nodes that act on the environment) waits while the palette asks: allow it
+this time, allow that tool for the rest of the conversation, or deny it (Esc). In the `full` mode every
+call runs without asking. Shift+Tab switches between the two, as does /permissions; the sidebar shows the
+mode, in red when it is `full`. Switching to `full` while a call is waiting allows it.
 """
 
 from __future__ import annotations
@@ -45,6 +55,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 
 from emerge.agent import list_sessions
+from emerge.agent.permissions import PERMISSION_MODES, ApprovalRequest, Decision, PermissionMode
 from emerge.application import Application
 from emerge.callbacks import CallbackHandler
 from emerge.events import Event
@@ -53,23 +64,40 @@ from emerge.graph.visualization import to_text
 from emerge.runtime import VALUES_EVENT
 from emerge.runtime.run import ENDED_STATUSES
 from emerge.storage.artifacts import node_dir, run_dir
-from robot import SimulationProcess, record_launch, recorded_launch
-from tui.onboarding import Cancelled, Option, RobotChoice, ask_choice, choose_robot, prepare_workspace
+from robot import Launch, SimulationProcess, body_names, record_launch, recorded_launch
+from tui.onboarding import Cancelled, Option, ask_choice, choose_robot, prepare_workspace
 from tui.selection import CopyTextArea, TerminalClipboard
 from tui.state import ENDED, ViewState
 from tui.theme import BRAND, style
+
+# The permission modes and the answers to an approval question, in the interface's words.
+PERMISSION_LABELS = {
+    "ask": "Ask before acting on the real world (sending the robot actions, committing nodes that act on it)",
+    "full": "Full access: every call runs without asking",
+}
+PERMISSION_NOTES = {
+    "ask": "permissions: ask. Calls that act on the real world wait for your approval",
+    "full": "permissions: full access. Every call runs without asking (Shift+Tab to ask again)",
+}
+APPROVAL_NOTES = {
+    "once": "allowed {tool} this time",
+    "always": "allowed {tool} for the rest of this conversation",
+    "deny": "denied {tool}",
+}
 
 COMMANDS = [
     ("/stop", "Stop the whole run (it ends as stopped), or one node: /stop <node>"),
     ("/pause", "Pause the whole run, or one node: /pause <node>"),
     ("/resume", "Resume the whole run, or one node: /resume <node>"),
     ("/interrupt", "Cancel the main agent's current turn"),
+    ("/permissions", "Ask before acting on the real world, or run everything without asking (Shift+Tab)"),
     ("/graph", "Show the current graph, its file and uncommitted edits"),
     ("/status", "Show every node's state, outcome and errors"),
     ("/runs", "Show this session's runs and their artifact folders"),
     ("/nodes", "Show the node types the main agent can use"),
     ("/new", "Start a new conversation: choose its robot and scene"),
     ("/sessions", "Open another conversation and carry it on, its robot where it was"),
+    ("/reset", "Restart the simulation from the scene this conversation began in"),
     ("/sidebar", "Show or hide the sidebar"),
     ("/logs", "Switch between the conversation and the logs"),
     ("/theme", "Switch between the dark and the light theme"),
@@ -142,14 +170,19 @@ class WorkspaceApp:
         self.show_logs = False
         self.stopping = False
         self.switching = False
+        self.resetting = False
         self.palette_open = False
         self.palette_entries: list[tuple[str, str]] = []
         self.palette_index = 0
         self.palette_title = "Slash commands"
         # A question asked through the palette (`pick`), answered by Enter or Esc.
         self._pick: asyncio.Future[str | None] | None = None
-        # The open conversation's simulation, when it has one.
+        # One approval question at a time; set while one is open in the palette.
+        self._asking = asyncio.Lock()
+        self._approving = False
+        # The open conversation's simulation, when it has one, and its status at the last look.
         self.simulation: SimulationProcess | None = None
+        self._simulation_status: str | None = None
         self._followed: str | None = None
         self._follow_task: asyncio.Task[None] | None = None
         self._render_cache: dict[int, tuple[Any, list[tuple[str, str]]]] = {}
@@ -205,9 +238,10 @@ class WorkspaceApp:
 
     # -- running ----------------------------------------------------------------------------------
 
-    async def run(self, robot: RobotChoice | None = None) -> int:
+    async def run(self, robot: Launch | None = None) -> int:
         """Show the open conversation and start its simulation (from `robot` for a new one) until quit."""
         self.show_session()
+        self.app.set_approver(self.approve)
         self.start_robot(robot)
         # Log records go to /logs while the screen is ours; a stream handler would draw over it.
         root = logging.getLogger()
@@ -228,6 +262,8 @@ class WorkspaceApp:
                 root.addHandler(handler)
             ticker.cancel()
             await asyncio.gather(ticker, return_exceptions=True)
+            # Nobody is left to answer once the screen is gone.
+            self.app.set_approver(None)
             await asyncio.gather(*self._tasks, return_exceptions=True)
             await self._unfollow()
             await self.app.aclose()
@@ -259,6 +295,23 @@ class WorkspaceApp:
             if run_id != self._followed:
                 await self._unfollow()
                 self._follow(run_id)
+            simulation = self.simulation
+            if simulation is not None:
+                # Say when it is up, its first snapshot out; a process that ends before that never started: say so,
+                # and where to look.
+                status = simulation.status
+                if self._simulation_status == "starting" and status == "running":
+                    self.state.note(
+                        f"the simulation is up at tick {simulation.tick}; its bodies: {', '.join(body_names(self.app.session_dir))}",
+                        "robot",
+                    )
+                elif self._simulation_status == "starting" and simulation.process.returncode is not None:
+                    self.state.note(
+                        "the simulation failed to start: its process ended before the first snapshot. Why is near "
+                        f"the end of its log, in the last Traceback or 'robot:' line: {self._log_path()}",
+                        "error",
+                    )
+                self._simulation_status = status
             now = time.monotonic()
             if self.state.dirty or now - self._last_tick >= 1.0:
                 self._last_tick = now
@@ -347,6 +400,11 @@ class WorkspaceApp:
             else:
                 event.current_buffer.insert_text("/")
 
+        @keys.add("s-tab")
+        def permissions(event: Any) -> None:
+            if self.app.agent is not None:
+                self.set_permission_mode("full" if self.app.agent.permission_mode == "ask" else "ask")
+
         @keys.add("escape", "enter")
         @keys.add("c-j")
         def newline(event: Any) -> None:
@@ -412,12 +470,15 @@ class WorkspaceApp:
             "/runs": self._show_runs,
             "/new": self._new,
             "/open": lambda: self._switch(arg),
+            "/reset": self._reset,
         }
         if name in background:
-            if self.switching and name in ("/new", "/open"):
-                self.state.note("already switching sessions")
+            if name in ("/new", "/open", "/reset") and (self.switching or self.resetting):
+                self.state.note("already switching sessions" if self.switching else "already resetting the robot")
             else:
                 self._start(background[name]())
+        elif name == "/permissions":
+            self._start(self._choose_permissions())
         elif name == "/nodes":
             self._show_nodes()
         elif name == "/sessions":
@@ -463,14 +524,14 @@ class WorkspaceApp:
 
     async def _new(self) -> None:
         try:
-            choice = await choose_robot(self.pick)
+            launch = await choose_robot(self.pick)
         except Cancelled:
             self.state.note("no new conversation")
             return
-        await self._switch(None, choice)
+        await self._switch(None, launch)
 
-    async def _switch(self, session_id: str | None, choice: RobotChoice | None = None) -> None:
-        """Open `session_id`, or a new conversation with the robot `choice`; its simulation starts after."""
+    async def _switch(self, session_id: str | None, launch: Launch | None = None) -> None:
+        """Open `session_id`, or a new conversation with the robot `launch`; its simulation starts after."""
         self.switching = True
         self.state.note("closing this conversation…")
         self.refresh()
@@ -484,18 +545,20 @@ class WorkspaceApp:
         finally:
             self.switching = False
         self.show_session()
-        self.start_robot(choice)
+        self.start_robot(launch)
 
     # -- the robot -----------------------------------------------------------------------------------------
 
-    def start_robot(self, choice: RobotChoice | None = None) -> None:
-        """Start the open conversation's simulation: from `choice` when given, else the one it already has."""
+    def start_robot(self, launch: Launch | None = None) -> None:
+        """Start the open conversation's simulation. Given `launch`, it is recorded first and the simulation starts
+        over in its scene; else the conversation's own carries on where it was."""
         folder = self.app.session_dir
-        if choice is not None:
-            record_launch(folder, choice.launch, choice.first_scene)
+        if launch is not None:
+            record_launch(folder, launch)
         if recorded_launch(folder) is None:
             return
         self.simulation = SimulationProcess(folder)
+        self._simulation_status = self.simulation.status
         self.state.note(f"starting the simulation ({self.simulation.launch.driver}); its output goes to {self._log_path()}", "robot")
 
     def _log_path(self) -> str:
@@ -512,6 +575,69 @@ class WorkspaceApp:
             # The screen is gone (quitting) and closing a simulator can take a while.
             print("emerge: stopping the simulation…", file=sys.stderr, flush=True)
         await asyncio.to_thread(simulation.stop)
+
+    async def _reset(self) -> None:
+        """Start the robot's world over: stop the simulation, record its launch again, start it. Works as well
+        when the simulation has ended by itself (e.g. its episode was over)."""
+        self.resetting = True
+        try:
+            launch = recorded_launch(self.app.session_dir)
+            if launch is None:
+                self.state.note("this conversation has no robot to reset")
+                return
+            self.state.note("resetting the robot: its simulation starts over from the scene this conversation began in", "robot")
+            # Stopped before the launch is recorded again: a simulation still running saves its scene after every tick.
+            await self.stop_robot()
+            self.start_robot(launch)
+        except Exception as e:
+            self.state.note(f"could not reset the robot: {e}", "error")
+        finally:
+            self.resetting = False
+
+    # -- permissions --------------------------------------------------------------------------------------
+
+    def set_permission_mode(self, mode: PermissionMode) -> None:
+        """Switch the conversation's permission mode; a call waiting for approval is allowed by `full`."""
+        if self.switching or self.app.agent is None:
+            self.state.note("switching sessions; switch the permissions once it is open")
+            return
+        self.app.agent.set_permission_mode(mode)
+        if mode == "full" and self._approving:
+            self._answer("once")
+        self.state.note(PERMISSION_NOTES[mode], "warn" if mode == "full" else "session")
+        self.state.dirty = True
+
+    async def _choose_permissions(self) -> None:
+        current = self.app.agent.permission_mode
+        options = [(mode, PERMISSION_LABELS[mode] + ("  (now)" if mode == current else "")) for mode in PERMISSION_MODES]
+        choice = await self.pick("Permissions", options)
+        if choice is not None and choice != current:
+            self.set_permission_mode(choice)  # type: ignore[arg-type]
+
+    async def approve(self, request: ApprovalRequest) -> Decision:
+        """Ask the user whether one call may run; the main agent's call waits for the answer, nothing else does."""
+        async with self._asking:
+            self.state.note(f"the main agent asks to run {request.tool}:\n{request.text}", "warn")
+            self._approving = True
+            try:
+                choice = await self.pick(
+                    f"Allow {request.tool}?",
+                    [
+                        ("once", "Allow this time"),
+                        ("always", f"Allow {request.tool} for the rest of this conversation"),
+                        ("deny", "Deny"),
+                    ],
+                )
+            except asyncio.CancelledError:
+                # The turn ended while asking (interrupted, the session closing): take the question away.
+                self.close_palette()
+                raise
+            finally:
+                self._approving = False
+        decision: Decision = "once" if choice == "once" else "always" if choice == "always" else "deny"
+        self.state.note(APPROVAL_NOTES[decision].format(tool=request.tool), "warn" if decision == "deny" else "session")
+        self.state.dirty = True
+        return decision
 
     async def pick(self, title: str, options: list[Option]) -> str | None:
         """Ask in the palette: the chosen option's key, or None on Esc."""
@@ -775,7 +901,7 @@ class WorkspaceApp:
         usage = self.state.usage
         seconds = self.state.turn_seconds if self.state.turn_started is None else time.monotonic() - self.state.turn_started
         cached = f" ({usage['cached']} cached)" if usage["cached"] else ""
-        return f" / commands  ·  drag to copy  ·  Ctrl+C copy/stop/quit  ·  {usage['total']} tokens{cached}  ·  turn {seconds:.1f}s"
+        return f" / commands  ·  Shift+Tab permissions  ·  drag to copy  ·  Ctrl+C copy/stop/quit  ·  {usage['total']} tokens{cached}  ·  turn {seconds:.1f}s"
 
     def _sidebar(self) -> list[tuple[str, str]]:
         fragments: list[tuple[str, str]] = []
@@ -794,6 +920,9 @@ class WorkspaceApp:
         section("SESSION")
         row(("sidebar.value", state.session_title or state.session_id[:12]))
         row(("sidebar.label", "agent  "), ("sidebar.value", state.agent_status))
+        if self.app.agent is not None:
+            full = self.app.agent.permission_mode == "full"
+            row(("sidebar.label", "access "), ("state.failed", "full: runs without asking") if full else ("sidebar.value", "ask"))
         section("ROBOT")
         simulation = self.simulation
         if simulation is None:

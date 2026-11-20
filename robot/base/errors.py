@@ -13,10 +13,6 @@ class ArmBusy(RobotError):
     """The arm still has an action that has not ended."""
 
 
-class CommandBusy(RobotError):
-    """The previous command has not ended."""
-
-
 class ManifestError(RobotError):
     """The manifest is not well formed, or does not match what the driver has."""
 

@@ -1,10 +1,16 @@
 """`RobotDriver`: what a simulator implements to run behind the robot folder.
 
 `run_simulation` owns the beat: when a tick happens, when a snapshot is taken, and what the files say.
-A driver only knows its simulator: how to start and stop it, how to read the arms and cameras, how to
-advance one tick with every arm's current action, and how to save the whole scene to a file and bring
-it back exactly. Scenes are the simulation's own business: it saves one after every tick and starts
-from it, so a simulation killed and started again carries on where it was; nodes never see them.
+A driver only knows its simulator: what its arms, cameras and action types are, how to start it in the
+scene its config names and stop it, how to read the arms and cameras, how to advance one tick with every
+arm's current action, and how to save the whole scene to a file and bring it back exactly. Saved scenes are
+the simulation's own business: it saves one after every tick and brings it back when started again, so a
+simulation killed and started again carries on where it was; nodes never see them. Resetting needs nothing
+more: a reset is the simulation closed and started again without its saved scene.
+
+A driver does not share its parts out among bodies. It says what each part is (`arms()`, `cameras()`,
+`actions()`) and hands over its hand-written manifest, which does the sharing; the simulation writes each
+body's share, in the driver's words, into that body's body.json, the one place anyone reads what a body is.
 
 Arms are exposed to nodes one by one. Combining them into one simulator step, for a simulator that
 steps all arms at once, is the driver's job in `execute_action`.
@@ -29,18 +35,32 @@ from robot.base.protocol.manifest import Manifest
 class SceneChoice:
     """One scene a simulation can start from.
 
-    `group` and `name` are what a person picks from, e.g. a task and one of its layouts. `config` is what
-    the driver is constructed with, and `scene` the first scene, in the driver's own format (JSON-ready).
+    `group` and `name` are what a person picks from, e.g. a task and one of its layouts. `config` is what the
+    driver is constructed with to start there (JSON-ready): a config names its scene.
     """
 
     group: str
     name: str
     config: dict[str, Any]
-    scene: Any
+
+
+@dataclass(frozen=True)
+class ActionSpec:
+    """One action type a driver carries out.
+
+    `text` is all anyone reads of it, as it is, in body.json: its parameters with their defaults, and what it
+    does; poses in it are in the body's frame. `poses` names the parameters that are poses ([x, y, z, qw, qx,
+    qy, qz]): a node gives them in its body's frame, and the simulation turns them into the world frame before
+    `execute_action` gets them, so a driver always works in the world frame.
+    """
+
+    text: str
+    poses: tuple[str, ...] = ()
 
 
 class RobotDriver(ABC):
-    """One simulator. The constructor takes the configuration only; `start()` does the heavy work."""
+    """One simulator. The constructor takes the configuration only, the scene to start in included; `start()`
+    does the heavy work."""
 
     # The conversation's robot folder, set by the simulation before `start()`: a driver may keep files of its own
     # there, such as videos. Nodes do not read them.
@@ -59,26 +79,24 @@ class RobotDriver(ABC):
     # -- the robot (asked once, after start) ---------------------------------
 
     @abstractmethod
-    def describe(self, body: str) -> str:
-        """A paragraph saying what `body` is; its body.md gets it as it is.
-
-        It says nothing of the other bodies, and gives poses in the body's own frame: this is all a node of
-        the body reads of the robot.
-        """
+    def arms(self) -> dict[str, str]:
+        """Every arm, with what it is: {"left_arm": "ARX X5 arm: 6 joints, parallel gripper; ...", ...}."""
 
     @abstractmethod
-    def arm_names(self) -> list[str]:
-        """The arms nodes can use, e.g. ["left_arm", "right_arm"]."""
+    def cameras(self) -> dict[str, str]:
+        """Every camera, with where it is: {"cam_head": "fixed, above and behind the table", ...}."""
 
     @abstractmethod
-    def camera_names(self) -> list[str]:
-        """Every camera, e.g. ["cam_head", "cam_left_wrist", "cam_right_wrist"]."""
+    def actions(self) -> dict[str, ActionSpec]:
+        """Every action type `execute_action` carries out."""
 
     @abstractmethod
     def manifest(self) -> Manifest:
-        """Who owns which arm and camera: the bodies, written down by hand (see `protocol.manifest`).
+        """Who owns which arm and camera, and may send which action types: the bodies, written down by hand
+        (see `protocol.manifest`).
 
-        It must own exactly `arm_names()` and `camera_names()`; the simulation refuses to run otherwise.
+        It must own exactly `arms()` and `cameras()`, and allow no action type `actions()` lacks; the simulation
+        refuses to run otherwise.
         """
 
     # -- one snapshot (all called within one tick, while the world stands still) -----
@@ -113,14 +131,6 @@ class RobotDriver(ABC):
 
     # -- execution -------------------------------------------------------------
 
-    def pose_parameters(self) -> dict[str, tuple[str, ...]]:
-        """Which parameters of which action types are poses, e.g. {"move_ee": ("pose",)}.
-
-        A node gives them in its body's frame; the simulation turns them into the world frame before
-        `execute_action` gets them, so a driver always works in the world frame.
-        """
-        return {}
-
     @abstractmethod
     def execute_action(self, actions: dict[str, dict[str, Any]]) -> dict[str, str]:
         """Advance the simulation by one tick, each arm doing its current action.
@@ -132,8 +142,9 @@ class RobotDriver(ABC):
 
         Returns {arm: result} for the actions that ended with this tick. A result is one readable
         sentence, as in 1.0: one starting with "Error:" or "Failed:" fails the action, any other
-        completes it. An action type or parameters the driver does not support should end at once with a
-        "Failed: ..." result. An exception fails every action passed in.
+        completes it. Only action types of `actions()` are passed, and only to arms whose body may send
+        them; parameters the driver cannot carry out should end the action at once with a "Failed: ..."
+        result. An exception fails every action passed in.
         """
 
     # -- scenes (used by the simulation only) ------------------------------------
@@ -150,18 +161,21 @@ class RobotDriver(ABC):
 
     @abstractmethod
     def load_scene(self, path: Path) -> None:
-        """Bring back the scene stored in `path` (a file `save_scene` wrote, or a first scene in that format).
+        """Bring back the scene `save_scene` wrote to `path`, over the one `start()` began in.
 
-        Return once the world is exactly as stored and a snapshot can be taken. When the file is
-        missing or unreadable, raise. The actions that were running are abandoned; their ids are not
-        passed again.
+        Called once, right after `start()`, when the conversation has a saved scene. Return once the world
+        is exactly as stored and a snapshot can be taken. When the file is missing or unreadable, or is not
+        a scene of this config, raise.
         """
 
     # -- lifecycle -----------------------------------------------------------------
 
     @abstractmethod
     def start(self) -> None:
-        """Start the simulator. The simulation loads the scene right after, with `load_scene`."""
+        """Start the simulator in the scene the config names, ready for a snapshot.
+
+        When the conversation has a saved scene, the simulation brings it back right after, with `load_scene`.
+        """
 
     @abstractmethod
     def close(self) -> None:

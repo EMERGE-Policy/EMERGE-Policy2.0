@@ -43,3 +43,10 @@ cd ../..
 emerge
 ```
 
+权限模式：在 TUI 里按 Shift+Tab，或输入 `/permissions`，在两种模式之间切换。
+
+- `ask`（默认）：主 Agent 给机器人发动作、提交会作用于环境的节点之前，先弹框问你，可选允许这一次、这个对话里都允许或拒绝。
+- `full`：都直接执行，不问。
+
+模式跟着对话保存；新对话的默认模式在工作区 `config.json` 的 `agent.permission_mode` 里设置。
+

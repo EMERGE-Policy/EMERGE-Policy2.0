@@ -115,6 +115,10 @@ class AgentConfig(_Section):
     compact_threshold: float = Field(default=0.8, ge=0, le=1)
     max_retries: int = Field(default=3, ge=0)
     limits: RunLimits = RunLimits()
+    # The permission mode a conversation starts in (agent/permissions.py): "ask" makes a call that acts on
+    # the real world wait for the user's approval, "full" runs every call at once. Shift+Tab or /permissions
+    # in the TUI switches it for the conversation.
+    permission_mode: Literal["ask", "full"] = "ask"
 
 
 class RuntimeConfig(_Section):

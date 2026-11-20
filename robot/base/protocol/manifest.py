@@ -1,7 +1,7 @@
-"""The manifest: which body owns which arm, and what each body sees, written down once.
+"""The manifest: which body owns which arm, and what each body sees and may send, written down once.
 
 A **body** is what one node operates: its arms, the cameras it sees, the `extra` fields it may read, its own
-frame for poses. Bodies do not know each other; this file is the only place that says what belongs to whom,
+frame for poses, the action types it may send. Bodies do not know each other; this file is the only place that says what belongs to whom,
 and every side checks against it.
 
     {
@@ -18,11 +18,15 @@ and every side checks against it.
     extra            the fields of the observation's `extra` the body sees; the others are dropped
     base_pose        [x, y, z, qw, qx, qy, qz]: the body's frame in the world. Poses a body reads and sends
                      are in this frame. Left out, the body works in the world frame
-    allowed_actions  the action types the body may send. Left out, any the driver supports
+    allowed_actions  the action types the body may send. Left out, every one of the driver's `actions()`
 
 The manifest is written by hand, not worked out from a driver: stating who owns what is the point. At start
-the simulation checks it against the driver's arms and cameras (`Manifest.check`), and refuses to run when
-they differ: every arm and camera of the driver must be in some body, and the manifest must not have more.
+the simulation checks it against the driver (`Manifest.check`), and refuses to run when they differ: every arm
+and camera of the driver must be in some body, the manifest must not have more, and a body may send only
+action types the driver carries out.
+
+It is read by the simulation only. What a body is, for anyone else to read, is its body.json: the simulation
+writes it at start from this file and the driver's words for each arm, camera and action type.
 """
 
 from __future__ import annotations
@@ -112,14 +116,19 @@ class Manifest:
 
     # -- against a driver ------------------------------------------------------------
 
-    def check(self, arms: Iterable[str], cameras: Iterable[str]) -> None:
-        """Raise ManifestError unless the manifest has exactly these arms and cameras."""
+    def check(self, arms: Iterable[str], cameras: Iterable[str], actions: Iterable[str]) -> None:
+        """Raise ManifestError unless the manifest has exactly these arms and cameras, and lets bodies send
+        only these action types."""
         problems = []
         for what, listed, driven in (("arm", self.arms, set(arms)), ("camera", self.cameras, set(cameras))):
             for name in sorted(driven - set(listed)):
                 problems.append(f"the driver has {what} {name!r}, which no body has")
             for name in sorted(set(listed) - driven):
                 problems.append(f"the manifest lists {what} {name!r}, which the driver does not have")
+        actions = set(actions)
+        for body in self.bodies.values():
+            for name in sorted(set(body.allowed_actions or ()) - actions):
+                problems.append(f"body {body.name!r} may send {name!r}, which the driver does not carry out")
         if problems:
             raise ManifestError("the manifest does not match the driver: " + "; ".join(problems))
 

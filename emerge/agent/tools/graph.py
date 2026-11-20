@@ -4,7 +4,8 @@ and register generated node code.
 The graph file `runs/<run_id>/graph.json` is the main agent's draft, edited with the file tools.
 `commit_graph` hands it to the runtime, which works out what changed and checks it against the
 node states of that moment. Patches stay a program interface (the interface, tests, reopening) and
-are not offered here: one way to change the graph is enough.
+are not offered here: one way to change the graph is enough. A commit that lets nodes act on the
+environment needs the user's approval in the `ask` permission mode (agent/permissions.py).
 """
 
 from __future__ import annotations
@@ -12,149 +13,243 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
+from typing import Any
 
+from emerge.agent.state import RunContext
 from emerge.agent.tool import Tool, tool
 from emerge.agent.tools import ToolContext
 from emerge.exceptions import GraphValidationError, RegistryError, ToolError
 from emerge.graph.registry import NodeRegistry
 from emerge.graph.spec import loads_graph_spec
 from emerge.graph.visualization import to_text
-from emerge.runtime.mutations import GraphCommitResult
+from emerge.runtime.mutations import GraphCommitResult, NodeFate
 from emerge.storage.artifacts import code_path, list_generated_versions, write_generated_code
 
-# Tools here that change the graph, which the stale-call check covers.
-GUARDED = frozenset({"commit_graph", "reset_graph"})
-
 _TYPE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+# When a node a commit adds would start, as the user approving the commit reads it.
+_STARTS = {
+    NodeFate.STARTED: "starts now",
+    NodeFate.WAITING: "starts once its start condition holds",
+    NodeFate.AFTER_OLD_INSTANCE: "starts once its old instance has stopped",
+    NodeFate.NEVER: "can never start",
+}
 
 
-def make_tools(ctx: ToolContext) -> list[Tool]:
-    runtime = ctx.runtime
-    # The last refused commit, so the same file is not sent again unchanged: (run, version, file, replace).
-    refused: dict[str, tuple[int, str, tuple[str, ...]]] = {}
+async def _acting_nodes(ctx: RunContext[ToolContext], arguments: dict[str, Any]) -> str | None:
+    """The nodes a commit would let act on the environment, for the user to approve; None when there are none.
 
-    @tool
-    async def commit_graph(dry_run: bool = False, replace: list[str] | None = None) -> str:
-        """Commit the current run's graph file (runs/<run_id>/graph.json) so the run follows it.
+    Those it adds and those it runs again as new instances: once committed they start by themselves, now or
+    when their start conditions hold, so approving the commit is approving them. A commit that would be
+    refused anyway needs no approval: it changes nothing.
+    """
+    if arguments["dry_run"]:
+        return None
+    deps = ctx.deps
+    try:
+        run_id = deps.open_run_id()
+    except ToolError:
+        return None
+    text = _read(deps.runtime.graph_file_status(run_id).path)
+    result = await deps.runtime.commit_graph_file(run_id, replace=tuple(arguments["replace"] or ()), dry_run=True)
+    if result.error is not None or not result.changed or _undescribed(result, text):
+        return None
+    nodes = loads_graph_spec(text).nodes
+    lines = []
+    for node_id in [*result.diff.nodes.added, *(record.node for record in result.diff.nodes.replaced)]:
+        node = nodes.get(node_id)
+        entry = deps.registry.find_entry(node.type, node.code) if node is not None else None
+        if entry is not None and entry.acts_on_environment:
+            starts = _STARTS.get(result.fates.get(node_id), "")
+            lines.append(f"- {node_id} ({node.type}): {node.description}" + (f"; {starts}" if starts else ""))
+    return "Committing lets these nodes act on the environment:\n" + "\n".join(lines) if lines else None
 
-        Reports whether it was committed, the new graph version, what changed and where every node
-        that has not started stands: starts now, keeps waiting, can never start, or starts once its
-        old instance has stopped. A refused commit leaves the file exactly as you wrote it: fix it in
-        place and commit again, or reset_graph when it was written from an older version.
 
-        Args:
-            dry_run: Only check and report what committing would do; nothing changes.
-            replace: Node ids to run again as new instances even though the file does not change them.
-        """
-        run_id = ctx.open_run_id()
-        replaced = tuple(replace or ())
-        path = runtime.graph_file_status(run_id).path
-        text = _read(path)
-        key = (runtime.graph(run_id).version, _digest(text), replaced)
-        if not dry_run and refused.get(run_id) == key:
-            return (
-                "not committed: this is the same file that was refused a moment ago, at the same graph "
-                "version. Change it according to that error first, or do it another way (stop_node, "
-                "a new node, reset_graph)."
-            )
-        result = await runtime.commit_graph_file(run_id, replace=replaced, dry_run=True)
-        missing = [] if result.error else _undescribed(result, text)
-        if missing:
-            if not dry_run:
-                refused[run_id] = key
-            return (
-                f"not committed: new and replaced nodes need a description saying what they do; empty for: "
-                f"{', '.join(missing)}. The file was not changed; add the descriptions and commit again."
-            )
-        if not dry_run and result.error is None and result.changed:
-            result = await runtime.commit_graph_file(run_id, replace=replaced)
-        report = result.describe()
-        if result.error is not None:
-            if not dry_run:
-                refused[run_id] = key
-            if result.error_kind == "stale":
-                return f"{report}\nThe file was not changed. Call reset_graph, read the file again and redo the edit."
-            return f"{report}\nThe file was left exactly as you wrote it; fix it in place and commit again."
-        refused.pop(run_id, None)
-        if result.committed:
-            report += f"\nThe graph file was rewritten at version {result.version}; read it again before the next edit."
-        return report
+@tool(needs_approval=_acting_nodes)
+async def commit_graph(ctx: RunContext[ToolContext], dry_run: bool = False, replace: list[str] | None = None) -> str:
+    """Commit the current run's graph file, runs/<run_id>/graph.json, so the run follows it.
 
-    @tool
-    async def reset_graph() -> str:
-        """Drop every uncommitted edit: the current run's graph file is written again from the running graph.
+    The graph file is your draft of the whole graph; nothing runs from it until it is committed. To
+    change the graph: read_file the file (again before every edit, since each commit rewrites it),
+    change only what needs changing with edit_file (write_file for a large rewrite), then commit.
+    When unsure what a commit would do, commit with dry_run first.
 
-        Use it after a commit was refused because the file was written from an older graph version,
-        then read the file again and redo the edit.
-        """
-        run_id = ctx.open_run_id()
-        status = await runtime.reset_graph_file(run_id)
-        refused.pop(run_id, None)
-        return f"{ctx.relative(status.path)} now holds graph version {status.current_version}, with no uncommitted edits."
+    The file, format emerge.graph-spec/v1:
 
-    @tool
-    async def show_graph() -> str:
-        """The current run's graph as text, with each node's state and outcome, and whether the graph
-        file holds uncommitted edits. The graph file itself only describes structure."""
-        run_id = ctx.held_run_id()
-        report = await runtime.status(run_id)
-        states = {node.node_id: node.state for node in report.nodes}
-        outcomes = {node.node_id: node.outcome for node in report.nodes if node.outcome is not None}
-        lines = [f"run {run_id}: {report.run.status}", to_text(runtime.graph(run_id), states, outcomes)]
-        acts_on_environment = [node.node_id for node in report.nodes if node.acts_on_environment]
-        if acts_on_environment:
-            lines.append(f"act on the environment: {', '.join(acts_on_environment)}")
-        status = report.graph_file
-        if status.has_changes:
-            stale = " written from an older version; reset_graph before editing again," if status.stale else ""
-            lines.append(f"graph file {ctx.relative(status.path)}: uncommitted edits,{stale} commit_graph to apply them")
-        else:
-            lines.append(f"graph file {ctx.relative(status.path)}: same as the running graph")
-        return "\n".join(lines)
+        {
+          "format": "emerge.graph-spec/v1",
+          "graph_version": 3,
+          "nodes": {
+            "observe": {"type": "scene_observer", "description": "find the cup and the tray",
+                        "params": {"targets": ["cup", "tray"]}},
+            "pick": {"type": "arm_pick", "description": "pick the cup with the left body",
+                     "params": {"body": "left"},
+                     "inputs": {"target": "observe.cup"},
+                     "start_when": {"any_of": [{"all_of": {"observe": "success"}}]}},
+            "report_failure": {"type": "notifier", "description": "tell the operator the cup was not found",
+                               "start_when": {"any_of": [{"all_of": {"observe": "not_found"}}]}}
+          }
+        }
 
-    @tool
-    def register_node_code(name: str, source: str) -> str:
-        """Save Python code for a new node type (or a new version of one you generated) and register it.
+    - type: a registered node type; params as its parameter schema says (describe_node_type).
+    - description: one line saying what this instance does. Every node you add, and every node you
+      give a new instance, needs one, or the commit is refused.
+    - inputs: an input port of this node -> the "<node>.<output port>" that feeds it.
+    - start_when.any_of: alternative start conditions; each all_of maps source nodes to the outcome
+      required of them, "*" for any outcome. Left out, the node starts as soon as it is committed;
+      a condition that already holds fires at once too.
+    - code (generated node types only): the code version the node runs; leave it out otherwise.
+    - graph_version: leave it as the file says. A file written from an older version is refused.
 
-        The file holds exactly one node class, registered under `name` (its class attribute `name`
-        must equal it). It is saved as code/<name>/v<N>.py with the next version number; the version
-        is chosen for you. A node acting on the environment must declare acts_on_environment = True. To run
-        an existing node on the new code, set its "code" in graph.json to the version returned here and
-        commit; instances on older versions keep theirs.
+    What a running graph allows:
+    - Only nodes that never started can be removed. A node that started (running or ended) stays
+      in the graph; stop it with stop_node instead.
+    - Nodes that have ended stay in the file exactly as they are. Do not change or delete them;
+      write what remains to be done as new nodes.
+    - Changing the type, code version or params of a node that has started runs it again as a new
+      instance, and replace does the same without changing anything else. A new instance starts
+      from scratch: it does not carry on the old one's work.
 
-        Args:
-            name: The node type name; letters, digits and underscores.
-            source: The whole Python module.
-        """
-        if not _TYPE_NAME.match(name):
-            raise ToolError(f"type name {name!r} must start with a letter and hold only letters, digits and underscores")
-        version = _next_version(ctx, name)
-        path = write_generated_code(ctx.session_dir, name, version, source)
-        try:
-            # A trial registration first, in a registry of its own, so a file declaring other names
-            # never reaches the real catalog.
-            entries = NodeRegistry().register_from_file(path, version)
-            names = sorted(entry.name for entry in entries)
-            if names != [name]:
-                raise ToolError(f"the file must declare exactly one node type named {name!r}; it declares {names}")
-            entry = next(entry for entry in ctx.registry.register_from_file(path, version) if entry.name == name)
-        except (ToolError, RegistryError, GraphValidationError) as e:
-            path.unlink(missing_ok=True)
-            raise ToolError(f"not registered: {e}") from None
-        except Exception as e:
-            path.unlink(missing_ok=True)
-            raise ToolError(f"not registered: {type(e).__name__}: {e}") from None
-        ports = ", ".join(
-            [f"in {port.name} ({port.type_tag})" for port in entry.inputs] + [f"out {port.name} ({port.type_tag})" for port in entry.outputs]
-        )
+    A commit that adds nodes acting on the environment, or runs such nodes again, may first wait for
+    the user's approval; a declined commit changes nothing.
+
+    Returns whether the file was committed, the new graph version, what changed and what each change
+    reaches, and where every node that has not started stands: starts now, keeps waiting, can never
+    start (recorded as skipped), or starts once its old instance has stopped. A refused commit leaves
+    the file exactly as you wrote it: fix it in place, or do it another way (stop a node instead of
+    removing it, add a node instead of changing an ended one); the same file is not taken again
+    unchanged. When it was refused for being written from an older graph version, call reset_graph,
+    read the file again and redo the edit.
+
+    Args:
+        dry_run: Only check the file and report what committing it would do; nothing changes.
+        replace: Ids of nodes to run again as new instances although the file does not change them.
+    """
+    deps = ctx.deps
+    runtime = deps.runtime
+    run_id = deps.open_run_id()
+    replaced = tuple(replace or ())
+    path = runtime.graph_file_status(run_id).path
+    text = _read(path)
+    key = (runtime.graph(run_id).version, _digest(text), replaced)
+    refused = deps.refused_commits
+    if not dry_run and refused.get(run_id) == key:
         return (
-            f"registered {name} version {version} from {ctx.relative(path)}: "
-            f"outcomes {', '.join(entry.outcomes)}; {ports or 'no ports'}; "
-            f"{'acts on the environment' if entry.acts_on_environment else 'does not act on the environment'}. In graph.json write \"type\": \"{name}\" "
-            f"(and \"code\": \"{version}\" to move an existing node onto this version)."
+            "not committed: this is the same file that was refused a moment ago, at the same graph "
+            "version. Change it according to that error first, or do it another way (stop_node, "
+            "a new node, reset_graph)."
         )
+    result = await runtime.commit_graph_file(run_id, replace=replaced, dry_run=True)
+    missing = [] if result.error else _undescribed(result, text)
+    if missing:
+        if not dry_run:
+            refused[run_id] = key
+        return (
+            f"not committed: new and replaced nodes need a description saying what they do; empty for: "
+            f"{', '.join(missing)}. The file was not changed; add the descriptions and commit again."
+        )
+    if not dry_run and result.error is None and result.changed:
+        result = await runtime.commit_graph_file(run_id, replace=replaced)
+    report = result.describe()
+    if result.error is not None:
+        if not dry_run:
+            refused[run_id] = key
+        if result.error_kind == "stale":
+            return f"{report}\nThe file was not changed. Call reset_graph, read the file again and redo the edit."
+        return f"{report}\nThe file was left exactly as you wrote it; fix it in place and commit again."
+    refused.pop(run_id, None)
+    if result.committed:
+        report += f"\nThe graph file was rewritten at version {result.version}; read it again before the next edit."
+    return report
 
-    return [commit_graph, reset_graph, show_graph, register_node_code]
+
+@tool
+async def reset_graph(ctx: RunContext[ToolContext]) -> str:
+    """Drop every uncommitted edit: the current run's graph file is written again from the running
+    graph.
+
+    Use it when a commit was refused because the file was written from an older graph version, or to
+    throw a draft away; then read the file again and redo the edit.
+    """
+    deps = ctx.deps
+    run_id = deps.open_run_id()
+    status = await deps.runtime.reset_graph_file(run_id)
+    deps.refused_commits.pop(run_id, None)
+    return f"{deps.relative(status.path)} now holds graph version {status.current_version}, with no uncommitted edits."
+
+
+@tool
+async def show_graph(ctx: RunContext[ToolContext]) -> str:
+    """The current run's graph as it runs: every node with its type, instance, state or outcome and
+    description, its inputs and outputs, its start conditions and the instances it replaced; which
+    nodes act on the environment; and whether the graph file holds uncommitted edits.
+
+    The graph file only describes structure; this shows where each node stands. Look here before
+    rewiring an input or changing a node, to see what reads from it and what it reaches.
+    """
+    deps = ctx.deps
+    run_id = deps.held_run_id()
+    report = await deps.runtime.status(run_id)
+    states = {node.node_id: node.state for node in report.nodes}
+    outcomes = {node.node_id: node.outcome for node in report.nodes if node.outcome is not None}
+    lines = [f"run {run_id}: {report.run.status}", to_text(deps.runtime.graph(run_id), states, outcomes)]
+    acts_on_environment = [node.node_id for node in report.nodes if node.acts_on_environment]
+    if acts_on_environment:
+        lines.append(f"act on the environment: {', '.join(acts_on_environment)}")
+    status = report.graph_file
+    if status.has_changes:
+        stale = " written from an older version; reset_graph before editing again," if status.stale else ""
+        lines.append(f"graph file {deps.relative(status.path)}: uncommitted edits,{stale} commit_graph to apply them")
+    else:
+        lines.append(f"graph file {deps.relative(status.path)}: same as the running graph")
+    return "\n".join(lines)
+
+
+@tool
+def register_node_code(ctx: RunContext[ToolContext], name: str, source: str) -> str:
+    """Save Python code for a new node type, or a new version of one you generated, and register it so
+    graphs can use it.
+
+    The module holds exactly one node class, registered under name: its class attribute `name` must
+    equal it. It is saved as code/<name>/v<N>.py with the next version number, chosen for you. A node
+    that acts on the environment must declare acts_on_environment = True. To run an existing node on
+    the new code, set its "code" in the graph file to the version returned here and commit; nodes on
+    older versions keep theirs.
+
+    Args:
+        name: The node type's name: a letter, then letters, digits and underscores.
+        source: The whole Python module.
+    """
+    deps = ctx.deps
+    if not _TYPE_NAME.match(name):
+        raise ToolError(f"type name {name!r} must start with a letter and hold only letters, digits and underscores")
+    version = _next_version(deps, name)
+    path = write_generated_code(deps.session_dir, name, version, source)
+    try:
+        # A trial registration first, in a registry of its own, so a file declaring other names
+        # never reaches the real catalog.
+        entries = NodeRegistry().register_from_file(path, version)
+        names = sorted(entry.name for entry in entries)
+        if names != [name]:
+            raise ToolError(f"the file must declare exactly one node type named {name!r}; it declares {names}")
+        entry = next(entry for entry in deps.registry.register_from_file(path, version) if entry.name == name)
+    except (ToolError, RegistryError, GraphValidationError) as e:
+        path.unlink(missing_ok=True)
+        raise ToolError(f"not registered: {e}") from None
+    except Exception as e:
+        path.unlink(missing_ok=True)
+        raise ToolError(f"not registered: {type(e).__name__}: {e}") from None
+    ports = ", ".join(
+        [f"in {port.name} ({port.type_tag})" for port in entry.inputs] + [f"out {port.name} ({port.type_tag})" for port in entry.outputs]
+    )
+    return (
+        f"registered {name} version {version} from {deps.relative(path)}: "
+        f"outcomes {', '.join(entry.outcomes)}; {ports or 'no ports'}; "
+        f"{'acts on the environment' if entry.acts_on_environment else 'does not act on the environment'}. In graph.json write \"type\": \"{name}\" "
+        f"(and \"code\": \"{version}\" to move an existing node onto this version)."
+    )
+
+
+TOOLS: list[Tool] = [commit_graph, reset_graph, show_graph, register_node_code]
 
 
 def _undescribed(result: GraphCommitResult, text: str) -> list[str]:
@@ -169,12 +264,12 @@ def _undescribed(result: GraphCommitResult, text: str) -> list[str]:
     return [node_id for node_id in ids if node_id in nodes and not nodes[node_id].description.strip()]
 
 
-def _next_version(ctx: ToolContext, name: str) -> str:
+def _next_version(deps: ToolContext, name: str) -> str:
     """One above every version written or registered under `name`, so no version names two codes."""
-    known = (*list_generated_versions(ctx.session_dir, name), *ctx.registry.versions(name))
+    known = (*list_generated_versions(deps.session_dir, name), *deps.registry.versions(name))
     numbers = [int(v) for v in known if v.isdigit()]
     version = str(max(numbers, default=0) + 1)
-    while code_path(ctx.session_dir, name, version).exists():
+    while code_path(deps.session_dir, name, version).exists():
         version = str(int(version) + 1)
     return version
 

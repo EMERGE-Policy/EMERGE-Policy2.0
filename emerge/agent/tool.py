@@ -1,23 +1,48 @@
-"""Tool definitions built from function signatures.
+"""Tool definitions built from function signatures and docstrings.
 
-`@tool` turns a function into a `Tool`: the parameter model and JSON schema come from its type
-annotations and docstring. Arguments are validated with Pydantic; bad arguments and exceptions
-inside the tool become an error result for the model instead of aborting the loop.
+`@tool` turns a function into a `Tool`, and the function is all the model is told about it. The
+docstring without its `Args:` section is the tool's description, sent whole: what the tool does, when
+to use it, what it returns and what to watch out for. Each `Args:` entry is the description of its
+parameter in the JSON schema, and the type annotations give the types. A tool without a description,
+or a parameter without an annotation and an `Args:` entry, is refused when the tool is made, so no
+tool reaches a model half described. No prompt file explains tools: a rule about using a tool belongs
+in that tool's docstring.
+
+What a tool works on (a conversation's folder, its runtime...) is not an argument: a tool whose first
+parameter is annotated `RunContext` is handed the turn's run context when it is called, and reaches it
+through `ctx.deps`, as with Pydantic AI's `RunContext` or the OpenAI Agents SDK's `RunContextWrapper`.
+That parameter is left out of the schema. Tools are plain functions defined once, at import.
+
+A tool that acts on the real world declares `needs_approval`: in the `ask` permission mode its calls wait
+for the user's approval (agent/permissions.py). It is True, or a function of the run context and the
+call's validated arguments that returns what the user is asked to approve, or None when the call needs
+no approval.
+
+Arguments are validated with Pydantic; bad arguments and exceptions inside the tool become an error
+result for the model instead of aborting the loop.
 """
 
 import inspect
 import json
 import re
-from collections.abc import Callable, Iterable, Iterator
+import typing
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
+from emerge.agent.state import RunContext
 from emerge.exceptions import ToolError
 from emerge.models.types import ImagePart, Message, ToolSpec
 
 _SECTION = re.compile(r"^(args|arguments|parameters|returns?|raises|yields|examples?|notes?)\s*:\s*$", re.IGNORECASE)
+# The docstring sections whose entries describe the parameters, one each, instead of the tool.
+_PARAMETER_SECTIONS = frozenset({"args", "arguments", "parameters"})
 _ARG_ENTRY = re.compile(r"^(\*{0,2}\w+)\s*(?:\(([^)]*)\))?\s*:\s*(.*)$")
+
+# Whether a call needs the user's approval before it runs: never, always, or as a function of the run context
+# and the call's validated arguments, returning what the user is asked to approve or None for no approval.
+NeedsApproval = bool | Callable[[RunContext, dict[str, Any]], Awaitable[str | None] | str | None]
 
 
 class ToolResult(BaseModel):
@@ -34,16 +59,40 @@ class ToolResult(BaseModel):
 
 
 class Tool:
-    def __init__(self, fn: Callable[..., Any], *, name: str | None = None, description: str | None = None) -> None:
+    def __init__(
+        self,
+        fn: Callable[..., Any],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        needs_approval: NeedsApproval = False,
+    ) -> None:
         self.fn = fn
         self.name = name or fn.__name__
-        args_model = _args_model(fn, self.name)
-        doc = inspect.getdoc(fn) or ""
-        self.description = description if description is not None else _summary(doc)
+        self.needs_approval = needs_approval
+        self.takes_context, args_model = _args_model(fn, self.name)
+        self.description = description if description is not None else _description(inspect.getdoc(fn) or "")
+        if not self.description:
+            raise ToolError(f"tool {self.name!r} needs a description: a docstring, or description=...")
         self.args_model = args_model
-        self.spec = ToolSpec(name=self.name, description=self.description, parameters=args_model.model_json_schema())
+        self.spec = ToolSpec(name=self.name, description=self.description, parameters=_without_titles(args_model.model_json_schema()))
 
-    async def invoke(self, arguments: dict[str, Any]) -> ToolResult:
+    async def approval(self, arguments: dict[str, Any], ctx: RunContext | None = None) -> str | None:
+        """What the user is asked to approve before this call runs, in words for a person; None when the call
+        needs no approval. A call whose arguments do not validate needs none: it fails on them anyway."""
+        if self.needs_approval is False:
+            return None
+        try:
+            values = self.args_model.model_validate(arguments).model_dump()
+        except ValidationError:
+            return None
+        if self.needs_approval is True:
+            return json.dumps(values, ensure_ascii=False, default=str)
+        text = self.needs_approval(ctx, values)
+        return await text if inspect.isawaitable(text) else text
+
+    async def invoke(self, arguments: dict[str, Any], ctx: RunContext | None = None) -> ToolResult:
+        """Run the tool on the model's arguments; `ctx` is handed to a tool that takes the run context."""
         if set(arguments) == {"_raw"}:
             return _error(self.name, f"arguments are not valid JSON: {arguments['_raw']}")
         try:
@@ -52,8 +101,10 @@ class Tool:
             details = [{"loc": ".".join(str(x) for x in item["loc"]), "msg": item["msg"]} for item in e.errors()]
             return _error(self.name, "invalid arguments", details)
         kwargs = {field: getattr(args, field) for field in type(args).model_fields}
+        if self.takes_context and ctx is None:
+            return _error(self.name, "this tool works on a run context, and none was given")
         try:
-            value = self.fn(**kwargs)
+            value = self.fn(ctx, **kwargs) if self.takes_context else self.fn(**kwargs)
             if inspect.isawaitable(value):
                 value = await value
             return _normalize_tool_result(value)
@@ -97,50 +148,74 @@ class Toolset:
 
 
 def tool(
-    fn: Callable[..., Any] | None = None, *, name: str | None = None, description: str | None = None
+    fn: Callable[..., Any] | None = None,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    needs_approval: NeedsApproval = False,
 ) -> Any:
-    """Decorate a sync or async function as a tool. Usable as `@tool` or `@tool(name=..., description=...)`."""
+    """Decorate a sync or async function as a tool: `@tool`, or `@tool(name=..., needs_approval=...)`."""
 
     def wrap(func: Callable[..., Any]) -> Tool:
-        return Tool(func, name=name, description=description)
+        return Tool(func, name=name, description=description, needs_approval=needs_approval)
 
     return wrap if fn is None else wrap(fn)
 
 
-def _args_model(fn: Callable[..., Any], tool_name: str) -> type[BaseModel]:
+def _args_model(fn: Callable[..., Any], tool_name: str) -> tuple[bool, type[BaseModel]]:
+    """Whether the tool takes the run context first, and the model of the arguments the model gives."""
     signature = inspect.signature(fn)
     try:
         hints = inspect.get_annotations(fn, eval_str=True)
     except Exception as e:
         raise ToolError(f"tool {tool_name!r} has unresolvable type annotations: {e}") from None
     descriptions = _arg_descriptions(inspect.getdoc(fn) or "")
+    parameters = list(signature.parameters.items())
+    takes_context = bool(parameters) and _is_run_context(hints.get(parameters[0][0]))
     fields: dict[str, tuple[Any, Any]] = {}
-    for param_name, param in signature.parameters.items():
+    for param_name, param in parameters[1:] if takes_context else parameters:
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             raise ToolError(f"tool {tool_name!r} cannot use *args or **kwargs")
         annotation = hints.get(param_name)
         if annotation is None:
             raise ToolError(f"tool {tool_name!r} parameter {param_name!r} needs a type annotation")
+        if param_name not in descriptions:
+            raise ToolError(f"tool {tool_name!r} parameter {param_name!r} needs a description in the docstring's Args section")
         default = ... if param.default is inspect.Parameter.empty else param.default
-        if param_name in descriptions:
-            fields[param_name] = (annotation, Field(default=default, description=descriptions[param_name]))
-        else:
-            fields[param_name] = (annotation, default)
-    return create_model(
+        fields[param_name] = (annotation, Field(default=default, description=descriptions[param_name]))
+    return takes_context, create_model(
         f"{tool_name}_args",
         __config__=ConfigDict(extra="forbid"),
         **fields,  # type: ignore[call-overload]
     )
 
 
-def _summary(doc: str) -> str:
-    lines: list[str] = []
+def _is_run_context(annotation: Any) -> bool:
+    return annotation is RunContext or typing.get_origin(annotation) is RunContext
+
+
+def _without_titles(schema: Any) -> Any:
+    """A JSON schema without the titles Pydantic makes up from names ("Dry Run", "commit_graph_args"): a
+    property's name is already its key, so they only add noise to what the model reads. A property that is
+    itself called "title" stays: its value is a schema, not a string."""
+    if isinstance(schema, dict):
+        return {key: _without_titles(value) for key, value in schema.items() if not (key == "title" and isinstance(value, str))}
+    if isinstance(schema, list):
+        return [_without_titles(item) for item in schema]
+    return schema
+
+
+def _description(doc: str) -> str:
+    """The docstring without its parameter section, whose entries describe the parameters instead."""
+    kept: list[str] = []
+    in_parameters = False
     for line in inspect.cleandoc(doc).splitlines():
-        stripped = line.strip()
-        if not stripped or _SECTION.match(stripped):
-            break
-        lines.append(stripped)
-    return " ".join(lines)
+        section = _SECTION.match(line.strip())
+        if section:
+            in_parameters = section.group(1).lower() in _PARAMETER_SECTIONS
+        if not in_parameters:
+            kept.append(line)
+    return "\n".join(kept).strip()
 
 
 def _arg_descriptions(doc: str) -> dict[str, str]:
@@ -149,8 +224,9 @@ def _arg_descriptions(doc: str) -> dict[str, str]:
     current: str | None = None
     for line in inspect.cleandoc(doc).splitlines():
         stripped = line.strip()
-        if _SECTION.match(stripped):
-            in_args = stripped.split(":", 1)[0].lower() in ("args", "arguments", "parameters")
+        section = _SECTION.match(stripped)
+        if section:
+            in_args = section.group(1).lower() in _PARAMETER_SECTIONS
             current = None
             continue
         if not in_args or not stripped:

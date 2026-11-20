@@ -11,6 +11,13 @@
 Nodes take and release arms and send actions; the simulation starts and ends the actions. Both change the
 file only through `ActionFile.edit`, under its lock.
 
+An action goes
+
+    pending  ->  running  ->  completed | failed
+
+A node sends it; the simulation starts it, and ends it with a result: one readable sentence, the driver's.
+Whether it failed follows from the sentence (`status_of`).
+
 An arm keeps its **current** action only: the one it is doing, or the one it did last. A new action takes
 its place, so the file stays the same size however long a conversation runs, and each tick reads it in the
 same time. What was done before is not for the nodes: the simulation writes every action that ends, once,
@@ -23,16 +30,49 @@ no action, the simulation waits for it. A holder of another run than the one bei
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
+from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from robot.base.errors import RobotError
 from robot.base.protocol.fileio import edit_json, read_json
-from robot.base.protocol.lifecycle import Request, Status
 from robot.base.protocol.paths import action_path
+
+
+class Status(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+UNFINISHED = frozenset({Status.PENDING, Status.RUNNING})
+
+# How a result sentence says it failed, as in 1.0.
+_FAILURE_OPENINGS = ("error:", "failed:", "unknown action")
+
+
+def status_of(result: str) -> Status:
+    """FAILED for a result sentence that reports a failure, COMPLETED for any other."""
+    sentence = result.strip().lower()
+    if sentence.startswith(_FAILURE_OPENINGS) or " failed" in sentence:
+        return Status.FAILED
+    return Status.COMPLETED
+
+
+def new_id() -> str:
+    """A short opaque id for one action."""
+    return uuid.uuid4().hex[:12]
+
+
+def now() -> str:
+    """UTC wall-clock time, e.g. 2026-11-02T10:00:01.123Z."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 @dataclass(frozen=True)
@@ -55,11 +95,12 @@ class Holder:
 
 
 @dataclass
-class Action(Request):
+class Action:
     """One action asked of one arm, and how it went.
 
     The node that sends it gives `run`, `action_type`, `parameters`, and `step`: the tick of the snapshot
-    it decided on. The simulation fills in the rest as the action starts and ends.
+    it decided on. The simulation fills in the rest as the action starts and ends. Its JSON form is every
+    field that is set, in this order.
     """
 
     id: str
@@ -72,6 +113,43 @@ class Action(Request):
     result: str | None = None
     finished_at: str | None = None
     duration_ms: int | None = None
+
+    def __post_init__(self) -> None:
+        # A status read from a file becomes a Status.
+        if self.status is not None:
+            try:
+                self.status = Status(self.status)
+            except ValueError:
+                raise RobotError(f"action {self.id}: unknown status {self.status!r}") from None
+
+    @property
+    def unfinished(self) -> bool:
+        """Whether it is still pending or running."""
+        return self.status in UNFINISHED
+
+    def start(self) -> None:
+        self.status = Status.RUNNING
+        self.started_at = now()
+
+    def end(self, result: str, duration_ms: int | None = None) -> None:
+        """End it with `result`; the status follows from the sentence."""
+        self.status = status_of(result)
+        self.result = result
+        self.finished_at = now()
+        self.duration_ms = duration_ms
+
+    @classmethod
+    def from_json(cls, value: Any) -> Action:
+        if not isinstance(value, dict):
+            raise RobotError(f"an action must be a JSON object, got {value!r}")
+        known = {item.name for item in fields(cls)}
+        try:
+            return cls(**{key: item for key, item in value.items() if key in known})
+        except TypeError as e:
+            raise RobotError(f"not a valid action: {value!r} ({e})") from None
+
+    def to_json(self) -> dict[str, Any]:
+        return {key: item for key, item in asdict(self).items() if item is not None}
 
 
 @dataclass

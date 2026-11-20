@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from pathlib import Path
 
 from prompt_toolkit.application import Application
@@ -21,7 +20,7 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.widgets import TextArea
 
 from emerge.config import CONFIG_FILE, api_key_missing, init_workspace, load_config
-from robot import Launch, SceneChoice, environment_names, load_driver_class
+from robot import Launch, environment_names, load_driver_class
 from tui.theme import BRAND, style
 
 # (key, label): one option of a step. The key is what is returned when it is chosen.
@@ -39,12 +38,6 @@ _PROVIDERS: list[Option] = [
 
 class Cancelled(Exception):
     """The person backed out of a question."""
-
-
-@dataclass(frozen=True)
-class RobotChoice:
-    launch: Launch
-    first_scene: bytes
 
 
 # -- one full-screen step --------------------------------------------------------------------------
@@ -182,10 +175,11 @@ async def prepare_workspace(workspace: Path, *, light: bool = False) -> bool:
 # -- the robot -------------------------------------------------------------------------------------
 
 
-async def choose_robot(pick: Pick) -> RobotChoice | None:
+async def choose_robot(pick: Pick) -> Launch | None:
     """Ask for an environment, then a group of its scenes (e.g. a task), then the scene (e.g. a layout).
 
-    Returns None for a conversation without a robot. Raises Cancelled when the person backs out.
+    Returns the launch that starts there, or None for a conversation without a robot. Raises Cancelled when
+    the person backs out.
     """
     environments = {name: load_driver_class(name) for name in environment_names()}
     options = [(name, f"{name}  ·  {_summary(cls)}") for name, cls in environments.items()]
@@ -198,7 +192,7 @@ async def choose_robot(pick: Pick) -> RobotChoice | None:
     group = await _required(pick(f"{name} · scene", [(group, group) for group in groups]))
     in_group = [scene for scene in scenes if scene.group == group]
     index = int(await _required(pick(f"{name} · {group}", [(str(i), scene.name) for i, scene in enumerate(in_group)])))
-    return _choice(name, in_group[index])
+    return Launch(name, dict(in_group[index].config))
 
 
 def ask_choice(light: bool = False) -> Pick:
@@ -211,11 +205,6 @@ def ask_choice(light: bool = False) -> Pick:
         return await ask(title, options=options, step=f"NEW CONVERSATION · {asked} / 3", light=light)
 
     return pick
-
-
-def _choice(environment: str, scene: SceneChoice) -> RobotChoice:
-    first_scene = json.dumps(scene.scene, ensure_ascii=False, indent=2).encode("utf-8")
-    return RobotChoice(Launch(environment, dict(scene.config)), first_scene)
 
 
 async def _required(answer: Awaitable[str | None]) -> str:

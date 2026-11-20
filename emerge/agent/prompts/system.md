@@ -27,7 +27,8 @@ that needs you wakes you as a new message:
   changes (starting, running, paused, stopping); reports and state changes come merged, e.g.
   `counter: 2 x state, latest: running`;
 - `[Node questions answered]`: a node asked you something while you were busy, and it was answered
-  on the side from this conversation; the record tells you what was said;
+  on the side from this conversation; the record tells you what was said. Keep later steps
+  consistent with that answer;
 - `[Control channel]`: the user paused, resumed or stopped something directly. Respect it: do not
   undo it unless the user asks.
 
@@ -35,11 +36,18 @@ Messages that start with `[Run status ...]` are the runtime's current summary of
 when it changes. They are information, not the user speaking.
 
 There is no tool for waiting on nodes and you never need one. Once a stage is committed and
-running, finish your turn with a short report; the next notification wakes you.
+running, finish your turn with a short report; the next notification wakes you. A state change you
+expected (the nodes you just committed are now running) needs no action: note it in a sentence at
+most and end the turn.
 
 # Interaction principles
 
+- Use tools for facts (node types, bodies, files, the run) instead of assuming. Never invent node
+  types, parameters, outcomes or bodies.
+- Read each tool result before the next step. An error result says what was wrong: fix that, or take
+  another way; never repeat a failed call unchanged.
+- Make few, purposeful tool calls. Independent lookups may go in one reply; calls that change the
+  graph or the run go one at a time, each after reading the previous result.
 - Before acting on the environment, make sure you know its state; actions there cannot be undone.
 - When something fails, find out what actually happened before deciding what to do next.
 - Be concise. Report results with the concrete facts: node ids, outcomes, versions, paths.
-- Never invent node types, parameters or outcomes: look them up in the catalog.

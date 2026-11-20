@@ -4,24 +4,15 @@ The driver builds RoboDojo's own evaluation environment for one task, the way it
 `src/eval_client/main.py` does, without the policy server: actions come from the nodes, one
 `take_action` per tick. RoboDojo itself is not changed.
 
-Scene files are JSON. A first scene names the task and one of its evaluation layouts:
+The config names the task and one of its evaluation layouts ("task", "layout_id"); `start()` builds that
+layout. A saved scene is JSON, {"task", "layout_id", "state"}: "state" is what is needed to come back to
+the same moment (objects, robots, the last command of each arm, the step count). What the driver cannot
+bring back yet is listed in "not_restored".
 
-    {"task": "stack_bowls", "layout_id": 0}
-
-A saved scene adds "state": what is needed to come back to the same moment (objects, robots, the
-last command of each arm, the step count). What the driver cannot bring back yet is listed in
-"not_restored".
-
-Actions (all in joint space; RoboDojo moves both arms in one `take_action`):
-
-    move_joints  {"joints": [6 floats], "gripper": 0..1 (optional), "ticks": n (default 25)}
-                 the arm goes in a straight line in joint space to `joints` over n ticks
-    move_ee      {"pose": [x, y, z, qw, qx, qy, qz] world frame, "gripper": 0..1 (optional), "ticks": n}
-                 inverse kinematics once at the start, then like move_joints
-    set_gripper  {"gripper": 0..1, "ticks": n (default 10)}   1 = fully open
-    stay         {"ticks": n}                                  stay where last commanded
-
-An arm without an action keeps its last command.
+What the arms, cameras and action types are is written once, in ARMS, CAMERAS and ACTIONS below; the
+simulation puts each body's share of them into the body's body.json. Every action moves in joint space
+(`move_ee` solves inverse kinematics once, at its start), RoboDojo moves both arms in one `take_action`, and
+an arm without an action keeps its last command.
 """
 
 from __future__ import annotations
@@ -41,31 +32,44 @@ import numpy as np
 from robot.base.errors import RobotError
 from robot.base.protocol.manifest import Manifest
 from robot.base.protocol.paths import recorder_dir
-from robot.base.simulation.driver import RobotDriver, SceneChoice
+from robot.base.simulation.driver import ActionSpec, RobotDriver, SceneChoice
 
 logger = logging.getLogger(__name__)
 
 ROBODOJO_ROOT = Path(__file__).resolve().parents[2] / "third_party" / "RoboDojo"
-ARMS = ("left_arm", "right_arm")
-# Who owns which arm and camera: written by hand, next to this file.
+# Who owns which arm and camera and may send which action types: written by hand, next to this file.
 MANIFEST_PATH = Path(__file__).with_name("manifest.json")
 # The knobs of the robot layer for this environment, and the defaults of the arguments below.
 CONFIG_PATH = Path(__file__).with_name("config.json")
 # Kit extensions RoboDojo's scripts/eval_policy.sh enables.
 KIT_EXTENSIONS = ("isaacsim.replicator.behavior", "isaacsim.sensors.camera")
+
+# One tick is one take_action, 0.04 s of simulated time; an action lasts `ticks` of them.
+TICK = 0.04
 DEFAULT_TICKS = {"move_joints": 25, "move_ee": 25, "set_gripper": 10, "stay": 1}
 
-DESCRIPTION = """\
-One arm of a RoboDojo dual-arm robot (simulated in Isaac Sim): an ARX X5 arm with 6 joints and a parallel gripper; joint speed limit 5 rad/s.
-You operate <arm>. Poses are in the frame of its base: x, y, z in metres, orientation as a quaternion [qw, qx, qy, qz].
-Cameras: cam_head (fixed, above and behind the table) and <camera> (on the wrist).
-One tick is 0.04 s of simulated time (25 Hz).
-Actions, all in joint space:
-  move_joints {"joints": [6 floats, rad], "gripper": 0..1 optional, "ticks": n}: straight line in joint space over n ticks
-  move_ee {"pose": [x, y, z, qw, qx, qy, qz], base frame, metres, "gripper": 0..1 optional, "ticks": n}: inverse kinematics once, then as move_joints; fails when there is no solution
-  set_gripper {"gripper": 0..1, "ticks": n}: 1 is fully open
-  stay {"ticks": n}: stay where last commanded
-"""
+# What each arm, camera and action type is: the words body.json carries.
+ARM = "ARX X5 arm of a RoboDojo dual-arm robot (Isaac Sim): 6 joints, parallel gripper; joint speed limit 5 rad/s"
+ARMS = {"left_arm": ARM, "right_arm": ARM}
+CAMERAS = {
+    "cam_head": "fixed, above and behind the table",
+    "cam_left_wrist": "on the wrist of left_arm",
+    "cam_right_wrist": "on the wrist of right_arm",
+}
+ACTIONS = {
+    "move_joints": ActionSpec(
+        f"joints: 6 angles, rad; gripper: 0..1, optional; ticks: default {DEFAULT_TICKS['move_joints']}, {TICK} s each. "
+        "A straight line in joint space."
+    ),
+    "move_ee": ActionSpec(
+        "pose: [x, y, z, qw, qx, qy, qz] of the end effector in this body's frame, metres; gripper: 0..1, optional; "
+        f"ticks: default {DEFAULT_TICKS['move_ee']}, {TICK} s each. Inverse kinematics once, then as move_joints; "
+        "fails at once when there is no solution.",
+        poses=("pose",),
+    ),
+    "set_gripper": ActionSpec(f"gripper: 0..1, 1 is fully open; ticks: default {DEFAULT_TICKS['set_gripper']}, {TICK} s each."),
+    "stay": ActionSpec(f"ticks: default {DEFAULT_TICKS['stay']}, {TICK} s each. Stays where last commanded."),
+}
 
 
 class _NoPolicy:
@@ -85,7 +89,8 @@ class RoboDojoDriver(RobotDriver):
     """RoboDojo: two ARX X5 arms in Isaac Sim 5.1, one task at a time.
 
     Configuration (the --config JSON):
-        task                   RoboDojo task name, e.g. "stack_bowls" (a task change needs a new process)
+        task                   RoboDojo task name, e.g. "stack_bowls"
+        layout_id              the evaluation layout to start in, <task>_<layout_id>.json of the layout set, default 0
         env_cfg                RoboDojo env config under env_cfg/, default "arx_x5"
         device_id              GPU index, default 0
         layout_seed            evaluation layout set under Assets/Eval_Layout/RoboDojo/<env_cfg>/<seed>/, default 0
@@ -94,12 +99,13 @@ class RoboDojoDriver(RobotDriver):
         finish_on_episode_end  end the simulation when RoboDojo ends the episode (success or step limit), default true
         headless               default true
         record                 RoboDojo's own episode video, one frame per tick, one mp4 per camera, default false;
-                               saved in the conversation's robot/recorder/ when the scene is reset or the simulation closes
+                               saved in the conversation's robot/recorder/ when the simulation closes
     """
 
     def __init__(
         self,
         task: str,
+        layout_id: int = 0,
         env_cfg: str = "arx_x5",
         device_id: int = 0,
         layout_seed: int = 0,
@@ -109,6 +115,7 @@ class RoboDojoDriver(RobotDriver):
         record: bool = False,
     ) -> None:
         self.task = task
+        self.layout_id = int(layout_id)
         self.env_cfg_name = env_cfg
         self.device_id = int(device_id)
         self.layout_seed = int(layout_seed)
@@ -118,15 +125,12 @@ class RoboDojoDriver(RobotDriver):
         self.record = bool(record)
         self.app = None
         self.env = None
-        self.layout_id: int | None = None
         # Per arm: the action under way, {"id", "joints": [start, target], "gripper": [start, target], "ticks", "done"}.
         self._plans: dict[str, dict[str, Any]] = {}
         # Per arm: the last command, {"joints": [6], "gripper": 0..1}.
         self._last: dict[str, dict[str, Any]] = {}
-        # When recording: the observation taken after the last tick, which recorded its frame; None after a reset.
+        # When recording: the observation taken after the last tick, which recorded its frame; None before the first.
         self._observation: dict[str, Any] | None = None
-        # How many videos have been saved, for their names.
-        self._videos = 0
 
     @classmethod
     def config_path(cls) -> Path:
@@ -142,28 +146,25 @@ class RoboDojoDriver(RobotDriver):
             if task and number.isdigit():
                 layouts.append((task, int(number)))
         return [
-            SceneChoice(group=task, name=f"layout {number}", config={"task": task, "env_cfg": env_cfg, "layout_seed": layout_seed},
-                        scene={"task": task, "layout_id": number})
+            SceneChoice(group=task, name=f"layout {number}",
+                        config={"task": task, "layout_id": number, "env_cfg": env_cfg, "layout_seed": layout_seed})
             for task, number in sorted(layouts)
         ]
 
     # -- the robot ---------------------------------------------------------------
 
-    def describe(self, body: str) -> str:
-        text = DESCRIPTION.replace("<arm>", f"{body}_arm").replace("<camera>", f"cam_{body}_wrist")
-        return text + f"Task: {self.task}.\n"
+    def arms(self) -> dict[str, str]:
+        return dict(ARMS)
 
-    def arm_names(self) -> list[str]:
-        return list(ARMS)
+    def cameras(self) -> dict[str, str]:
+        # The cameras the environment has, each in CAMERAS' words: one missing there is a KeyError at start.
+        return {name: CAMERAS[name] for name in self._env().camera_manager.camera_names[0]}
 
-    def camera_names(self) -> list[str]:
-        return list(self._env().camera_manager.camera_names[0])
+    def actions(self) -> dict[str, ActionSpec]:
+        return dict(ACTIONS)
 
     def manifest(self) -> Manifest:
         return Manifest.read(MANIFEST_PATH)
-
-    def pose_parameters(self) -> dict[str, tuple[str, ...]]:
-        return {"move_ee": ("pose",)}
 
     # -- lifecycle ---------------------------------------------------------------------
 
@@ -220,23 +221,35 @@ class RoboDojoDriver(RobotDriver):
         config.eval_cfg["eval_num"] = eval_num
         OmegaConf.update(config, "camera.default_frequency", eval_cfg["observation"].get("collect_freq", 0), force_add=True)
         config.sim.seed = [0]
-        self.env = eval_env.create_eval_env(config, self.app)
-        self.env.step_lim = self.step_lim
+        env = self.env = eval_env.create_eval_env(config, self.app)
+        env.step_lim = self.step_lim
         if self.record:
             # RoboDojo's videos, in progress and done, go to the conversation's recorder/ instead of its eval_result/.
-            self.env._stream_dir = str(recorder_dir(self.folder))
+            env._stream_dir = str(recorder_dir(self.folder))
         else:
             # RoboDojo adds a frame to its episode video at every get_obs.
-            self.env._stream_vision = lambda env_idx, frame: None
-        logger.info("RoboDojo task %s ready (%d evaluation layouts)", self.task, len(self.env.seed_manager.seed_info))
+            env._stream_vision = lambda env_idx, frame: None
+        layouts = env.seed_manager.seed_info
+        if self.layout_id not in layouts:
+            raise RobotError(f"task {self.task} has no evaluation layout {self.layout_id} (it has {len(layouts)})")
+        env.reset(seed=[self.layout_id])
+        # What run_eval() does first: register the task's success checks (and score), without which
+        # RoboDojo counts an episode with no checks as already successful.
+        env.run_reward()
+        if hasattr(env, "get_score"):
+            env.get_score()
+        logger.info("RoboDojo task %s ready in layout %d of %d", self.task, self.layout_id, len(layouts))
 
     def close(self) -> None:
         env, app = self.env, self.app
         self.env = self.app = None
         if env is not None:
             try:
-                if self.record:
-                    self._save_video(env)
+                if self.record and env.video_writers.get(0):
+                    # Finish the episode's video, as recorder/<start time>_<camera>_<success|fail|unfinished>.mp4:
+                    # the time this process started, so a simulation started again does not write over it.
+                    tag = ("success" if env.success[0] else "fail") if env.end_flag[0] else "unfinished"
+                    env.save_video(0, os.path.join(env._stream_dir, f"{env.run_id}.mp4"), tag)
                 env.close()
             except Exception:
                 logger.exception("closing the RoboDojo environment failed")
@@ -323,9 +336,8 @@ class RoboDojoDriver(RobotDriver):
         return results
 
     def _plan(self, arm: str, action: dict[str, Any]) -> dict[str, Any]:
+        # Only ACTIONS' types get here: the simulation fails any other before it reaches the driver.
         kind, parameters = action["action_type"], action.get("parameters") or {}
-        if kind not in DEFAULT_TICKS:
-            raise _Refused(f"unknown action type {kind}; the action types are {sorted(DEFAULT_TICKS)}.")
         ticks = parameters.get("ticks", DEFAULT_TICKS[kind])
         if isinstance(ticks, bool) or not isinstance(ticks, int) or ticks < 1:
             raise _Refused(f"ticks must be a whole number >= 1, got {ticks!r}.")
@@ -365,28 +377,12 @@ class RoboDojoDriver(RobotDriver):
     # -- scenes --------------------------------------------------------------------------
 
     def load_scene(self, path: Path) -> None:
+        # start() has built the layout of the config; a saved scene of it puts its state back over that.
         scene = json.loads(Path(path).read_text(encoding="utf-8"))
-        if scene.get("task") != self.task:
-            raise RobotError(f"{path} is a scene of task {scene.get('task')!r}; this simulation runs {self.task!r}")
-        layout_id = int(scene["layout_id"])
-        env = self._env()
-        if layout_id not in env.seed_manager.seed_info:
-            raise RobotError(f"task {self.task} has no evaluation layout {layout_id} (it has {len(env.seed_manager.seed_info)})")
-        if self.record:
-            self._save_video(env)
-        self._observation = None
-        env.reset(seed=[layout_id])
-        # What run_eval() does first: register the task's success checks (and score), without which
-        # RoboDojo counts an episode with no checks as already successful.
-        env.run_reward()
-        if hasattr(env, "get_score"):
-            env.get_score()
-        self.layout_id = layout_id
-        self._plans.clear()
-        self._last.clear()
-        state = scene.get("state")
-        if state is not None:
-            _restore(env, state, self)
+        if (scene.get("task"), scene.get("layout_id")) != (self.task, self.layout_id):
+            raise RobotError(f"{path} is a scene of task {scene.get('task')!r} layout {scene.get('layout_id')!r}; "
+                             f"this simulation runs task {self.task!r} layout {self.layout_id}")
+        _restore(self._env(), scene["state"], self)
 
     def save_scene(self, path: Path) -> None:
         env = self._env()
@@ -394,15 +390,6 @@ class RoboDojoDriver(RobotDriver):
         Path(path).write_text(json.dumps(scene), encoding="utf-8")
 
     # -- internals ---------------------------------------------------------------------------
-
-    def _save_video(self, env) -> None:
-        """Finish RoboDojo's video of the episode so far, as recorder/<start time>_<n>_<camera>_<success|fail|unfinished>.mp4:
-        the time this process started, so a simulation started again does not write over earlier videos."""
-        if not env.video_writers.get(0):
-            return
-        tag = ("success" if env.success[0] else "fail") if env.end_flag[0] else "unfinished"
-        env.save_video(0, os.path.join(env._stream_dir, f"{env.run_id}_{self._videos}.mp4"), tag)
-        self._videos += 1
 
     def _env(self):
         if self.env is None:

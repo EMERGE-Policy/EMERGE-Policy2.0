@@ -12,14 +12,15 @@ action again to "see what happens": the first attempt may have taken effect.
 
 ## 1. Confirm the scene with a sensing node
 
-Use a read-only capability to observe the environment. Find one with the `catalog` tool: query the
-capabilities that read state (camera, state query, file reader) rather than the ones that act.
+Observe the environment with a node type that reads it and does not act on it (`list_node_types`,
+`describe_node_type`).
 
-- Create a small sensing node with `graph` and connect it to the input the node would have produced,
-  so downstream nodes can start once the observation lands.
-- Start it with `execution` and wait for the result.
-- If no sensing capability covers what the action changed, ask the user to check directly before
-  going further. Do not assume.
+- Add a small sensing node without a start condition, so it starts as soon as it is committed, and
+  connect its output where the failed node's result would have gone, so downstream nodes can start
+  once the observation lands.
+- Commit it; its ending reaches you as a notification.
+- If no node type can see what the action changed, ask the user to check directly before going
+  further. Do not assume.
 
 ## 2. Compare the observation with the intended effect
 
@@ -36,15 +37,13 @@ Decide which of these is true:
 
 ## 3. Fix forward
 
-Edit the graph to match the state you observed; never replay or rewind.
+Change the graph to match the state you observed; never replay or rewind.
 
 - Build on what exists. If the action completed, wire the existing result into the downstream
   nodes. If it partially completed, add a node that brings the environment to the state the rest of
   the plan assumes.
 - Where the state is still uncertain, insert an explicit sensing-and-correction step before the nodes
   that depend on it, so the uncertainty is resolved by an observation rather than an assumption.
-- Use `graph` to add or reconnect nodes and `execution` to start them. Keep
-  `acts_on_environment = True` on every node that acts on the environment.
 - Tell the user what you observed, what you changed, and why. A partial action is a fact they need.
 
 Never retry the failed action automatically, and never design a rollback. There is no rollback.

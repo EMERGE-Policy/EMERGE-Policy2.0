@@ -47,8 +47,8 @@ class _Closed(Exception):
     pass
 
 
-# The result given to tool calls a turn ended as `closed` never ran.
-NOT_EXECUTED_CLOSED = "not executed: session closed"
+# The result given to tool calls a turn ended as `closed` never ran; it says itself what to do about it.
+NOT_EXECUTED_CLOSED = "not executed: the session closed before this call ran. Call it again if it is still needed."
 
 
 class AgentLoop:
@@ -129,7 +129,7 @@ class AgentLoop:
 
         A reply the model is still producing is cancelled and not written; a tool already running
         finishes and its result is kept; the calls of the same reply not run yet each get the result
-        "not executed: session closed". No further model call is made.
+        `NOT_EXECUTED_CLOSED`. No further model call is made.
         """
         self._closing = True
         if self._inflight is not None:
@@ -247,7 +247,7 @@ class AgentLoop:
         if tool is None:
             result = error_result(call.name, f"unknown tool; available: {', '.join(t.name for t in self.tools) or 'none'}")
         else:
-            result = await tool.invoke(call.arguments)
+            result = await tool.invoke(call.arguments, ctx)
         self._emit(
             EventType.TOOL_FINISHED,
             ctx,

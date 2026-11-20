@@ -37,7 +37,8 @@
     "max_context_tokens": 1000000,
     "compact_threshold": 0.8,
     "max_retries": 3,
-    "limits": {}
+    "limits": {},
+    "permission_mode": "ask"
   },
   "runtime": {
     "stop_timeout": 30,

@@ -4,18 +4,15 @@ Each conversation has its own robot folder, `sessions/<session>/robot/`, next to
 simulation serves one conversation. The simulation's own files are at the top. Each body has a folder of its
 own, and a node of a body reads and writes only there:
 
-    manifest.json                   who owns which arm and camera                     simulation, at start
-    command.json                    the one command for the simulation               front end and simulation
     tick.json                       the tick of the latest snapshot, of every body   simulation
     scene                           the whole scene, saved over after every tick     simulation
-    launch.json                     which driver serves this conversation            front end
-    first_scene                     the scene the conversation began with            front end
+    launch.json                     which driver serves this conversation, and its   front end
+                                    config: the scene the world starts as included
     simulation.log                  the simulation's output, as a process of its own front end
     recorder/                       the driver's videos, when it records             driver
 
     <body>/                         one body's folder (`body_dir`): all a node of that body sees
-        body.json                   what the body owns: its arms and cameras         simulation, at start
-        body.md                     what the body is, in prose                       simulation, at start
+        body.json                   what the body is: its arms, cameras, actions     simulation, at start
         action.json                 per arm: who holds it, its current action        its node and simulation
         history.jsonl               every action that ended, one per line; debugging simulation
         state.json                  the latest state of its arms                     simulation
@@ -46,18 +43,16 @@ def body_dir(folder: Path, body: str) -> Path:
 # -- written once, at start ---------------------------------------------------------
 
 
-def manifest_path(folder: Path) -> Path:
-    """manifest.json of the robot folder: every body's arms and cameras, as the simulation checked them."""
-    return folder / "manifest.json"
-
-
 def body_path(folder: Path) -> Path:
-    """body.json of a body's folder: what that body owns, and nothing of the others."""
+    """body.json of a body's folder: what that body is, and nothing of the others.
+
+        {"base_pose": [x, y, z, qw, qx, qy, qz] or null,
+         "arms": {arm: what it is}, "cameras": {camera: where it is}, "actions": {action type: how to send it}}
+
+    The simulation writes it at start: the arms, cameras and action types the manifest gives the body, each with
+    the driver's words for it. It is the one place a body is described; whoever reads what a body is reads this.
+    """
     return folder / "body.json"
-
-
-def description_path(folder: Path) -> Path:
-    return folder / "body.md"
 
 
 # -- changed by both sides ----------------------------------------------------------
@@ -70,11 +65,6 @@ def action_path(folder: Path) -> Path:
 def history_path(folder: Path) -> Path:
     """history.jsonl of a body's folder: every action of the body that ended, for whoever debugs; nodes do not read it."""
     return folder / "history.jsonl"
-
-
-def command_path(folder: Path) -> Path:
-    """command.json of the robot folder: it is the simulation's, not a body's."""
-    return folder / "command.json"
 
 
 # -- snapshots ------------------------------------------------------------------------
@@ -112,7 +102,8 @@ def tick_path(folder: Path) -> Path:
 
 
 def scene_path(folder: Path) -> Path:
-    """The whole scene, in the driver's own format; the simulation starts from it."""
+    """The whole scene, in the driver's own format: a simulation started again carries on from it. Without
+    it, a simulation starts from the scene its launch names; recording a launch drops it."""
     return folder / "scene"
 
 
@@ -121,11 +112,6 @@ def scene_path(folder: Path) -> Path:
 
 def launch_path(folder: Path) -> Path:
     return folder / "launch.json"
-
-
-def first_scene_path(folder: Path) -> Path:
-    """The scene the conversation began with; the reset command goes back to it."""
-    return folder / "first_scene"
 
 
 def log_path(folder: Path) -> Path:

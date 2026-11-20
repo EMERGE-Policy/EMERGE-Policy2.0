@@ -36,6 +36,7 @@ import uuid
 from pathlib import Path
 
 from emerge.agent import MainAgent, Session, list_sessions
+from emerge.agent.permissions import Approver
 from emerge.callbacks import CallbackHandler, CallbackManager
 from emerge.config import WorkspaceConfig, api_key_missing, init_workspace, load_config
 from emerge.events import Event, EventType
@@ -110,6 +111,8 @@ class Application:
         self.agent: MainAgent | None = None
         self.session: Session | None = None
         self.closed = False
+        # How the interface asks the user to approve a call; given to every conversation's main agent.
+        self.approver: Approver | None = None
 
     @classmethod
     async def create(
@@ -155,6 +158,13 @@ class Application:
             await app.aclose()
             raise
         return app
+
+    def set_approver(self, approver: Approver | None) -> None:
+        """How the interface asks the user to approve a call (agent/permissions.py): from now on, in this
+        conversation and every one opened later. None leaves nobody to ask, as when running headless."""
+        self.approver = approver
+        if self.agent is not None:
+            self.agent.approver = approver
 
     async def open_session(self, session_id: str | None = None) -> Session:
         """Open `session_id`, else the most recent conversation, else a new one."""
@@ -203,7 +213,9 @@ class Application:
                 on_feedback=lambda item: agent and agent.on_feedback(item),
             )
             try:
-                agent = MainAgent(config, storage, runtime, registry, callbacks=self.callbacks, provider=self.provider)
+                agent = MainAgent(
+                    config, storage, runtime, registry, callbacks=self.callbacks, provider=self.provider, approver=self.approver
+                )
             except ConfigError as e:
                 raise StartupError(f"{e}. Set it in {config.config_path}.") from None
             session = await (Session.create(agent, session_id) if new else Session.open(agent))
