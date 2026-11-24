@@ -1,34 +1,29 @@
-"""What the main agent can build with: the registered node types, and the workspace's skills."""
+"""What the main agent can build with: the registered node types."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
 
-from emerge.agent.skills import Skill
-from emerge.agent.state import RunContext
+from emerge.agent.state import TurnContext
 from emerge.agent.tool import Tool, tool
-from emerge.agent.tools import ToolContext
+from emerge.agent.tools import MainAgentDeps
 from emerge.exceptions import ToolError
 from emerge.graph.registry import NodeEntry
 
 
 @tool
-def list_node_types(ctx: RunContext[ToolContext]) -> str:
+def list_node_types(ctx: TurnContext[MainAgentDeps]) -> str:
     """List every node type that can be placed in a graph: what it does, the outcomes it can end with,
     its input and output ports with their type tags, whether it acts on the environment, and whether it
     is code generated in this conversation.
 
     Look a type up with describe_node_type before relying on its parameters or outcomes.
     """
-    entries = ctx.deps.registry.catalog()
-    if not entries:
-        return "No node types are registered."
-    return "\n".join(_line(entry) for entry in entries)
+    return "\n".join(_node_type_summary(entry) for entry in ctx.deps.registry.catalog())
 
 
 @tool
-def describe_node_type(ctx: RunContext[ToolContext], name: str, version: str | None = None) -> str:
+def describe_node_type(ctx: TurnContext[MainAgentDeps], name: str, version: str | None = None) -> str:
     """Everything about one node type: what it does, its input and output ports with their type tags,
     its parameter schema, the outcomes it can end with, whether it acts on the environment, what it
     reads directly, and where its code comes from.
@@ -43,7 +38,7 @@ def describe_node_type(ctx: RunContext[ToolContext], name: str, version: str | N
     registry = ctx.deps.registry
     entry = registry.find_entry(name, version)
     if entry is None:
-        known = ", ".join(registry.names()) or "none"
+        known = ", ".join(registry.names())
         raise ToolError(f"no node type {name!r}{f' version {version!r}' if version else ''}; registered: {known}")
     data = entry.to_dict()
     versions = registry.versions(name)
@@ -55,34 +50,7 @@ def describe_node_type(ctx: RunContext[ToolContext], name: str, version: str | N
 TOOLS: list[Tool] = [list_node_types, describe_node_type]
 
 
-def use_skill_tool(skills: Sequence[Skill]) -> Tool | None:
-    """The tool that loads a skill of the workspace, its description listing them; None when there are none.
-
-    Made when the main agent starts, not at import: the skills it offers are the workspace's.
-    """
-    if not skills:
-        return None
-    listing = "; ".join(f"{skill.name}: {skill.description}" for skill in skills)
-
-    @tool(
-        description=(
-            "Load a skill of this workspace: a written procedure for a recurring situation. Load one when its "
-            f"description matches what you are about to do, then follow it. Available: {listing}"
-        )
-    )
-    def use_skill(ctx: RunContext[ToolContext], name: str) -> str:
-        """Args:
-        name: The skill's name.
-        """
-        skill = ctx.deps.skills.get(name)
-        if skill is None:
-            raise ToolError(f"no skill {name!r}; available: {', '.join(s.name for s in skills)}")
-        return f"Skill {skill.name}:\n\n{skill.body}"
-
-    return use_skill
-
-
-def _line(entry: NodeEntry) -> str:
+def _node_type_summary(entry: NodeEntry) -> str:
     parts = [f"{entry.name}: {entry.description or '(no description)'}"]
     parts.append(f"outcomes: {', '.join(entry.outcomes)}")
     if entry.inputs:

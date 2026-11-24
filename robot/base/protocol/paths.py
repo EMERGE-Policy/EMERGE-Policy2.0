@@ -4,12 +4,14 @@ Each conversation has its own robot folder, `sessions/<session>/robot/`, next to
 simulation serves one conversation. The simulation's own files are at the top. Each body has a folder of its
 own, and a node of a body reads and writes only there:
 
-    tick.json                       the tick of the latest snapshot, of every body   simulation
+    status.json                     the tick of the latest snapshot, of every body,  simulation
+                                    and how the task's episode stands at it
     scene                           the whole scene, saved over after every tick     simulation
+    recorder/<start>_<camera>.mp4   each camera's video, a frame every tick, when    simulation
+                                    the config records
     launch.json                     which driver serves this conversation, and its   front end
                                     config: the scene the world starts as included
     simulation.log                  the simulation's output, as a process of its own front end
-    recorder/                       the driver's videos, when it records             driver
 
     <body>/                         one body's folder (`body_dir`): all a node of that body sees
         body.json                   what the body is: its arms, cameras, actions     simulation, at start
@@ -20,6 +22,8 @@ own, and a node of a body reads and writes only there:
         obs/<tick>/state.json       the state of that tick, kept                     simulation
         obs/<tick>/observation.json the observation of that tick, kept               simulation
         obs/<tick>/<camera>.jpg     that tick's images                               simulation
+        obs/<tick>/<camera>_depth.npz
+                                    that tick's depth images, of cameras with depth  simulation
 
 A function below that takes a `folder` for one of those per-body files takes the body's folder, not the
 robot folder. Only this module decides where a file lives; everything else asks for it here.
@@ -28,6 +32,10 @@ robot folder. Only this module decides where a file lives; everything else asks 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from datetime import datetime
 
 
 def robot_dir(session_dir: Path | str) -> Path:
@@ -84,6 +92,11 @@ def image_path(folder: Path, tick: int, camera: str) -> Path:
     return tick_dir(folder, tick) / f"{camera}.jpg"
 
 
+def depth_path(folder: Path, tick: int, camera: str) -> Path:
+    """The camera's depth image of `tick`: NumPy's .npz, its H×W float32 array under "depth", metres."""
+    return tick_dir(folder, tick) / f"{camera}_depth.npz"
+
+
 def history_dir(folder: Path) -> Path:
     """`obs/`: one folder per tick that was published."""
     return folder / "obs"
@@ -93,9 +106,16 @@ def tick_dir(folder: Path, tick: int) -> Path:
     return history_dir(folder) / str(tick)
 
 
-def tick_path(folder: Path) -> Path:
-    """tick.json of the robot folder: written after every body has its snapshot of that tick."""
-    return folder / "tick.json"
+def snapshot_tick(folder: Path, path: Path) -> int | None:
+    """The tick of the snapshot that `path` is a file of, in the body's folder `folder`; None for any other path."""
+    tick = path.parent.name
+    return int(tick) if path.parent.parent == history_dir(folder) and tick.isdigit() else None
+
+
+def status_path(folder: Path) -> Path:
+    """status.json of the robot folder: the tick every body has its snapshot of, and the task's episode at that
+    tick (`snapshots.Episode`). Written after the snapshots, for whoever watches; nothing is decided on it."""
+    return folder / "status.json"
 
 
 # -- the simulation's own -------------------------------------------------------------
@@ -107,6 +127,17 @@ def scene_path(folder: Path) -> Path:
     return folder / "scene"
 
 
+def recorder_dir(folder: Path) -> Path:
+    """Where the simulation keeps its videos, when its config records; for people watching, nodes do not read them."""
+    return folder / "recorder"
+
+
+def video_path(folder: Path, started: datetime, camera: str) -> Path:
+    """The video of `camera` kept by the simulation that started recording at `started`: one per simulation, so a
+    simulation started again does not write over the earlier ones."""
+    return recorder_dir(folder) / f"{started:%Y-%m-%d_%H-%M-%S}_{camera}.mp4"
+
+
 # -- the front end's -------------------------------------------------------------------
 
 
@@ -116,8 +147,3 @@ def launch_path(folder: Path) -> Path:
 
 def log_path(folder: Path) -> Path:
     return folder / "simulation.log"
-
-
-def recorder_dir(folder: Path) -> Path:
-    """Where a driver keeps its videos (`RobotDriver.folder` is the robot folder); nodes do not read them."""
-    return folder / "recorder"

@@ -2,8 +2,11 @@
 
 A client is made for one body and reads and writes that body's folder only: what the body is, its state and
 observations (poses in its own frame), and its arms' actions. What it hands back is what was asked for, never
-where it lies: an observation's images come as absolute paths of image files, which are never rewritten.
-`body_names` says which bodies there are.
+where it lies: an observation's images and depth images come as absolute paths of files, which are never
+rewritten. `locate_pixels` turns pixels of one of those images into points of the body's frame, with the depth
+and the camera's matrices of the same snapshot. `body_names` says which bodies there are.
+
+An action says what an arm is to do, not for how long: the driver works out how many ticks it takes.
 
 Reading needs nothing but the conversation and the body. Holding, releasing and sending act on the robot, so
 they need to know who acts: `run` and `node`, written into the body's action.json as the holder of an arm and
@@ -30,14 +33,20 @@ its unfinished actions) does not stand in the way of the next one.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from robot.base.errors import ArmBusy, ArmHeld, BodyViolation, RobotError
 from robot.base.protocol.actions import Action, ActionFile, Arm, Holder, new_id
 from robot.base.protocol.fileio import read_json
-from robot.base.protocol.paths import body_dir, body_path, observation_path, robot_dir, state_path
+from robot.base.protocol.paths import body_dir, body_path, observation_path, robot_dir, snapshot_tick, state_path
+
+# How far around a located pixel, in pixels, the nearest and farthest depth are looked for.
+EDGE_RADIUS = 3
+
 
 def body_names(session_dir: Path | str) -> list[str]:
     """The bodies of the conversation's robot, by name: those its simulation has described. Empty before it has."""
@@ -80,14 +89,70 @@ class RobotClient:
         return read_json(state_path(self.folder, tick))
 
     def read_observation(self, tick: int | None = None) -> dict[str, Any] | None:
-        """The latest observation, or the one of `tick`: {"tick", "cameras": {camera: {"image", "intrinsics",
-        "extrinsics"}}, "extra"}, every camera this body sees, its extrinsics camera-to-body and its image the
-        absolute path of a JPEG file. None when there is no such observation."""
+        """The latest observation, or the one of `tick`: {"tick", "cameras": {camera: {"image", "depth",
+        "intrinsics", "extrinsics"}}, "extra"}, every camera this body sees. None when there is no such observation.
+
+        "image" is the absolute path of a JPEG file; "depth" that of the camera's depth image, an .npz file whose
+        H×W float32 array "depth" is in metres, NaN where nothing was measured, or None for a camera without
+        depth. The extrinsics take the camera's frame (OpenCV's) to the body's; how a pixel and its depth make a
+        point is in `protocol.snapshots`, and `locate_pixels` does it.
+        """
         observation = read_json(observation_path(self.folder, tick))
         if observation is not None:
             for camera in observation["cameras"].values():
                 camera["image"] = str(self.session_dir / camera["image"])
+                if camera["depth"] is not None:
+                    camera["depth"] = str(self.session_dir / camera["depth"])
         return observation
+
+    def locate_pixels(self, image: Path | str, pixels: Sequence[Sequence[float]]) -> dict[str, Any]:
+        """Where pixels of a snapshot's camera image lie in the body's frame, by the depth taken with that image.
+
+        `image` is the image's absolute path, as `read_observation` gives it: the depth, intrinsics and extrinsics
+        are those of the same camera at the same snapshot, never a later one's. A pixel is [u, v]: column u from
+        the left, row v from the top, fractions allowed. Returns {"camera", "points"}: for each pixel, in order,
+        {"pixel", "point", "depth", "depth_around"}: the point [x, y, z] the depth shows there, metres in the
+        body's frame (that of its end-effector poses), or None where nothing was measured; the depth itself; and
+        the nearest and farthest depth within EDGE_RADIUS pixels, which differ by centimetres where the pixel
+        lies on an edge.
+
+        Raises RobotError when `image` is not a camera image of this body's snapshots, its camera measures no
+        depth, or a pixel is outside it.
+        """
+        path = Path(image).resolve()
+        tick = snapshot_tick(self.folder, path)
+        observation = self.read_observation(tick) if tick is not None else None
+        cameras = observation["cameras"] if observation is not None else {}
+        camera = next((name for name, entry in cameras.items() if entry["image"] == str(path)), None)
+        if camera is None:
+            raise RobotError(f"{image} is not a camera image of body {self.body!r}; give one as read_observation gives it")
+        entry = cameras[camera]
+        if entry["depth"] is None:
+            raise RobotError(f"camera {camera!r} measures no depth")
+        with np.load(entry["depth"]) as archive:
+            depth = archive["depth"]
+        (fx, _, cx), (_, fy, cy), _ = entry["intrinsics"]
+        extrinsics = np.asarray(entry["extrinsics"])
+        height, width = depth.shape
+        points = []
+        for u, v in pixels:
+            if not (0 <= u <= width - 1 and 0 <= v <= height - 1):
+                raise RobotError(f"pixel {[u, v]} is outside the {width}x{height} image of {camera!r}")
+            column, row = round(u), round(v)
+            d = float(depth[row, column])
+            around = depth[max(row - EDGE_RADIUS, 0):row + EDGE_RADIUS + 1,
+                           max(column - EDGE_RADIUS, 0):column + EDGE_RADIUS + 1]
+            around = around[np.isfinite(around)]
+            point = None
+            if np.isfinite(d):
+                point = (extrinsics @ [(u - cx) * d / fx, (v - cy) * d / fy, d, 1.0])[:3].tolist()
+            points.append({
+                "pixel": [u, v],
+                "point": point,
+                "depth": d if np.isfinite(d) else None,
+                "depth_around": [float(around.min()), float(around.max())] if around.size else None,
+            })
+        return {"camera": camera, "points": points}
 
     def read_action(self, arm: str) -> dict[str, Any] | None:
         """The arm's current action, or the last one it did, with its status and result; None when it has had none.
@@ -126,9 +191,8 @@ class RobotClient:
             self._refuse_if_held(arm, entry)
             entry.holder = None
 
-    def send_action(self, actions: Mapping[str, Mapping[str, Any]], step: int) -> dict[str, str]:
-        """Send actions, {arm: {"action_type": ..., "parameters": {...}}}, decided on the snapshot of tick `step`;
-        "parameters" may be left out.
+    def send_action(self, actions: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
+        """Send actions, {arm: {"action_type": ..., "parameters": {...}}}; "parameters" may be left out.
 
         Actions sent together start with the same tick. Returns {arm: action id}. Nothing at all is sent
         when one of the arms or action types is not the body's (BodyViolation), when one of the arms is held
@@ -146,10 +210,8 @@ class RobotClient:
                 self._refuse_if_held(arm, entry)
                 self._refuse_if_busy(arm, entry)
                 ids[arm] = new_id()
-                entry.action = Action(
-                    id=ids[arm], run=self.run, action_type=action["action_type"],
-                    parameters=dict(action.get("parameters", {})), step=step,
-                )
+                entry.action = Action(id=ids[arm], run=self.run, action_type=action["action_type"],
+                                      parameters=dict(action.get("parameters", {})))
         return ids
 
     # -- the rules ---------------------------------------------------------------------

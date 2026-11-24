@@ -2,7 +2,8 @@
 
 Everything here exists to keep the request prefix stable: the system text and the tool list are
 built once and reused, history is only appended to, and compaction is the single operation that
-changes what came before.
+changes what came before. What a request sends of the history changes in one other place:
+`RecentImages` (agent/middleware.py) takes older images out, in batches so the prefix holds between them.
 """
 
 import json
@@ -10,7 +11,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from emerge.agent.messages import History, Turn
-from emerge.agent.state import RunContext
+from emerge.agent.state import TurnContext
 from emerge.exceptions import ModelError
 from emerge.models.client import ModelClient
 from emerge.models.types import Message, ModelRequest, ModelResponse, StreamDone, ToolSpec
@@ -154,7 +155,11 @@ class Compactor:
         if input_tokens > 0:
             self._measured = (message_count, input_tokens)
 
-    async def compact(self, history: History, run_context: RunContext | None = None) -> bool:
+    def forget_usage(self) -> None:
+        """The measured prefix was rewritten or rolled back; its count cannot size a later request."""
+        self._measured = None
+
+    async def compact(self, history: History, ctx: TurnContext | None = None) -> bool:
         """Summarize the oldest turns in place. Returns whether anything was compacted."""
         turns = history.turns
         if len(turns) <= 1:
@@ -174,21 +179,21 @@ class Compactor:
             # Only the previous summary would be folded, which barely shrinks anything and would cost
             # a model call on every request while the newest turn alone exceeds the keep budget.
             return False
-        summary = await self._summarize(turns[:index], run_context)
+        summary = await self._summarize(turns[:index], ctx)
         if not summary:
             return False
         history.compact(index, summary)
         # The prefix was rewritten, so the exact count and the cached system text are both stale.
-        self._measured = None
+        self.forget_usage()
         self.context.rebuild_system_prompt()
         return True
 
-    async def _summarize(self, turns: list[Turn], run_context: RunContext | None) -> str:
+    async def _summarize(self, turns: list[Turn], ctx: TurnContext | None) -> str:
         text = transcript([message for turn in turns for message in turn.messages])
         request = ModelRequest(messages=[Message.user(self.prompt.replace("{conversation}", text))])
         response = await call_model(self.client, request, stream=self.stream)
-        if run_context is not None:
-            run_context.record_usage(response.usage)
+        if ctx is not None:
+            ctx.record_usage(response.usage)
         return response.message.text.strip()
 
 

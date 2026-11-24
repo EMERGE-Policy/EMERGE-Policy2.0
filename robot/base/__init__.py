@@ -8,20 +8,21 @@ Three sides that never call each other, and the files they share:
     frontend/     the front end's side: start a simulation, stop it, start it over
     errors        the errors all sides raise
 
-An environment (e.g. robot/robodojo/) subclasses `RobotDriver` to run its simulator and `RobotClient`
-to give its nodes helpers for its own actions, then registers both in `frontend/registry`.
+An environment (e.g. robot/robodojo/) subclasses `RobotDriver` to run its simulator, registered by name in
+`frontend/registry`, and may subclass `RobotClient` to give its nodes helpers for its own actions.
 """
 
 from robot.base.client import RobotClient, body_names
 from robot.base.errors import ArmBusy, ArmHeld, BodyViolation, ManifestError, RobotError
 from robot.base.frontend import (
     Launch,
+    SimulationPhase,
     SimulationProcess,
+    SimulationStatus,
     environment_names,
-    load_client_class,
     load_driver_class,
+    read_launch,
     record_launch,
-    recorded_launch,
 )
 from robot.base.simulation import ActionSpec, RobotDriver, SceneChoice, run_simulation
 
@@ -36,12 +37,13 @@ __all__ = [
     "RobotDriver",
     "RobotError",
     "SceneChoice",
+    "SimulationPhase",
     "SimulationProcess",
+    "SimulationStatus",
     "body_names",
     "environment_names",
-    "load_client_class",
     "load_driver_class",
+    "read_launch",
     "record_launch",
-    "recorded_launch",
     "run_simulation",
 ]

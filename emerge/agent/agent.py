@@ -16,10 +16,13 @@ reaches it as notifications (see inbox.py).
 - Middleware, outermost first: `TurnControl` (so a turn can be interrupted), `StaleCallGuard` (a call
   the model decided on before the user's latest message or command does not run: the model decides
   again, having read it), `Approval` (the permission modes of agent/permissions.py: in `ask`, a call
-  that needs approval waits for the user), `PromptCacheKey`, and compaction.
-- Tools are the plain functions of agent/tools/, each handed the turn's `RunContext`, whose `deps` is
-  this conversation's `ToolContext`. The interface asks the user through `approver`; without one, a
-  call that needs approval in the `ask` mode is denied.
+  that needs approval waits for the user), `PromptCacheKey`, compaction, and `RecentImages` (a request
+  carries only its most recent images, `config.agent.max_images` and `keep_images`; innermost, so it
+  works on the request compaction rebuilt). The side requests go through `RecentImages` too.
+- Tools are its own, the plain functions of agent/tools/, and those it takes from the library
+  (emerge/tools_library/); each is handed the turn's `TurnContext`, whose `deps` is this conversation's
+  `MainAgentDeps`. The interface asks the user through `approver`; without one, a call that needs
+  approval in the `ask` mode is denied.
 - A node's question (`ask_main_agent`) is answered on the side, like Claude Code's /btw: a request
   with the same prefix as the main conversation (system text, tool definitions, the messages done so
   far) plus the question, with tools turned off. It neither waits for nor interrupts the running
@@ -45,12 +48,18 @@ from emerge.agent.inbox import Inbox, InboxItem, to_messages
 from emerge.agent.loop import AgentLoop, TurnResult
 from emerge.agent.memory import MemoryStore
 from emerge.agent.messages import History
-from emerge.agent.middleware import AgentMiddleware, CompactionMiddleware, MiddlewareChain, ModelHandler, ToolHandler
+from emerge.agent.middleware import (
+    AgentMiddleware,
+    CompactionMiddleware,
+    MiddlewareChain,
+    ModelHandler,
+    RecentImages,
+    ToolHandler,
+)
 from emerge.agent.permissions import Approval, Approver, PermissionMode
-from emerge.agent.skills import SkillStore
-from emerge.agent.state import RunContext, RunLimits
+from emerge.agent.state import TurnContext, TurnLimits
 from emerge.agent.tool import Tool, ToolResult, Toolset, error_result
-from emerge.agent.tools import ToolContext, catalog, execution, files, graph, memory, robot
+from emerge.agent.tools import MainAgentDeps, catalog, execution, files, graph, memory
 from emerge.callbacks import CallbackView, EventEmitter
 from emerge.config import WorkspaceConfig
 from emerge.events import Event
@@ -65,6 +74,10 @@ from emerge.runtime.feedback import Feedback
 from emerge.runtime.run import ENDED_STATUSES
 from emerge.runtime.service import RuntimeService
 from emerge.storage.base import PendingInput, Storage
+from emerge.tools_library import compute as library_compute
+from emerge.tools_library import files as library_files
+from emerge.tools_library import images as library_images
+from emerge.tools_library import robot as library_robot
 
 if TYPE_CHECKING:
     from emerge.agent.session import Session
@@ -121,14 +134,14 @@ class StaleCallGuard(AgentMiddleware):
         self.intent = intent
         self._stamps: dict[str, int] = {}
 
-    async def wrap_model_call(self, ctx: RunContext, request: ModelRequest, handler: ModelHandler) -> ModelResponse:
+    async def wrap_model_call(self, ctx: TurnContext, request: ModelRequest, handler: ModelHandler) -> ModelResponse:
         seen = ctx.intent_counter
         response = await handler(ctx, request)
         for call in response.message.tool_calls:
             self._stamps[call.id] = seen
         return response
 
-    async def wrap_tool_call(self, ctx: RunContext, call: ToolCall, handler: ToolHandler) -> ToolResult:
+    async def wrap_tool_call(self, ctx: TurnContext, call: ToolCall, handler: ToolHandler) -> ToolResult:
         stamp = self._stamps.pop(call.id, None)
         if stamp is not None and stamp != self.intent():
             return error_result(call.name, STALE_CALL)
@@ -147,7 +160,7 @@ class PromptCacheKey(AgentMiddleware):
     def __init__(self, key: str | None) -> None:
         self.key = key
 
-    async def before_model(self, ctx: RunContext, request: ModelRequest) -> ModelRequest | None:
+    async def before_model(self, ctx: TurnContext, request: ModelRequest) -> ModelRequest | None:
         return with_cache_key(request, self.key)
 
 
@@ -325,27 +338,25 @@ class MainAgent:
         self.usage = session.record.usage
         self.memory = MemoryStore(self.storage, self.session_dir)
         await self.memory.refresh()
-        self.skills = SkillStore(self.config.skills_dir)
         self.context = ContextBuilder(
             self._instructions(), runtime_info=self._runtime_info, system=session.record.system
         )
-        # What the tools work on: the deps of every turn's run context.
-        self.tool_context = ToolContext(
+        # What the tools work on: the deps of every turn's context.
+        self.deps = MainAgentDeps(
             session_dir=self.session_dir,
-            config=self.config,
-            storage=self.storage,
             runtime=self.runtime,
             registry=self.registry,
             session=session,
             memory=self.memory,
-            skills=self.skills,
         )
-        use_skill = catalog.use_skill_tool(self.skills.list())
+        # Its own tools and the library's it takes, in the order the model is shown them.
         self.tools = Toolset(
             [
                 *catalog.TOOLS,
-                *([use_skill] if use_skill is not None else []),
-                *robot.TOOLS,
+                *library_robot.TOOLS,
+                *library_files.TOOLS,
+                *library_images.TOOLS,
+                *library_compute.TOOLS,
                 *files.TOOLS,
                 *graph.TOOLS,
                 *execution.TOOLS,
@@ -374,6 +385,7 @@ class MainAgent:
             max_context_tokens=self.config.agent.max_context_tokens,
             compact_threshold=self.config.agent.compact_threshold,
         )
+        self.recent_images = RecentImages(limit=self.config.agent.max_images, keep=self.config.agent.keep_images)
         # Keyed per session: one conversation, one cached prefix.
         self._cache_key = session.id
         self.loop = AgentLoop(
@@ -381,8 +393,10 @@ class MainAgent:
             self.tools,
             self.builder,
             self.history,
-            MiddlewareChain([self.turns, guard, self.approval, PromptCacheKey(self._cache_key), compaction]),
-            RunLimits.from_config(self.config.agent.limits),
+            MiddlewareChain(
+                [self.turns, guard, self.approval, PromptCacheKey(self._cache_key), compaction, self.recent_images]
+            ),
+            TurnLimits.from_config(self.config.agent.limits),
             callbacks=self.events,
             stream=self.stream,
         )
@@ -455,7 +469,7 @@ class MainAgent:
 
     async def _run_turn(self, messages: Message | list[Message], *, continued: bool) -> None:
         session = self._require_session()
-        ctx = RunContext.create(self.session_dir, deps=self.tool_context, intent_counter=self.inbox.intent, run_id=session.id)
+        ctx = TurnContext.create(self.session_dir, deps=self.deps, intent_counter=self.inbox.intent, run_id=session.id)
         start = self.loop.continue_turn if continued else self.loop.run_turn
         task: asyncio.Task[TurnResult] = asyncio.create_task(
             start(messages, ctx, boundary_hook=self._at_boundary), name="main-agent-turn"
@@ -486,12 +500,11 @@ class MainAgent:
         self._emit(AGENT_TURN, phase="finished", finish_reason=finish, error=error, text=text)
         over.set()
 
-    async def _at_boundary(self, ctx: RunContext) -> bool | None:
+    async def _at_boundary(self, ctx: TurnContext) -> bool | None:
         """At each boundary: end the turn if interrupted; before a model call, take in the inbox."""
         if self.turns.interrupt_requested:
             return False
-        if self._status == "closing" or _awaiting_tool_results(self.history):
-            # Between a reply's tool calls and their results nothing else may go into the conversation.
+        if self._status == "closing" or self.history.awaiting_tool_results():
             return None
         messages = self._admit(self.inbox.take())
         if messages:
@@ -545,12 +558,13 @@ class MainAgent:
         """The main conversation's request as of now, ending with `text`, with tools turned off.
 
         Same system text, same tool definitions, the messages done so far: a reply whose tool calls
-        are still being answered is left out, so the prefix is the request that produced it.
+        are still being answered is left out, so the prefix is the request that produced it. Its images
+        go as that request sent them (`RecentImages`).
         """
         request = self.builder.build()
         messages = _answered(request.messages)
         request = request.model_copy(update={"messages": [*messages, Message.user(text)], "tool_choice": "none"})
-        return with_cache_key(request, self._cache_key)
+        return with_cache_key(self.recent_images.apply(request), self._cache_key)
 
     def _describe_node(self, run_id: str, node_id: str) -> str:
         try:
@@ -640,18 +654,6 @@ class MainAgent:
 
     def _emit(self, event_type: str, **payload: Any) -> None:
         self.events.emit_nowait(Event(type=event_type, payload=payload))
-
-
-def _awaiting_tool_results(history: History) -> bool:
-    """Whether the last reply's tool calls are still being answered."""
-    if not history.turns:
-        return False
-    messages = history.turns[-1].messages
-    for index in range(len(messages) - 1, -1, -1):
-        if messages[index].role == "assistant":
-            answered = {m.tool_call_id for m in messages[index + 1 :] if m.role == "tool"}
-            return any(call.id not in answered for call in messages[index].tool_calls)
-    return False
 
 
 def _answered(messages: list[Message]) -> list[Message]:

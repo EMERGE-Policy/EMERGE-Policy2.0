@@ -4,14 +4,15 @@
 
 | 文件 | 职责 | 主要调用方 |
 |---|---|---|
-| `service.py` | `RuntimeService`：运行时唯一对外入口，一个对话一个（它的存储就是这个对话的库）；持有本进程打开的运行（每个一个 `Supervisor`）和三个共享回调 handler（`JsonlTracer`、`FeedbackHandler`、`StreamHandler`） | 主 Agent 的工具与控制通道、`Session.open/close`、以后的 TUI/脚本 |
+| `service.py` | `RuntimeService`：运行时唯一对外入口，一个对话一个（它的存储就是这个对话的库）；持有本进程打开的运行（每个一个 `Supervisor`）和四个共享回调 handler（`JsonlTracer`、`NodeLog`、`FeedbackHandler`、`StreamHandler`） | 主 Agent 的工具与控制通道、`Session.open/close`、`Application`（打开与关闭对话）、TUI（`tui/app.py`） |
 | `run.py` | `Run`（对外快照）、`RunHandle`（服务里一个打开的运行：supervisor、提交锁、运行状态及其写库）、事件常量 `run.status` / `run.idle` | `service.py`、`mutations.py`、`checkpoint.py` |
 | `mutations.py` | 运行中改图：patch 提交、`graph.json` 草稿的提交/重置/状态、dry run、提交结果与影响说明 | `service.py`；`checkpoint.py`（写图文件、`commit_recorder`） |
 | `checkpoint.py` | 会话关闭时收尾（`close`），打开时接着跑（`resume`），恢复报告 | `RuntimeService.close_run` / `resume_run` |
 | `feedback.py` | 把运行事件变成给主 Agent 的 `Feedback`（立即或按窗口合并）；运行摘要 | 回调管理器；`RuntimeService.summary`；`MainAgent.on_feedback` |
 | `stream.py` | 按模式把事件放进外部订阅者的队列 | `RuntimeService.stream` |
+| `transcript.py` | 转录：把 agent 和节点的事件做成条目（思考、回复、工具调用和结果、收发的消息、日志记录、状态变化），同一个事件在哪儿都做出同样的条目；`NodeLog` 把每个节点实例的条目追加到它的 `node.log` | `RuntimeService`（挂 `NodeLog`）；TUI（`tui/state.py`、`tui/app.py`） |
 
-位置列的写法：`emerge/runtime/` 下的文件只写文件名（如 `service.py:156`），其他文件写 `emerge/` 起的路径。文中"实验确认"指在 `/data/yuqingchi/tmp/emerge-code-walkthrough/scratch/service/exp*.py` 里实际跑过。
+位置列的写法：`emerge/runtime/` 下的文件只写文件名（如 `service.py:156`），其他文件写仓库根起的路径（`emerge/...`、`tui/...`）。文中"实验确认"指在 `docs/emerge-code-walkthrough/scratch/service/exp*.py` 里实际跑过。
 
 ## RuntimeService：`service.py`
 
@@ -27,7 +28,7 @@
 | `config` | `WorkspaceConfig`；运行目录不取自它，取自 `storage.session_dir`（对话文件夹，service.py:115） | 必填 |
 | `registry` | 所有运行共用的节点注册表；接着跑时会往里注册固定版本的生成代码 | `get_active_registry()` |
 | `callbacks` | 外部 `CallbackManager`；不给时自建，`aclose` 时关闭 | 自建 |
-| `trace` | 是否挂 `JsonlTracer(partial(trace_file, 对话文件夹))`：全部运行的全部事件（含 `model.token`）写 `<对话文件夹>/runs/<run_id>/trace.jsonl`，无 run_id 的写 `<对话文件夹>/trace.jsonl`；收到 `run.finished` 关该运行的文件（service.py:122） | `True` |
+| `trace` | 是否挂 `JsonlTracer(partial(trace_file, 对话文件夹))` 和 `NodeLog(partial(node_log_file, 对话文件夹))`。前者把全部运行的事件（`model.token` 除外）写 `<对话文件夹>/runs/<run_id>/trace.jsonl`，无 run_id 的写 `<对话文件夹>/trace.jsonl`，收到 `run.finished` 关该运行的文件；后者把每个节点实例的转录一条条追加到 `runs/<run_id>/nodes/<节点>/<实例>/node.log`（service.py:122-125；`emerge/callbacks/tracers.py:23-42`；`emerge/runtime/transcript.py`） | `True` |
 | `on_feedback` | 给主 Agent 的回调（同步或异步）；None 时 `Feedback` 进 `service.feedback.queue` | None |
 | `feedback_interval` | 合并推送的窗口（秒） | 1.0 |
 | `summary_chars` | `summary()` 的字符上限 | 4000 |
@@ -35,8 +36,8 @@
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| `open()` | 构造后把 tracer（若有）、feedback、streams 加到回调管理器；handler 要绑定正在运行的事件循环，所以放在 `open()` 而不是 `__init__`（代码注释） | `service.py:127-140` |
-| 不经 `open()` 直接构造 | handler 没挂上：没有 trace、反馈、stream；自建的管理器未绑定事件循环，第一次 emit 抛 `RuntimeError` | `service.py:100-125`；`emerge/callbacks/manager.py:71-73` |
+| `open()` | 构造后把 tracer 和节点日志（若有）、feedback、streams 加到回调管理器；handler 要绑定正在运行的事件循环，所以放在 `open()` 而不是 `__init__`（代码注释） | `service.py:127-140` |
+| 不经 `open()` 直接构造 | handler 没挂上：没有 trace、节点日志、反馈、stream；自建的管理器未绑定事件循环，第一次 emit 抛 `RuntimeError` | `service.py:100-125`；`emerge/callbacks/manager.py:71-73` |
 | 外部管理器已绑定别的事件循环 | `add_handler` 抛 `RuntimeError` | `emerge/callbacks/manager.py:99-104` |
 | `aclose()` | 对 `_runs` 里每个未结束的运行调 `close_run`（等同会话关闭，状态 `closed`）；已 `finished`/`stopped` 的留在 `_runs` 里 | `service.py:142-146` |
 | `aclose()`，管理器是自建的 | `callbacks.aclose()`：每个 handler 处理完队列里剩下的事件后调 `close()`（feedback 立即发出未满窗口的 batch；stream 给每个订阅者放结束标记；tracer 关文件）；同一管理器上别人挂的 handler 也一起关 | `service.py:147-148`；`emerge/callbacks/manager.py:90-97` |
@@ -50,7 +51,7 @@
 
 | 方法 | 作用 | 前置条件 | 报错 / 拒绝 | 写存储 / 发事件 |
 |---|---|---|---|---|
-| `start_run(graph) -> Run` | 建运行并启动 `graph`（可为空图）；运行属于这个服务的对话 | 库里已有会话记录 | 库里没有会话：`StorageError`（`create_run`） | `runs` 新行、`sessions.current_run_id`、`graphs`、节点状态、`graph.json` 与 `runs.graph_file_digest`；`run.started`、`node.state`…、`run.status` |
+| `start_run(graph) -> Run` | 建运行并启动 `graph`（可为空图）；运行属于这个服务的对话 | 库里已有会话记录 | 库里没有会话：`StorageError`（`create_run`） | `runs` 新行、`session.current_run_id`、`graphs`、节点状态、`graph.json` 与 `runs.graph_file_digest`；`run.started`、`node.state`…、`run.status` |
 | `end_run(run_id) -> Run` | 明确结束运行，`finished` | 持有 | 已结束：`"run X is already finished"` | 节点 `stopping`→`stopped`、不可能再启动的 `skipped`；`runs.status`、`finished_at`；`node.state`…、`run.status`、`run.finished` |
 | `close_run(run_id) -> Run` | 会话关闭：停进程、保留节点状态，`closed` | 持有且未结束 | 已结束：`"run X is finished"` | 只写 `runs.status=closed`（`finished_at` 仍空）；`run.status`；不发 `run.finished` |
 | `resume_run(run_id) -> ResumeReport` | 打开会话时接着跑 `closed` 的运行 | 未持有；库里有；状态 `closed` | 已持有：`"already open"`；库里没有：`RuntimeControlError`；非 closed：`CheckpointError`；固定版本代码文件缺失：`RegistryError`；重跑补丁校验失败：`GraphValidationError` | 提问作废；旧实例补记 `stopped`、新实例登记；有重跑时 `graphs` 新版本；无草稿时 `graph.json` 与摘要；`runs.status`；`graph.patched`(source=resume)、`node.stale`、`node.state`、`run.status` |
@@ -157,20 +158,25 @@
 
 | 调用方 | 调用 | 位置 |
 |---|---|---|
-| `Session.open` | 对该会话库里每个 `closed` 的运行 `resume_run`，报告交给主 Agent | `emerge/agent/session.py:112` |
-| `Session.close` | 先 `agent.detach()`，再对本会话每个未结束的运行 `close_run` | `emerge/agent/session.py:121-130` |
-| 工具 `start_run` | 当前运行已结束（或没有）时用空图 `start_run`，再取 `graph_file_status().path` | `emerge/agent/tools/execution.py:28-43` |
-| 工具 `run_status`、`node_detail`、`show_graph` | `status`、`node_detail`、`graph` | `emerge/agent/tools/execution.py:46-82`；`emerge/agent/tools/graph.py:96-113` |
-| 工具 `pause`/`resume`/`stop_node`；用户控制通道 | `pause`/`resume`/`stop`，`RuntimeControlError` 转成工具错误或控制结果 | `emerge/agent/tools/execution.py:148-159`；`emerge/agent/control.py:103-125` |
-| 工具 `end_run(stopped)` | `stopped` 为真调 `stop(run_id)`，否则 `end_run` | `emerge/agent/tools/execution.py:113-124` |
-| 工具 `send_to_node` | `send_to_node`，按 `queued` 回复"已排队"或"已送达第 N 条" | `emerge/agent/tools/execution.py:127-143` |
-| 工具 `commit_graph` | 先 `commit_graph_file(dry_run=True)`（检查新增/替换的节点必须写 description），通过后再真正提交；同一份被拒的文件在同一版本下不再重交 | `emerge/agent/tools/graph.py:37-81` |
-| 工具 `reset_graph` | `reset_graph_file` | `emerge/agent/tools/graph.py:84-93` |
-| `MainAgent.on_feedback` | 未挂会话或正在关闭时丢弃；`ask` 另起分叉回答、经 `answer` 交回；其余作为通知进 inbox | `emerge/agent/agent.py:250-259,476-480` |
-| `MainAgent._run_info` | `runs()`、`summary()`、`graph_file_status()` | `emerge/agent/agent.py:542-552` |
-| `ToolContext.held_run_id` / `open_run_id` | 用 `runs()` 判断当前运行是否仍被持有、是否已结束 | `emerge/agent/tools/__init__.py:55-67` |
+| `Application._open` | `RuntimeService.open(storage, config, registry, callbacks=应用共用的管理器, on_feedback=lambda item: agent and agent.on_feedback(item))`（外部管理器，`aclose` 时只移除自己的 handler）；之后的步骤抛错时 `runtime.aclose()` | `emerge/application.py:199-231` |
+| `Application._close_session` | 先 `session.close()`，再 `runtime.aclose()` | `emerge/application.py:236-248` |
+| `Session.open` | 对该会话库里每个 `closed` 的运行 `resume_run`，报告交给主 Agent | `emerge/agent/session.py:115` |
+| `Session.close` | 先 `agent.detach()`，再对本会话每个未结束的运行 `close_run` | `emerge/agent/session.py:123-132` |
+| 工具 `start_run` | 当前运行已结束（或没有）时用空图 `start_run`，再取 `graph_file_status().path`；当前运行仍被持有且未结束时报错 `run X is still open; end_run first, or keep drawing in it` | `emerge/agent/tools/execution.py:23-42` |
+| 工具 `run_status`、`node_detail`、`show_graph` | `status`；`node_detail`；`status` 与 `graph` | `emerge/agent/tools/execution.py:45-88`；`emerge/agent/tools/graph.py:181-205` |
+| 工具 `pause`/`resume`/`stop_node`；用户控制通道 | `pause`/`resume`/`stop`，`RuntimeControlError` 转成工具错误或控制结果 | `emerge/agent/tools/execution.py:91-121,165-174`；`emerge/agent/control.py:103-125` |
+| 工具 `end_run(stopped)` | `stopped` 为真调 `stop(run_id)`，否则 `end_run` | `emerge/agent/tools/execution.py:124-138` |
+| 工具 `send_to_node` | `send_to_node`，按 `queued` 回复"已排队"或"已送达第 N 条" | `emerge/agent/tools/execution.py:141-159` |
+| 工具 `commit_graph` | 取 `graph_file_status().path` 读文件，`graph().version` 与文件摘要、`replace` 作被拒记录的键；先 `commit_graph_file(dry_run=True)`（检查新增/替换的节点必须写 description），通过后再真正提交；同一份被拒的文件在同一版本下不再重交 | `emerge/agent/tools/graph.py:68-163` |
+| `commit_graph` 的审批（`needs_approval=_commit_approval_text`，`ask` 权限模式下、非 dry run） | `graph_file_status().path` 读文件，`commit_graph_file(dry_run=True)` 预演；把新增或换实例、作用于环境的节点连同去向（取自 `fates`）列给用户批准；运行已结束、预演被拒、无改动或缺描述时不需批准 | `emerge/agent/tools/graph.py:39-65` |
+| 工具 `reset_graph` | `reset_graph_file`（工具只对未结束的运行） | `emerge/agent/tools/graph.py:166-178` |
+| `MainAgent.on_feedback` | 未挂会话或正在关闭时丢弃；`ask` 另起分叉回答（用 `graph()` 取提问节点的类型和描述）、经 `answer` 交回；其余作为通知进 inbox | `emerge/agent/agent.py:299-308,516-566` |
+| `MainAgent._run_info` | `runs()`、`summary()`；运行未结束时再 `graph_file_status()` | `emerge/agent/agent.py:597-611` |
+| `MainAgentDeps.run_id_to_inspect` / `run_id_to_change` | 用 `runs()` 判断当前运行是否仍被持有、是否已结束 | `emerge/agent/tools/__init__.py:76-89` |
+| TUI 侧栏 | `stream(run_id, ["values"])` 跟随当前运行；`runs()` 取运行状态 | `tui/app.py:320-351` |
+| TUI `/graph`、`/status` | `status`；`/graph` 另用 `graph` | `tui/app.py:675-730` |
 
-`apply_patch` 没有主 Agent 调用方：patch 工具不在主 Agent 的默认工具表里（决策记录［图文件：主 Agent 直接改磁盘上的文件］，HANDOFF.md:255），留给 TUI 和程序。包内没有调用 `RuntimeService.open` 的地方（阶段 9 的应用未实现）；`MainAgent` 的说明要求传 `on_feedback=lambda item: agent.on_feedback(item)`（`emerge/agent/agent.py:168-170`）。
+`apply_patch` 没有主 Agent 调用方：patch 工具不在主 Agent 的工具表里（决策记录［图文件：主 Agent 直接改磁盘上的文件］，HANDOFF.md:255；`emerge/agent/tools/graph.py:6-7`），包内和 `tui/` 都不调用它，留给程序和测试。`MainAgent` 的说明要求传 `on_feedback=lambda item: agent.on_feedback(item)`（`emerge/agent/agent.py:203-205`）。
 
 ## 运行记录：`run.py`
 
@@ -281,7 +287,7 @@
 
 | 变化（patch 操作 / 文件里的改法） | 状态要求 | 运行时动作 | 结果中的体现 |
 |---|---|---|---|
-| 新增节点（`add_node` / 文件加节点） | id 不存在，也不是本 patch 刚删掉的；整图校验通过 | 登记 `pending`（发 `node.state`）；全部新增登记完后统一判断：无启动边或某条边已满足 → 启动（整个运行暂停时以暂停状态启动）；再也满足不了 → `skipped` 并关闭它供给的输入；否则等待 | `diff.nodes.added`；`fates` 为 `started`/`never`/`waiting`；impact `added X[; starts after A, B]` |
+| 新增节点（`add_node` / 文件加节点） | id 不存在，也不是本 patch 刚删掉的；整图校验通过（含 id 不能是主 Agent 占用的 `main_agent`，`emerge/graph/validation.py:143-148`） | 登记 `pending`（发 `node.state`）；全部新增登记完后统一判断：无启动边或某条边已满足 → 启动（整个运行暂停时以暂停状态启动）；再也满足不了 → `skipped` 并关闭它供给的输入；否则等待 | `diff.nodes.added`；`fates` 为 `started`/`never`/`waiting`；impact `added X[; starts after A, B]` |
 | 新增节点，启动边指向已结束的节点 | 同上 | 用各节点当前实例已有的结局判断：结局符合（`*` 即任意已声明结局）→ 立即启动；以别的结局结束、或没有结局（`failed`/`stopped`/`skipped`）→ 立即 `skipped` | `fates[X]` 为 `started` 或 `never` |
 | 改启动边（`set_start_edges` / 文件 `start_when`） | 只能是 `pending`；文件里只调换条件顺序不算改动（`emerge/graph/spec.py:388-395`） | 原地更新，立即重判：满足 → 启动；不可能 → `skipped`；否则等 | `modified` 字段 `start_edges`；impact `modified X: start_edges`；`fates[X]` |
 | 删除节点（`remove_node` / 文件删节点） | 只能是 `pending`（开始过的提示改用停止，已结束的提示它留在图里）；不能同时被本 patch 替换；不能出现在非 `pending` 节点的启动边里；仍引用它的 `pending` 节点须在同一 patch 改启动边，否则校验失败 | 旧实例记 `skipped`（已非当前实例，只发 `node.stale`，不推给主 Agent）；它的订阅（两个方向）一并删除；它供给、且本 patch 没换到新来源的输入记为孤立，有进程的订阅方收到"关闭"；发给它的排队消息不再送达 | `diff.nodes.removed`；`removed_downstream[X]` = 旧图里的下游闭包（订阅 + 启动边，含环）；impact `removed X; inputs left without it: ...; start edges naming it: ...`（按旧图算，同一 patch 换了来源的输入也会列出） |
@@ -371,7 +377,7 @@
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| 主 Agent 一侧（阶段 8，先于 `close_run`） | `agent.detach()`：正在输出的回复取消且不写；正在执行的工具做完、结果照写；同一回复中未执行的工具调用补 `not executed: session closed`；分叉回答节点提问的任务取消 | `emerge/agent/session.py:18-22,121-130`；`emerge/agent/agent.py:358-382` |
+| 主 Agent 一侧（阶段 8，先于 `close_run`） | `agent.detach()`：正在输出的回复取消且不写；正在执行的工具做完、结果照写；同一回复中未执行的工具调用补 `NOT_EXECUTED_CLOSED`（"not executed: the session closed before this call ran. Call it again if it is still needed."）；分叉回答节点提问的任务取消 | `emerge/agent/session.py:18-22,123-132`；`emerge/agent/agent.py:419-443`；`emerge/agent/loop.py:51,127-133,198-201` |
 | `close(handle)` | `supervisor.shutdown(closing=True)`，然后 `set_status("closed")` | `checkpoint.py:111-114` |
 | 节点状态 | `_closing` 为真：`_set_state`、`_finish` 直接返回。库里每个节点保持关闭前的状态（`running` 仍是 `running`），不记 `stopped`、不触发启动边、不关闭输入、不发 `node.state`、不作废提问 | `supervisor.py:426-427,739-740,839-840` |
 | 进程 | 每个未退出的进程收到 stop；等退出，超 `stop_timeout` 强杀；等后台任务（替换的 `_start_after_exit` 此时不再启动新实例）；关 bus | `supervisor.py:428-433` |
@@ -386,7 +392,7 @@
 2. 状态不是 `closed` → `CheckpointError`（`checkpoint.py:123-124`）。
 3. `make_handle(record)`：新 `Supervisor` + `RunHandle`；handle 状态仍是 `closed`，所以此后到第 9 步之间 `refresh_status`、`on_idle` 都不起作用（`checkpoint.py:125`）。
 4. `load_run_state`：运行记录、最新的图（没有则用空图）、所有实例的节点状态、各端口保留的消息、`pending` 提问、未送达的排队消息（`checkpoint.py:127-129`；`emerge/storage/sqlite.py:898-912`）。
-5. `load_pinned_code`：图中每个带 `code` 且注册表里还没有该版本的节点，从 `code/<type>/v<N>.py` 注册；注册前该类型的当前实现若来自文件，再注册它一次，恢复为当前实现（`checkpoint.py:183-193`）。
+5. `load_pinned_code`：图中每个带 `code` 且注册表里还没有该版本的节点，从 `code/<type>/v<N>.py` 注册；注册前该类型的当前实现若来自文件，再注册它一次，恢复为当前实现（`checkpoint.py:180-193`）。
 6. 库里全部 `pending` 提问 `void_ask`（`checkpoint.py:132`）。
 7. `Supervisor.continue_run(graph, run_id, 节点状态, paused=runs.paused, on_commit=commit_recorder(handle, "resume"))`（`checkpoint.py:133-139`，见下表）。
 8. `write_graph_file(force=False)`；没写（有草稿）时读文件判断 `draft_stale`（`checkpoint.py:140-149`）。
@@ -561,12 +567,13 @@
 | `Feedback`, `FeedbackHandler`, `FeedbackKind` | `feedback.py` | 7 |
 | `GraphCommitResult`, `GraphFileStatus` | `mutations.py` | 7 |
 | `StopPolicy` | `policies.py` | 6 |
-| `LOG_FILE`, `NodeLaunch`, `NodeProcess`, `load_node_class`, `node_process_main` | `process.py` | 6 |
+| `NodeLaunch`, `NodeProcess`, `load_node_class`, `node_process_main` | `process.py` | 6 |
 | `RUN_IDLE`, `RUN_STATUS`, `Run`, `RunHandle` | `run.py` | 7 |
 | `NodeDelivery`, `NodeDetail`, `NodeView`, `RunStatusReport`, `RuntimeService` | `service.py` | 7 |
 | `REPLACEABLE_STATES`, `TERMINAL_STATES`, `LifecycleState`, `NodeRuntimeState`, `can_transition`, `check_transition` | `state.py` | 6 |
 | `STREAM_MODES`, `VALUES_EVENT`, `StreamHandler`, `StreamMode`, `Subscription` | `stream.py` | 7 |
 | `ContinueExecution`, `NodeFate`, `PatchExecution`, `RerunNode`, `Supervisor` | `supervisor.py` | 6（前四个是阶段 7 加的） |
+| `STATE_MARKS`, `NodeLog`, `Transcript`, `agent_entries`, `call_entry`, `entry_body`, `entry_heading`, `node_entries`, `reply_entries`, `result_entry` | `transcript.py` | 节点日志 |
 
 未导出：`run.ENDED_STATUSES`、`run.create_run`（主 Agent 直接 `from emerge.runtime.run import ENDED_STATUSES`）；`mutations` 的函数（`apply`、`preview`、`commit_graph_file`、`write_graph_file`、`graph_file_status`、`reset_graph_file`、`render_graph_file`、`commit_recorder`、`holds_draft`）；`checkpoint.close`、`resume`、`load_pinned_code`；`supervisor.OnCommit`；`stream.ValuesProvider`。`mutations.__all__` 另外重导出 `NodeFate`（`mutations.py:36-47`）。
 
@@ -579,7 +586,7 @@
 5. **没改变任何东西的编辑也产生新版本**：`apply_graph_patch` 只对"没有编辑"的 patch 返回原图（`emerge/graph/patch.py:156-157`），其余一律版本加一（`emerge/graph/patch.py:161-162`）；`_committed` 固定 `changed=True`（`mutations.py:206`）。实验：把 running 节点的描述设成原值，结果 `committed=True, changed=True`，版本 0→1，diff 为空，发了 `graph.patched`。与 `changed` 的字段说明（`mutations.py:60`）不符；只影响 `apply_patch`，文件提交算出的 patch 只含真实改动。
 6. **恢复报告的排队消息条数口径不对**：`queued_messages=len(state.queued_messages)`（`checkpoint.py:172`）取整个运行所有未送达的行（`emerge/storage/sqlite.py:911`），包括永远不会启动的实例（被删除的 `pending` 节点、`pending` 时被替换的旧实例）的消息，也包括本次打开时实例一启动就已交出的消息（`continue_run` 已先 `attach`）。实验：给 `pending` 节点 p 发消息、删掉 p、关闭再打开，报告仍写 "1 queued message(s) wait for nodes that have not started"。
 7. **被删除的 `pending` 节点在运行摘要里一直是 `pending`**：删除时在非当前实例下记 `skipped`，bus 只发 `node.stale`（`supervisor.py:463-467`；`bus.py:246-249`），feedback 对 `node.stale` 只删提问（`feedback.py:148-150`），节点视图既不更新也不删除。实验：删除 p 后图里只剩 v，摘要仍列 `p: pending`。
-8. **全新进程里打开会话后，生成类型的"当前实现"可能退回旧版本**：`register` 总把新注册的版本设为当前实现（`emerge/graph/registry.py:203`），`load_pinned_code` 只在注册前已有来自文件的当前实现时才还原（`checkpoint.py:190-193`）。全新进程里生成类型都还没注册：只有节点固定 v1、v2 文件已存在时，当前实现变成 v1（v2 不会被载入）；两个节点分别固定 v1、v2 时，还原步骤又把先载入的 v1 设回当前，结果取决于节点在图中的顺序。实验（图中依次是固定 v1 的 x、固定 v2 的 y）：结束后 `find_entry("gen_echo")` 是 v1，`pin("gen_echo")` 返回 "1"，之后不写 `code` 的新节点会固定到 v1。与函数说明"目录显示的当前实现不变"（`checkpoint.py:184-185`）不符。
+8. **全新进程里打开会话后，生成类型的"当前实现"可能退回旧版本**：`register` 总把新注册的版本设为当前实现（`emerge/graph/registry.py:203`），`load_pinned_code` 只在注册前已有来自文件的当前实现时才还原（`checkpoint.py:190-193`）。全新进程里生成类型都还没注册：只有节点固定 v1、v2 文件已存在时，当前实现变成 v1（v2 不会被载入）；两个节点分别固定 v1、v2 时，还原步骤又把先载入的 v1 设回当前，结果取决于节点在图中的顺序。实验（图中依次是固定 v1 的 x、固定 v2 的 y）：结束后 `find_entry("gen_echo")` 是 v1，`pin("gen_echo")` 返回 "1"，之后不写 `code` 的新节点会固定到 v1。与函数说明"目录显示的当前实现不变"（`checkpoint.py:184-185`）不符。经 `Application` 打开时不会出现：`load_registry` 先按版本从旧到新注册对话里全部生成代码（`emerge/application.py:268-274`），`load_pinned_code` 发现版本已在就跳过；只在注册表没有预先载入生成代码（直接用 `RuntimeService`、测试）时出现。
 9. **重新打开一个已全部结束的运行，不推"图已空闲"**：`continue_run` 判定空闲时调度 `on_idle`，执行时 handle 状态仍是 `closed`，早返回（`run.py:137`），之后 `reopen()` 只改状态（`run.py:122-125`）。实验：重开后状态 `idle`，`run.idle` 0 条、反馈 0 条。计划 run.py 一条要求所有节点终止时立即通知主 Agent；这里只有恢复报告首行写了 `now idle`。
 10. **`forget` 被还在排队的事件撤销；没见过的 run 摘要写 `running`**：`close_run` 在 feedback 处理 `run.status closed` 之前就 `forget`（`service.py:177-179`），事件随后经 `_view` 重建视图，状态 `closed`、没有节点（`feedback.py:142,230-234`）。`summary()` 对没有视图的 run_id 返回 `run <id>: running`（`feedback.py:205`）。实验均确认；主 Agent 只对持有的运行取摘要，影响小。
 11. **中途失败不回滚**：`resume_run` 中 `continue_run` 抛错时，提问已作废（`checkpoint.py:132`），新 bus 的分发任务已启动且无人关闭（`supervisor.py:235-238`），handle 未登记，运行仍 `closed`。实验：删掉一个类型的注册后 `resume_run` 抛 `GraphValidationError`，库里 `pending` 提问 0 条，`bus:<run_id>` 任务仍在。`start_run` 在登记 handle（`service.py:160`）之后任一步抛错，handle 同样留在 `_runs` 里。

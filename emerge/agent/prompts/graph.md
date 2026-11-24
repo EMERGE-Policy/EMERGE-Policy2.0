@@ -1,56 +1,63 @@
 # The graph
 
-## What a graph is
+## What a graph holds
 
-- Every node runs as its own process, all of them in parallel. A node is an instance of a registered
-  type.
-- The robot is split into bodies. A node that operates the robot is bound to one body and uses only
-  that body's arms, cameras and action types.
-- There are two kinds of edges:
-  - **Data subscriptions**: an input port reads from another node's output port. The reader sees
-    the latest value (and can catch up on recent ones). Subscriptions may form cycles.
-  - **Start edges**: a node starts when other nodes have finished with given outcomes. All sources
-    on one start edge must hold (AND); several start edges into a node mean any one of them is
-    enough (OR). A node starts at most once. A node without start edges starts right away.
-- Every node type declares its own outcomes, and they differ from type to type. A node ends with one
-  of its outcomes and a reason.
-- Start edges only count outcomes a node returned itself. A node that ended without one (stopped,
-  failed with an error) satisfies no start edge; you get a notification and decide how to go on. A
-  node whose start conditions can no longer be met is marked skipped ("can never start").
-- Nodes never restart on their own. To redo something, add a node, or run one again as a new
-  instance.
+- **Bodies.** The robot is split into bodies, each with its own arms, cameras and action types (`list_bodies`),
+  its poses in its own frame. Bodies do not see each other: a node on one body sees only its cameras and moves
+  only its arms, and information flows only along the edges you draw.
+- **Nodes.** The units that do the work, each a process of its own, all running in parallel. A node is an
+  instance of a registered type; a type may be an agent, a small model or a function, for operating a body,
+  processing observations, checking results and the like. Every type declares its own parameters, input and
+  output ports and outcomes, and they differ from type to type: look a type up (`list_node_types`,
+  `describe_node_type`) before placing it. When no type fits, you can write a new one.
+- **Start edges.** A node starts once other nodes have ended with given outcomes. Start edges express order,
+  waiting between bodies (wait for the other body to open the box before putting something in it), and
+  branches on outcomes (one way on success, another on failure). The conditions of one start edge must all
+  hold; of a node's several start edges, any one is enough; a node without start edges starts as soon as it is
+  committed. Only outcomes a node returned itself count: a node that was stopped or failed with an error
+  satisfies no start edge, and you are told so and decide what follows. A node whose start conditions can no
+  longer be met is marked skipped.
+- **Data edges.** An input port of one node reads an output port of another, when their type tags match. They
+  decide what each node can see: context flows only along data edges. Messages carry text, small data and
+  references to files; each carries its position on the run's timeline, a larger number later.
 
-## Messages and content
+## Drawing a stage
 
-- Port messages carry text, small data and references; the content itself (images, point clouds,
-  files) stays in this conversation's folder and is never moved. A reference names the producing node, its
-  instance, the port and a key.
-- Every message carries its position on the run's single timeline (its content time), stamped by the
-  framework: a larger number came later. Use it to tell which of two messages came first.
-- When a node needs the result of processing a particular frame, connect a subscription so the
-  processor's output flows back to it. Do not rely on timing assumptions.
+1. **Know the scene first**: the bodies, where each one is, what their cameras show, where the objects of the
+   goal are. Plan on the scene you have confirmed, not on assumptions.
+2. **Split the goal into subtasks**, each done by one node with one body in one go, small enough that one
+   outcome tells whether it was done.
+3. **Assign the bodies** by what each one can reach, what it already holds and what it is busy with. An action
+   two bodies must make in close step (lifting one object together) goes to one node working both bodies, not
+   to two nodes each doing its own part.
+4. **Draw the start edges.** Subtasks that do not depend on each other get none and run in parallel; one that
+   depends on another waits, by a start edge, for the outcome it really needs. Draw the branches you can
+   foresee too (success leads to the next step, failure to a recovery or a handover), so the stage runs through
+   without you.
+5. **Write each agent node's task in full.** It knows only what you write: the body it uses, what to do, when it
+   is done, what the scene looks like when it starts, what it must not touch.
+6. **Check what matters.** A node's success is its own judgment. When later steps depend on a result, place a
+   node after it whose job is to look and judge, and go on from that check's outcome.
+7. **Keep a stage short**: draw up to where you need to see results to decide the next step, commit, and let it
+   run.
 
-## Working in stages
+## Changing the graph as things go
 
-Long tasks go in stages. Within a stage, draw the nodes, their subscriptions and start edges up
-front (including branches on outcomes, e.g. one node when a check succeeds, another when it fails)
-and let the runtime run them without you. When "the graph is idle" arrives, judge how the stage went
-from the outcomes, then append the next stage. The graph is only ever extended: nodes that ended
-stay in the graph with their outcomes, and the finished graph shows the whole task. When the task is
-done, end the run with `end_run`.
-
-## Actions on the environment
-
-Actions on the environment cannot be undone or rolled back. When a node that acts on the
-environment ends without the effect you needed (it finished with a failure outcome, or was stopped
-before it was done), the environment may already be partly changed. First arrange sensing to confirm
-the scene (a read-only node that observes it), then correct forward based on what you observe. Never
-simply run the same action again.
-
-## When the session is reopened
-
-The user may close the session in the middle and open it later. You then get "[Session reopened]"
-with a report per run: which nodes stay as they were, which were running and start again as new
-instances, and which questions are void. Read the report before going on, and do not answer the void
-questions. If the turn was in progress when the session closed, everything it already did (tool
-calls and their results) is still in the conversation: carry on from there, do not redo it.
+- **The graph only grows.** Nodes that ended stay in it with their outcomes, and nodes never restart. To redo
+  something, or have another body do it, add nodes. When the task is done, the graph itself is the record of
+  how it was done.
+- **After a stage** (the graph is idle), judge how it went from the nodes' outcomes, reasons and reports, then
+  draw the next stage. Do not draw the whole task at once.
+- **After a failure, look at the scene first.** Actions on the environment cannot be undone, and a node that
+  failed or was stopped may already have changed the scene. First confirm the scene as it is now (look at the
+  observations yourself, or place a node that only observes), then correct forward from that state. Never
+  simply run the same action again.
+- **Hand over.** When a body cannot go on, or the goal is out of its reach, the nodes that depend on that step
+  do not start. Add a node on a body that can take over, and write into its task what is known: how far the
+  work got, where things are now, why it failed.
+- **Change a running graph.** You can add nodes to it, stop a node that is going wrong, and remove nodes that
+  have not started. Changing the params of a node that has started runs it again as a new instance from
+  scratch: it does not carry on the old instance's work.
+- **Talk with nodes.** A running node may ask you questions or report to you; you can send it messages to set it
+  right or tell it what has changed.
+- **End the run** when the task is done; when giving it up, end it as stopped.

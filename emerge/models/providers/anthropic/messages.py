@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -143,7 +144,8 @@ class AnthropicMessagesProvider(ModelProvider):
             "model": self.model.name,
             "max_tokens": request.max_output_tokens or options.max_output_tokens,
             "messages": messages,
-            # Anthropic only caches when asked; automatic caching moves the breakpoint to the end as history grows.
+            # Automatic caching follows the growing history; explicit breakpoints below keep its
+            # reusable tools, system and previous request reachable when that suffix changes.
             # It looks a prefix up by its content, so request.cache_key is not needed and not sent.
             "cache_control": {"type": "ephemeral"},
         }
@@ -170,7 +172,10 @@ class AnthropicMessagesProvider(ModelProvider):
         extra = dict(request.extra)
         if extra_body or "extra_body" in extra:
             extra["extra_body"] = extra_body | extra.get("extra_body", {})
-        return params | extra
+        if any(key in extra for key in ("tools", "system", "messages")):
+            # Raw content overrides may use other SDK shapes and their own breakpoint policy.
+            return params | extra
+        return _cache_breakpoints(params | extra)
 
     def _messages(self, request: ModelRequest) -> tuple[str, list[dict[str, Any]]]:
         system: list[str] = []
@@ -252,6 +257,48 @@ class AnthropicMessagesProvider(ModelProvider):
             usage=_usage(message.usage),
             finish_reason=_FINISH.get(message.stop_reason or "end_turn", "other"),
         )
+
+
+def _cache_breakpoints(params: dict[str, Any]) -> dict[str, Any]:
+    """Keep stable prefixes reusable independently of the automatic end-of-history breakpoint.
+
+    Anthropic writes only at breakpoints and looks back at most 20 blocks from each one. A changed
+    tool_choice (node questions) or image presence invalidates messages, but not tools/system;
+    compaction can change system while tools stay reusable. The user message before the latest
+    assistant is the previous model request's end, even after a large batch of tool results/notices.
+    Three explicit points plus the automatic one fit the API's four-point limit.
+
+    A caller supplying explicit breakpoints or raw body overrides owns that policy. Never mutate
+    native items in history: their contents must replay verbatim on subsequent requests.
+    """
+    control = params.get("cache_control")
+    if not control or any(key in params.get("extra_body", {}) for key in ("cache_control", "tools", "system", "messages")):
+        return params
+    tools = params.get("tools", [])
+    system = params.get("system", [])
+    messages = params["messages"]
+    blocks = [*tools, *(system if isinstance(system, list) else []),
+              *(block for message in messages for block in message["content"])]
+    if any("cache_control" in block for block in blocks):
+        return params
+
+    params = deepcopy(params)
+    if tools:
+        params["tools"][-1]["cache_control"] = dict(control)
+    if system:
+        if isinstance(system, str):
+            params["system"] = [{"type": "text", "text": system}]
+        params["system"][-1]["cache_control"] = dict(control)
+    seen_assistant = False
+    for message in reversed(params["messages"]):
+        if message["role"] == "assistant":
+            seen_assistant = True
+        elif seen_assistant:
+            for block in reversed(message["content"]):
+                if block["type"] in ("image", "document", "tool_result") or (block["type"] == "text" and block["text"]):
+                    block["cache_control"] = dict(control)
+                    return params
+    return params
 
 
 def _usage(usage: Any) -> Usage:

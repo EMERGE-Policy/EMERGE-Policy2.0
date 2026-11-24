@@ -9,14 +9,16 @@ tool reaches a model half described. No prompt file explains tools: a rule about
 in that tool's docstring.
 
 What a tool works on (a conversation's folder, its runtime...) is not an argument: a tool whose first
-parameter is annotated `RunContext` is handed the turn's run context when it is called, and reaches it
-through `ctx.deps`, as with Pydantic AI's `RunContext` or the OpenAI Agents SDK's `RunContextWrapper`.
-That parameter is left out of the schema. Tools are plain functions defined once, at import.
+parameter is annotated `TurnContext` is handed the turn's context when it is called, and reaches what it
+works on through `ctx.deps`, as with Pydantic AI's `RunContext` or the OpenAI Agents SDK's
+`RunContextWrapper`. That parameter is left out of the schema. Tools are plain functions defined once, at
+import, and an agent takes the ones whose `TurnContext[X]` its deps satisfy: the library's
+(emerge/tools_library/) work for every agent; an agent's own tools live with it.
 
-A tool that acts on the real world declares `needs_approval`: in the `ask` permission mode its calls wait
-for the user's approval (agent/permissions.py). It is True, or a function of the run context and the
-call's validated arguments that returns what the user is asked to approve, or None when the call needs
-no approval.
+A tool that acts on the real world declares `needs_approval`; whether anyone is asked before such a call is
+the agent's choice (the main agent's permission modes, agent/permissions.py). It is True, or a function of
+the turn context and the call's validated arguments that returns what the user is asked to approve, or
+None when the call needs no approval.
 
 Arguments are validated with Pydantic; bad arguments and exceptions inside the tool become an error
 result for the model instead of aborting the loop.
@@ -31,7 +33,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
-from emerge.agent.state import RunContext
+from emerge.agent.state import TurnContext
 from emerge.exceptions import ToolError
 from emerge.models.types import ImagePart, Message, ToolSpec
 
@@ -40,9 +42,9 @@ _SECTION = re.compile(r"^(args|arguments|parameters|returns?|raises|yields|examp
 _PARAMETER_SECTIONS = frozenset({"args", "arguments", "parameters"})
 _ARG_ENTRY = re.compile(r"^(\*{0,2}\w+)\s*(?:\(([^)]*)\))?\s*:\s*(.*)$")
 
-# Whether a call needs the user's approval before it runs: never, always, or as a function of the run context
+# Whether a call needs the user's approval before it runs: never, always, or as a function of the turn context
 # and the call's validated arguments, returning what the user is asked to approve or None for no approval.
-NeedsApproval = bool | Callable[[RunContext, dict[str, Any]], Awaitable[str | None] | str | None]
+NeedsApproval = bool | Callable[[TurnContext, dict[str, Any]], Awaitable[str | None] | str | None]
 
 
 class ToolResult(BaseModel):
@@ -77,7 +79,7 @@ class Tool:
         self.args_model = args_model
         self.spec = ToolSpec(name=self.name, description=self.description, parameters=_without_titles(args_model.model_json_schema()))
 
-    async def approval(self, arguments: dict[str, Any], ctx: RunContext | None = None) -> str | None:
+    async def approval(self, arguments: dict[str, Any], ctx: TurnContext | None = None) -> str | None:
         """What the user is asked to approve before this call runs, in words for a person; None when the call
         needs no approval. A call whose arguments do not validate needs none: it fails on them anyway."""
         if self.needs_approval is False:
@@ -91,8 +93,8 @@ class Tool:
         text = self.needs_approval(ctx, values)
         return await text if inspect.isawaitable(text) else text
 
-    async def invoke(self, arguments: dict[str, Any], ctx: RunContext | None = None) -> ToolResult:
-        """Run the tool on the model's arguments; `ctx` is handed to a tool that takes the run context."""
+    async def invoke(self, arguments: dict[str, Any], ctx: TurnContext | None = None) -> ToolResult:
+        """Run the tool on the model's arguments; `ctx` is handed to a tool that takes the turn context."""
         if set(arguments) == {"_raw"}:
             return _error(self.name, f"arguments are not valid JSON: {arguments['_raw']}")
         try:
@@ -102,7 +104,7 @@ class Tool:
             return _error(self.name, "invalid arguments", details)
         kwargs = {field: getattr(args, field) for field in type(args).model_fields}
         if self.takes_context and ctx is None:
-            return _error(self.name, "this tool works on a run context, and none was given")
+            return _error(self.name, "this tool works on a turn context, and none was given")
         try:
             value = self.fn(ctx, **kwargs) if self.takes_context else self.fn(**kwargs)
             if inspect.isawaitable(value):
@@ -163,7 +165,7 @@ def tool(
 
 
 def _args_model(fn: Callable[..., Any], tool_name: str) -> tuple[bool, type[BaseModel]]:
-    """Whether the tool takes the run context first, and the model of the arguments the model gives."""
+    """Whether the tool takes the turn context first, and the model of the arguments the model gives."""
     signature = inspect.signature(fn)
     try:
         hints = inspect.get_annotations(fn, eval_str=True)
@@ -171,7 +173,7 @@ def _args_model(fn: Callable[..., Any], tool_name: str) -> tuple[bool, type[Base
         raise ToolError(f"tool {tool_name!r} has unresolvable type annotations: {e}") from None
     descriptions = _arg_descriptions(inspect.getdoc(fn) or "")
     parameters = list(signature.parameters.items())
-    takes_context = bool(parameters) and _is_run_context(hints.get(parameters[0][0]))
+    takes_context = bool(parameters) and _is_turn_context(hints.get(parameters[0][0]))
     fields: dict[str, tuple[Any, Any]] = {}
     for param_name, param in parameters[1:] if takes_context else parameters:
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
@@ -190,8 +192,8 @@ def _args_model(fn: Callable[..., Any], tool_name: str) -> tuple[bool, type[Base
     )
 
 
-def _is_run_context(annotation: Any) -> bool:
-    return annotation is RunContext or typing.get_origin(annotation) is RunContext
+def _is_turn_context(annotation: Any) -> bool:
+    return annotation is TurnContext or typing.get_origin(annotation) is TurnContext
 
 
 def _without_titles(schema: Any) -> Any:

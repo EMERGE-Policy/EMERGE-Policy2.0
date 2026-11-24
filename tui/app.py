@@ -6,6 +6,14 @@ It draws what it is told and asks the application for everything else: a callbac
 commands go through the main agent (`control`, `submit`) or the runtime's public calls. The user can
 keep typing while the main agent works; messages go to its inbox.
 
+The conversation pane shows the main agent's transcript, where every node of the current run starting and
+ending takes a line. `/view <node>` switches it to that node's own transcript, as detailed as the main
+agent's and telling what the node's log tells (emerge/runtime/transcript.py): its agent's thinking, replies
+and tool calls, its log records, its changes of state, and, set off in colors of their own, what reached it
+(its task, the main agent's messages and answers, messages on its inputs) and what it sent (questions,
+reports, messages on its outputs). What the node did before the screen opened comes from the run's trace.
+`/view main_agent` switches back.
+
 Control: `/stop`, `/pause`, `/resume` (the whole run, or one node) and `/interrupt` (the main
 agent's current turn) go through the control channel, never through the model. Ctrl+C copies a
 selection; otherwise it quits when nothing runs, and when something runs it stops it (the agent's
@@ -60,11 +68,12 @@ from emerge.application import Application
 from emerge.callbacks import CallbackHandler
 from emerge.events import Event
 from emerge.exceptions import RuntimeControlError
+from emerge.graph.node import MAIN_AGENT_ID
 from emerge.graph.visualization import to_text
-from emerge.runtime import VALUES_EVENT
+from emerge.runtime import STATE_MARKS, VALUES_EVENT, Transcript, entry_body, entry_heading
 from emerge.runtime.run import ENDED_STATUSES
-from emerge.storage.artifacts import node_dir, run_dir
-from robot import Launch, SimulationProcess, body_names, record_launch, recorded_launch
+from emerge.storage.artifacts import node_dir, run_dir, trace_file
+from robot import Launch, SimulationPhase, SimulationProcess, body_names, read_launch, record_launch
 from tui.onboarding import Cancelled, Option, ask_choice, choose_robot, prepare_workspace
 from tui.selection import CopyTextArea, TerminalClipboard
 from tui.state import ENDED, ViewState
@@ -95,6 +104,7 @@ COMMANDS = [
     ("/status", "Show every node's state, outcome and errors"),
     ("/runs", "Show this session's runs and their artifact folders"),
     ("/nodes", "Show the node types the main agent can use"),
+    ("/view", "Show a node's own transcript: /view <node>; /view main_agent comes back"),
     ("/new", "Start a new conversation: choose its robot and scene"),
     ("/sessions", "Open another conversation and carry it on, its robot where it was"),
     ("/reset", "Restart the simulation from the scene this conversation began in"),
@@ -106,11 +116,6 @@ COMMANDS = [
 
 # The TUI's own settings in the workspace: theme and sidebar.
 PREFERENCES_FILE = ".tui.json"
-
-STATE_MARK = {
-    "pending": "○", "starting": "◔", "running": "●", "paused": "‖", "stopping": "◌",
-    "finished": "✓", "failed": "✗", "stopped": "■", "skipped": "–",
-}
 
 
 class TuiEvents(CallbackHandler):
@@ -168,6 +173,8 @@ class WorkspaceApp:
         self.sidebar = bool(preferences.get("sidebar", True))
         self.light = bool(preferences.get("light", False))
         self.show_logs = False
+        # The node transcript the conversation pane shows, by run and node; None for the main agent's.
+        self.viewing: tuple[str, str] | None = None
         self.stopping = False
         self.switching = False
         self.resetting = False
@@ -180,9 +187,9 @@ class WorkspaceApp:
         # One approval question at a time; set while one is open in the palette.
         self._asking = asyncio.Lock()
         self._approving = False
-        # The open conversation's simulation, when it has one, and its status at the last look.
+        # The open conversation's simulation, when it has one, and its phase at the last look.
         self.simulation: SimulationProcess | None = None
-        self._simulation_status: str | None = None
+        self._simulation_phase: SimulationPhase | None = None
         self._followed: str | None = None
         self._follow_task: asyncio.Task[None] | None = None
         self._render_cache: dict[int, tuple[Any, list[tuple[str, str]]]] = {}
@@ -207,7 +214,7 @@ class WorkspaceApp:
             area.focus_after_copy = self.editor.control
         body = VSplit(
             [
-                Frame(self.transcript, title=lambda: "Logs" if self.show_logs else "Conversation"),
+                Frame(self.transcript, title=self._pane_title),
                 ConditionalContainer(
                     Frame(self.side, title="Run"),
                     filter=Condition(lambda: self.sidebar and self.application.output.get_size().columns >= 100),
@@ -285,6 +292,14 @@ class WorkspaceApp:
         self.state.model = self.app.config.model.name
         self.state.agent_status = self.app.agent.status
         self.state.load_history(session.history.flatten_messages())
+        self.viewing = None
+        # What the nodes of the current run did before now is in its trace; from now on it comes as events.
+        run_id = session.current_run_id
+        trace = trace_file(self.app.session_dir, run_id) if run_id is not None else None
+        if trace is not None and trace.is_file():
+            with trace.open(encoding="utf-8") as lines:
+                events = (Event.from_dict(json.loads(line)) for line in lines)
+                self.state.replay(event for event in events if event.timestamp < self.events.since)
         self.state.note(f"session {session.id} opened" + (f": {session.record.title}" if session.record.title else ""), "session")
         self._render_cache.clear()
 
@@ -299,19 +314,19 @@ class WorkspaceApp:
             if simulation is not None:
                 # Say when it is up, its first snapshot out; a process that ends before that never started: say so,
                 # and where to look.
-                status = simulation.status
-                if self._simulation_status == "starting" and status == "running":
+                phase = simulation.status.phase
+                if self._simulation_phase == "starting" and phase == "running":
                     self.state.note(
                         f"the simulation is up at tick {simulation.tick}; its bodies: {', '.join(body_names(self.app.session_dir))}",
                         "robot",
                     )
-                elif self._simulation_status == "starting" and simulation.process.returncode is not None:
+                elif self._simulation_phase == "starting" and phase == "exited":
                     self.state.note(
                         "the simulation failed to start: its process ended before the first snapshot. Why is near "
                         f"the end of its log, in the last Traceback or 'robot:' line: {self._log_path()}",
                         "error",
                     )
-                self._simulation_status = status
+                self._simulation_phase = phase
             now = time.monotonic()
             if self.state.dirty or now - self._last_tick >= 1.0:
                 self._last_tick = now
@@ -471,6 +486,7 @@ class WorkspaceApp:
             "/new": self._new,
             "/open": lambda: self._switch(arg),
             "/reset": self._reset,
+            "/view": lambda: self._view(arg),
         }
         if name in background:
             if name in ("/new", "/open", "/reset") and (self.switching or self.resetting):
@@ -551,22 +567,24 @@ class WorkspaceApp:
 
     def start_robot(self, launch: Launch | None = None) -> None:
         """Start the open conversation's simulation. Given `launch`, it is recorded first and the simulation starts
-        over in its scene; else the conversation's own carries on where it was."""
+        over in its scene; else the conversation's recorded one carries on where it was, and a conversation that has
+        none gets no simulation."""
         folder = self.app.session_dir
         if launch is not None:
             record_launch(folder, launch)
-        if recorded_launch(folder) is None:
+        elif (launch := read_launch(folder)) is None:
             return
-        self.simulation = SimulationProcess(folder)
-        self._simulation_status = self.simulation.status
-        self.state.note(f"starting the simulation ({self.simulation.launch.driver}); its output goes to {self._log_path()}", "robot")
+        self.simulation = SimulationProcess(folder, launch)
+        # Not looked at: a process that has already ended by `_tick`'s first look is reported as a failed start too.
+        self._simulation_phase = "starting"
+        self.state.note(f"starting the simulation ({launch.driver}); its output goes to {self._log_path()}", "robot")
 
     def _log_path(self) -> str:
         return (self.app.session_dir / "robot" / "simulation.log").relative_to(self.workspace).as_posix()
 
     async def stop_robot(self) -> None:
         simulation, self.simulation = self.simulation, None
-        if simulation is None or simulation.process.poll() is not None:
+        if simulation is None or simulation.status.phase == "exited":
             return
         if self.application.is_running:
             self.state.note("stopping the simulation…", "warn")
@@ -581,7 +599,7 @@ class WorkspaceApp:
         when the simulation has ended by itself (e.g. its episode was over)."""
         self.resetting = True
         try:
-            launch = recorded_launch(self.app.session_dir)
+            launch = read_launch(self.app.session_dir)
             if launch is None:
                 self.state.note("this conversation has no robot to reset")
                 return
@@ -752,16 +770,30 @@ class WorkspaceApp:
         self.state.note("\n".join(lines))
 
     def _show_nodes(self) -> None:
-        catalog = self.app.registry.catalog()
-        if not catalog:
-            self.state.note('no node types are registered: list node modules in config.json ("nodes"), or let the agent write one')
-            return
         lines = []
-        for entry in catalog:
+        for entry in self.app.registry.catalog():
             mark = " ⚠ acts on environment" if entry.acts_on_environment else ""
             version = f" (generated v{entry.version})" if entry.version else ""
             lines.append(f"{entry.name}{version}{mark}: {entry.description}  · outcomes: {', '.join(entry.outcomes)}")
         self.state.note("\n".join(lines))
+
+    async def _view(self, node_id: str) -> None:
+        """Show a node's transcript of the current run in the conversation pane, or the main agent's again
+        (`main_agent`); without a node, pick one."""
+        options = [(MAIN_AGENT_ID, "the main agent")] + [
+            (node, f"{node} ({self.state.node_types.get(node, '?')}) · {view.get('state', 'pending')}")
+            for node, view in self.state.nodes.items()
+        ]
+        choice = node_id or await self.pick("Show", options)
+        if choice is None:
+            return
+        if choice == MAIN_AGENT_ID:
+            self.viewing = None
+        elif self.state.run_id is not None and choice in self.state.nodes:
+            self.viewing = (self.state.run_id, choice)
+        else:
+            self.state.note(f"no node {choice!r} in the current run; /view lists them")
+        self.state.dirty = True
 
     def _save_preferences(self) -> None:
         try:
@@ -817,7 +849,7 @@ class WorkspaceApp:
         if self.show_logs:
             lines = [(line, "system") for line in self.logs.lines] or [("no log lines yet", "system")]
         else:
-            lines = self.render_transcript()
+            lines = self.render_transcript(self._shown())
         content = "\n".join(text for text, _ in lines)
         self.line_styles.styles = [token for _, token in lines]
         at_end = self.transcript.buffer.cursor_position >= len(self.transcript.text)
@@ -829,25 +861,36 @@ class WorkspaceApp:
         self.state.dirty = False
         self.application.invalidate()
 
-    def render_transcript(self) -> list[tuple[str, str]]:
+    def render_transcript(self, transcript: Transcript) -> list[tuple[str, str]]:
         width = max(30, self.application.output.get_size().columns - (self.SIDEBAR_WIDTH + 6 if self.sidebar else 8))
         lines: list[tuple[str, str]] = []
-        for entry in self.state.entries:
-            block = self._render(entry, width)
+        for entry in transcript.entries:
+            # A tool's result is shown under its call.
+            if entry["role"] == "result":
+                continue
+            result = transcript.results.get(entry["call_id"]) if entry["role"] == "call" else None
+            block = self._render(entry, width, transcript.speaker, result)
             if block:
                 if lines:
                     lines.append(("", ""))
                 lines.extend(block)
-        return lines or [
+        if lines:
+            return lines
+        if transcript is not self.state.main:
+            return [(f"Nothing from node {transcript.speaker} yet.", "system")]
+        return [
             ("E M E R G E", "assistant"),
             ("", ""),
             ("Tell the main agent what to do, or press / for commands.", "system"),
         ]
 
-    def _render(self, entry: dict[str, Any], width: int) -> list[tuple[str, str]]:
+    def _render(
+        self, entry: dict[str, Any], width: int, speaker: str, result: dict[str, Any] | None
+    ) -> list[tuple[str, str]]:
+        """The lines of one entry; `result` is a tool call's result, once it is back."""
         role = entry["role"]
         key = id(entry)
-        signature = (width, json.dumps(entry, ensure_ascii=False, default=str, sort_keys=True))
+        signature = (width, speaker, json.dumps([entry, result], ensure_ascii=False, default=str, sort_keys=True))
         cached = self._render_cache.get(key)
         if cached is not None and cached[0] == signature:
             return cached[1]
@@ -857,15 +900,27 @@ class WorkspaceApp:
             lines += [(line, "") for line in entry["text"].splitlines()]
         elif role == "assistant":
             body = entry["text"] if entry.get("streaming") else _markdown(entry["text"], width)
-            lines = [("EMERGE", "assistant")] + [(line, "") for line in body.splitlines()]
+            lines = [(speaker, "assistant")] + [(line, "") for line in body.splitlines()]
         elif role == "thinking":
             text = entry["text"].strip()
             if not entry.get("streaming"):
                 first = text.splitlines()[0] if text else ""
                 text = (first[: width - 20] + " …") if first else "…"
             lines = [("  thinking", "thinking")] + [("  " + line, "thinking") for line in text.splitlines()]
-        elif role == "tool":
-            lines = _tool_lines(entry, width)
+        elif role == "call":
+            lines = _tool_lines(entry, result, width)
+        elif role in ("input", "received", "sent"):
+            # What reached a node and what it sent stand out from what it did itself.
+            token = "sent" if role == "sent" else "received"
+            lines = [(entry_heading(entry), token)]
+            lines += [("  " + line, f"{token}.body") for line in entry_body(entry).splitlines()]
+        elif role == "log":
+            token = {"WARNING": "log.warning", "ERROR": "log.error", "CRITICAL": "log.error"}.get(entry["level"], "log")
+            lines = [(entry_heading(entry), token)] + [("  " + line, token) for line in entry_body(entry).splitlines()]
+        elif role == "state":
+            lines = [(entry_heading(entry), f"state.{_state_token(entry['state'])}")]
+        elif role == "event":
+            lines = [(entry_heading(entry), "event"), ("  " + entry_body(entry), "event")]
         elif role == "notice":
             text_lines = entry["text"].splitlines() or [""]
             lines = [("◆ " + text_lines[0], "notice")] + [("  " + line, "notice") for line in text_lines[1:]]
@@ -873,6 +928,15 @@ class WorkspaceApp:
             lines = [(f"  ? node {entry.get('node')} asks: {entry.get('question')}", "fork")]
             answer = entry.get("answer")
             lines.append((f"    → {answer}" if answer is not None else "    → answering on the side…", "fork"))
+        elif role == "node":
+            state = entry["state"]
+            if state == "running":
+                text = f"▶ {entry['node']} started"
+            else:
+                detail = entry["outcome"] or entry["error"]
+                text = f"{STATE_MARKS[state]} {entry['node']} {state}" + (f": {detail}" if detail else "")
+                text += f" · {entry['reason']}" if entry["reason"] else ""
+            lines = [(text, f"state.{_state_token(state)}")]
         else:
             text_lines = str(entry["text"]).splitlines() or [""]
             kind = entry.get("kind")
@@ -880,6 +944,15 @@ class WorkspaceApp:
             lines = [("· " + text_lines[0], token)] + [("  " + line, token) for line in text_lines[1:]]
         self._render_cache[key] = (signature, lines)
         return lines
+
+    def _shown(self) -> Transcript:
+        """The transcript the conversation pane shows: the main agent's, or the node's /view chose."""
+        return self.state.main if self.viewing is None else self.state.node_transcript(*self.viewing)
+
+    def _pane_title(self) -> str:
+        if self.show_logs:
+            return "Logs"
+        return "Conversation" if self.viewing is None else f"Node {self.viewing[1]} · /view main_agent to come back"
 
     def _header(self) -> list[tuple[str, str]]:
         columns = self.application.output.get_size().columns
@@ -898,7 +971,7 @@ class WorkspaceApp:
         clipboard = self.application.clipboard
         if isinstance(clipboard, TerminalClipboard) and time.monotonic() < clipboard.notice_until:
             return f" {clipboard.notice} · Esc clears the selection"
-        usage = self.state.usage
+        usage = self._shown().usage
         seconds = self.state.turn_seconds if self.state.turn_started is None else time.monotonic() - self.state.turn_started
         cached = f" ({usage['cached']} cached)" if usage["cached"] else ""
         return f" / commands  ·  Shift+Tab permissions  ·  drag to copy  ·  Ctrl+C copy/stop/quit  ·  {usage['total']} tokens{cached}  ·  turn {seconds:.1f}s"
@@ -928,12 +1001,14 @@ class WorkspaceApp:
         if simulation is None:
             row(("sidebar.label", "no simulation"))
         else:
-            status = simulation.status
-            token = "running" if status == "running" else "pending" if status == "starting" else "failed"
+            simulation_status = simulation.status
+            phase = simulation_status.phase
+            token = "running" if phase == "running" else "pending" if phase == "starting" else "failed"
+            shown = f"exited ({simulation_status.exit_code})" if phase == "exited" else phase
             tick = simulation.tick
             row(("sidebar.value", simulation.launch.driver), ("sidebar.label", "  " + _config_text(simulation.launch.config)))
-            row((f"state.{token}", status), ("sidebar.label", f"  · tick {tick}" if tick is not None else ""))
-            if token == "failed":
+            row((f"state.{token}", shown), ("sidebar.label", f"  · tick {tick}" if tick is not None else ""))
+            if phase == "exited":
                 row(("sidebar.path", self._log_path()))
         section("RUN")
         if state.run_id is None:
@@ -956,7 +1031,7 @@ class WorkspaceApp:
                 acts_on_environment = entry is not None and entry.acts_on_environment
                 detail = view.get("outcome") or (view.get("error") or "")[:40] if node_state in ENDED else ""
                 row(
-                    (f"state.{_state_token(node_state)}", f"{STATE_MARK.get(node_state, '?')} "),
+                    (f"state.{_state_token(node_state)}", f"{STATE_MARKS.get(node_state, '?')} "),
                     ("acts_on_environment" if acts_on_environment else "sidebar.value", node_id + (" ⚠" if acts_on_environment else "")),
                     ("sidebar.label", f"  {node_state}"),
                     (f"state.{_state_token(node_state)}", f" {detail}" if detail else ""),
@@ -991,10 +1066,12 @@ def _markdown(text: str, width: int) -> str:
     return stream.getvalue().rstrip()
 
 
-def _tool_lines(entry: dict[str, Any], width: int) -> list[tuple[str, str]]:
-    name, arguments = entry.get("tool"), entry.get("arguments") or {}
-    status = {"running": "…", "done": "done", "error": "error"}.get(entry.get("status", ""), entry.get("status", ""))
-    content = str(entry.get("content") or "")
+def _tool_lines(call: dict[str, Any], result: dict[str, Any] | None, width: int) -> list[tuple[str, str]]:
+    """A tool call, and under it the first line of its result and the images it handed the model, once it is back."""
+    name, arguments = call["tool"], call["arguments"]
+    failed = result is not None and result["is_error"]
+    status = "…" if result is None else "error" if failed else "done"
+    content = "" if result is None else result["content"]
     lines: list[tuple[str, str]] = []
     if name == "edit_file":
         lines.append((f"  ↳ edit_file {arguments.get('path')} · {status}", "tool"))
@@ -1021,10 +1098,12 @@ def _tool_lines(entry: dict[str, Any], width: int) -> list[tuple[str, str]]:
         shown = json.dumps(arguments, ensure_ascii=False)
         shown = shown if len(shown) <= 100 else shown[:97] + "..."
         lines.append((f"  ↳ {name}" + (f" {shown}" if arguments else "") + f" · {status}", "tool"))
-    if content and name not in ("commit_graph",) and (entry.get("status") == "error" or name not in ("edit_file", "write_file")):
+    if content and name not in ("commit_graph",) and (failed or name not in ("edit_file", "write_file")):
         first = content.strip().splitlines()[0] if content.strip() else ""
         if first:
             lines.append(("    " + (first if len(first) <= width - 6 else first[: width - 9] + "..."), "tool"))
+    if result is not None and result["images"]:
+        lines.append(("    images: " + ", ".join(result["images"]), "tool"))
     return lines
 
 

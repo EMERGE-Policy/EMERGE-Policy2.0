@@ -2,10 +2,11 @@
 
 One service serves one conversation: its storage is the conversation's, and everything its runs
 produce goes under the conversation's folder. It holds the runs open in this process, each with its
-own supervisor, and the callback handlers shared by all of them: the JSONL tracer (once per callback
-manager, every event of every run, model tokens included), the feedback handler that reaches the
-main agent, and the stream handler outside callers subscribe to. Explicit pause and stop requests
-are carried out directly; no model decides on them.
+own supervisor, and the callback handlers shared by all of them: the JSONL tracer and the nodes' logs
+(once per callback manager: every event of every run but model tokens, and each node instance's
+transcript in its folder, runtime/transcript.py), the feedback handler that reaches the main agent, and
+the stream handler outside callers subscribe to. Explicit pause and stop requests are carried out
+directly; no model decides on them.
 """
 
 from __future__ import annotations
@@ -34,7 +35,8 @@ from emerge.runtime.run import Run, RunHandle, create_run
 from emerge.runtime.state import NodeRuntimeState
 from emerge.runtime.stream import StreamHandler, Subscription
 from emerge.runtime.supervisor import Supervisor
-from emerge.storage.artifacts import node_dir, trace_file
+from emerge.runtime.transcript import NodeLog
+from emerge.storage.artifacts import node_dir, node_log_file, trace_file
 from emerge.storage.base import AskRecord, RunRecord, Storage
 
 
@@ -117,9 +119,10 @@ class RuntimeService:
         self.policy = policy
         self._owns_callbacks = callbacks is None
         self.callbacks = callbacks if callbacks is not None else CallbackManager()
-        # One tracer per callback manager: it already writes every run's events to its own file.
-        # A caller sharing a manager that has one passes trace=False.
+        # One tracer and one node log per callback manager: they already write every run's events to its
+        # trace and every node instance's to its log. A caller sharing a manager that has them passes trace=False.
         self.tracer = JsonlTracer(partial(trace_file, self.session_dir)) if trace else None
+        self.node_log = NodeLog(partial(node_log_file, self.session_dir)) if trace else None
         self.feedback = FeedbackHandler(on_feedback, interval=feedback_interval, max_chars=summary_chars)
         self.streams = StreamHandler(self._values)
         self._runs: dict[str, RunHandle] = {}
@@ -134,7 +137,7 @@ class RuntimeService:
     ) -> RuntimeService:
         service = cls(storage, config, registry, **options)
         # Handlers bind to the running event loop, so they are added here rather than in __init__.
-        for handler in (service.tracer, service.feedback, service.streams):
+        for handler in (service.tracer, service.node_log, service.feedback, service.streams):
             if handler is not None:
                 service.callbacks.add_handler(handler)
         return service
@@ -147,7 +150,7 @@ class RuntimeService:
         if self._owns_callbacks:
             await self.callbacks.aclose()
         else:
-            for handler in (self.tracer, self.feedback, self.streams):
+            for handler in (self.tracer, self.node_log, self.feedback, self.streams):
                 if handler is not None:
                     self.callbacks.remove_handler(handler)
 

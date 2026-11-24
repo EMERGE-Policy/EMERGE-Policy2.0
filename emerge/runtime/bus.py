@@ -7,8 +7,10 @@ version, puts every stamped item on the run's one timeline, writes what a reopen
 Storage, and only then passes it on.
 
 Incoming items are handled one at a time, in arrival order, and every stamp is taken under one lock,
-so timeline numbers increase in the order things reached the bus. Anything from an instance that is
-no longer the current one for its node is dropped, leaving only a `node.stale` trace record.
+so timeline numbers increase in the order things reached the bus. What an instance that is no longer
+the current one for its node says (publishes, reports, asks, custom events) is dropped, leaving only a
+`node.stale` trace record; what its process does (log records, its agent's steps) still goes out
+unstamped, so its own log tells how it ended.
 """
 
 from __future__ import annotations
@@ -67,7 +69,6 @@ class Kind(StrEnum):
     ASK = "ask"  # {req, question}; the reply carries {answer}
     SNAPSHOT = "snapshot"  # {data}
     FETCH = "fetch"  # {req, port}; the reply carries {source, messages}, read from Storage
-    LOG = "log"  # {level, name, message}
     EXIT = "exit"  # {result, outcome, reason, error, returned}; the last thing sent
     # bus -> node
     CONTROL = "control"  # {op: pause | resume | stop}
@@ -245,7 +246,16 @@ class MessageBus:
         """
         if not current:
             await self._store_state(record)
-            self.emit_stale(record.node_id, record.instance_id, acts_on_environment, "state", state=str(record.state))
+            self.emit_stale(
+                record.node_id,
+                record.instance_id,
+                acts_on_environment,
+                "state",
+                state=str(record.state),
+                outcome=record.outcome,
+                reason=record.reason,
+                error=record.error,
+            )
             return
         async with self._timeline:
             content_time = await self.storage.next_content_time(self.run_id)
@@ -349,11 +359,6 @@ class MessageBus:
 
     async def _handle(self, process: NodeProcess, message: dict[str, Any]) -> None:
         kind = message["kind"]
-        if kind == Kind.LOG:
-            logging.getLogger(f"emerge.node.{process.node_id}").log(
-                message["level"], "[%s] %s", process.instance_id, message["message"]
-            )
-            return
         assert self.lifecycle is not None
         # Lifecycle items are handled for replaced instances too: the old instance's own record
         # still has to end. The supervisor keeps that from reaching anything downstream.
@@ -367,6 +372,10 @@ class MessageBus:
             await self.lifecycle.on_node_disconnected(process)
             return
         if not self.is_current(process):
+            if kind == Kind.EVENT and message["event"]["type"] != EventType.NODE_CUSTOM:
+                # A process event reaches nothing downstream: it only goes into the instance's own log.
+                await self._event(process, message)
+                return
             self.emit_stale(process.node_id, process.instance_id, process.acts_on_environment, kind, port=message.get("port"))
             if "req" in message:
                 process.send(reply(message["req"], error="this instance has been replaced and is stopping", stop=True))
@@ -400,7 +409,8 @@ class MessageBus:
             self._versions[key] = version
             payload = published.model_dump(mode="json")
             process.send(reply(message["req"], payload))
-            for sub in self.graph.consumers_of(process.node_id, port):
+            consumers = self.graph.consumers_of(process.node_id, port)
+            for sub in consumers:
                 target = self.current_process(sub.target_node)
                 if target is not None:
                     target.send({"kind": Kind.PORT_MESSAGE, "port": sub.target_port, "message": payload})
@@ -410,7 +420,11 @@ class MessageBus:
                 process.instance_id,
                 process.acts_on_environment,
                 content_time,
-                {"port": port, **{key: payload[key] for key in ("version", "text", "data", "refs")}},
+                {
+                    "port": port,
+                    **{key: payload[key] for key in ("version", "text", "data", "refs")},
+                    "to": [f"{sub.target_node}.{sub.target_port}" for sub in consumers],
+                },
             )
 
     async def _report(self, process: NodeProcess, message: dict[str, Any]) -> None:

@@ -4,17 +4,17 @@
 
 | 文件 | 职责 | 主要调用方 |
 |---|---|---|
-| `node.py`、`ports.py` | 节点基类、结局 `Outcome`、节点运行期接口 `NodeContext`（这里只定签名）；端口、消息、引用、冻结 JSON | 节点作者；`runtime/process.py`、`runtime/context.py`、`runtime/bus.py`、`storage/` |
+| `node.py`、`ports.py` | 节点基类、结局 `Outcome`、节点运行期接口 `NodeContext`（这里只定签名）、主 Agent 的保留 id `MAIN_AGENT_ID`；端口、消息、引用、冻结 JSON | 节点作者；`runtime/process.py`、`runtime/context.py`、`runtime/bus.py`、`storage/`、`agent/tools/__init__.py` |
 | `edge.py`、`graph.py` | 订阅与启动边；不可变的 `Graph`、结构查询、`start_status` | 所有上层 |
-| `registry.py`、`builder.py` | 节点类型注册、生成代码按版本加载；流式建图 | `agent/tools/graph.py`、`runtime/process.py`、`runtime/checkpoint.py`；`spec.py` |
+| `registry.py`、`builder.py` | 节点类型注册、生成代码按版本加载；流式建图 | `application.py`、`agent/tools/graph.py`、`runtime/process.py`、`runtime/checkpoint.py`；`spec.py` |
 | `validation.py`、`patch.py` | 结构校验（返回 issue）；改图：edit → 状态检查 → 整体校验 → 新版本，以及 `diff_graphs` | `runtime/supervisor.py`、`runtime/mutations.py` |
 | `serialization.py`、`spec.py`、`visualization.py` | 存储用的完整 JSON（schema 3）；主 Agent 编辑的图文件，以及从文件算出 patch；文本 / Mermaid 输出 | `storage/sqlite.py`；`runtime/mutations.py`、`runtime/checkpoint.py`；`agent/tools/graph.py` |
 
-除 `registry.py` 要 import 或 exec 代码文件以外，这一层都是纯数据和纯函数：不起进程、不读写文件、不等待，也不保存运行状态，节点状态和结局由调用方通过 `states` / `ended` 参数传入。`__init__.py` 统一导出公开名字；`NodeChange`、`SubscriptionChange`、`GraphSpecNode`、`StartCondition`、`StartWhen`、`Catalog`，以及 `ports.py` 里的 `freeze`、`thaw`、`NAME_PATTERN` 不在导出之列，要从子模块导入。下文的"位置"都相对于仓库根；"实验"指 `/data/yuqingchi/tmp/emerge-code-walkthrough/scratch/graph/` 下的脚本（`e*.py`），示例节点类定义在 `fx.py`。
+除 `registry.py` 要 import 或 exec 代码文件以外，这一层都是纯数据和纯函数：不起进程、不读写文件、不等待，也不保存运行状态，节点状态和结局由调用方通过 `states` / `ended` 参数传入。`__init__.py` 统一导出公开名字；`NodeChange`、`SubscriptionChange`、`GraphSpecNode`、`StartCondition`、`StartWhen`、`Catalog`，以及 `ports.py` 里的 `freeze`、`thaw`、`NAME_PATTERN` 不在导出之列，要从子模块导入。下文的"位置"都相对于仓库根；"实验"指仓库里 `docs/emerge-code-walkthrough/scratch/graph/` 下的脚本（`e*.py`），示例节点类定义在 `fx.py`。
 
 ## node.py
 
-本文件定义节点类型的基类和结局 `Outcome`，以及节点进程里可以调用的 `NodeContext` 协议（实现在 `runtime/context.py`）。图里只保存类型名：`registry.py` 负责注册这些类，`runtime/process.py` 在子进程里实例化节点，再依次调用 `setup` / `run` / `teardown`。
+本文件定义节点类型的基类和结局 `Outcome`，以及节点进程里可以调用的 `NodeContext` 协议（实现在 `runtime/context.py`）。图里只保存类型名：`registry.py` 负责注册这些类，`runtime/process.py` 在子进程里实例化节点，再依次调用 `setup` / `run` / `teardown`。另有常量 `MAIN_AGENT_ID = "main_agent"`（`emerge/graph/node.py:29-31`，由 `__init__.py` 导出）：主 Agent 在需要节点 id 的地方用这个名字，例如机器人记录谁占着某条臂时（`emerge/agent/tools/__init__.py:71-74`）；节点不能用它当 id，校验报 `RESERVED_ID`。
 
 ### Node 的类属性
 
@@ -28,23 +28,23 @@
 | `reads` | 节点直接读取的活源，格式为 `(名字, 说明)`。不进图、不参与调度，只用于目录展示和影响分析 | `()` | 定义期转成 tuple，名字不能重复 |
 | `Params` | 实例参数的 Pydantic 模型；为 `None` 时不接受参数 | `None` | 注册时据此生成 `params_schema`，校验时用它验证 `NodeSpec.params` |
 
-### 定义期校验（`__init_subclass__`，`emerge/graph/node.py:225-235`）
+### 定义期校验（`__init_subclass__`，`emerge/graph/node.py:229-239`）
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| `outcomes = ("done")`：少了逗号，实际是字符串 | `NodeError: outcomes must be a tuple of names, e.g. ('done',)` | `emerge/graph/node.py:255-256` |
-| `outcomes` 写成 list | 转成 tuple 后通过 | `emerge/graph/node.py:257` |
-| 结局名重复 | `NodeError: duplicate outcome name 'a'`。重名检查排在合法性检查前面，所以 `("a.b", "a.b")` 报的是重名 | `emerge/graph/node.py:258`、`265-270` |
-| 结局名含点或空白、为空串、不是字符串（如 `1`） | `NodeError: outcome ... is not a valid name` | `emerge/graph/node.py:259-261` |
-| 结局名是 `"*"` | `NodeError`：`"*"` 在图文件里表示任意结局，不能声明 | `emerge/graph/node.py:262-263` |
-| 结局里有不可哈希的值（如 list） | 重名检查用的 `set` 直接抛 `TypeError`，没有包成 `NodeError` | `emerge/graph/node.py:268-272` |
+| `outcomes = ("done")`：少了逗号，实际是字符串 | `NodeError: outcomes must be a tuple of names, e.g. ('done',)` | `emerge/graph/node.py:259-260` |
+| `outcomes` 写成 list | 转成 tuple 后通过 | `emerge/graph/node.py:261` |
+| 结局名重复 | `NodeError: duplicate outcome name 'a'`。重名检查排在合法性检查前面，所以 `("a.b", "a.b")` 报的是重名 | `emerge/graph/node.py:262`、`271-276` |
+| 结局名含点或空白、为空串、不是字符串（如 `1`） | `NodeError: outcome ... is not a valid name` | `emerge/graph/node.py:263-265` |
+| 结局名是 `"*"` | `NodeError`：`"*"` 在图文件里表示任意结局，不能声明 | `emerge/graph/node.py:266-267` |
+| 结局里有不可哈希的值（如 list） | 重名检查用的 `set` 直接抛 `TypeError`，没有包成 `NodeError` | `emerge/graph/node.py:271-276` |
 | 中文结局名（如 `"成功"`） | 通过：`NAME_PATTERN` 只排除点和空白 | `emerge/graph/ports.py:13` |
-| `reads` 名字重复 | `NodeError: duplicate read name 'f'` | `emerge/graph/node.py:235` |
-| `reads` 的元素不是二元组（如 `("abc",)`） | 解包失败，抛 `ValueError: too many values to unpack` | `emerge/graph/node.py:235` |
-| `inputs` 或 `outputs` 内部重名；输入和输出同名 | 允许，所有声明都保留 | `emerge/graph/node.py:230-232` |
-| `inputs` 里放的不是 `Port`（如字符串） | 不检查，能定义也能注册（见疑点 8） | `emerge/graph/node.py:231-232` |
-| `name` 和 `outcomes` 都为空 | 通过，留给不放进图的公共基类用 | `emerge/graph/node.py:227-229` |
-| 子类没写 `outcomes` | 继承父类的元组，并对子类重新检查一遍 | `emerge/graph/node.py:234` |
+| `reads` 名字重复 | `NodeError: duplicate read name 'f'` | `emerge/graph/node.py:239` |
+| `reads` 的元素不是二元组（如 `("abc",)`） | 解包失败，抛 `ValueError: too many values to unpack` | `emerge/graph/node.py:239` |
+| `inputs` 或 `outputs` 内部重名；输入和输出同名 | 允许，所有声明都保留 | `emerge/graph/node.py:234-236` |
+| `inputs` 里放的不是 `Port`（如字符串） | 不检查，能定义也能注册（见疑点 8） | `emerge/graph/node.py:235-236` |
+| `name` 和 `outcomes` 都为空 | 通过，留给不放进图的公共基类用 | `emerge/graph/node.py:231-233` |
+| 子类没写 `outcomes` | 继承父类的元组，并对子类重新检查一遍 | `emerge/graph/node.py:238` |
 | `name` 含点（如 `"a.b"`） | 通过：类型名不会出现在端点里，`NodeSpec.type` 也只要求非空 | `emerge/graph/graph.py:49` |
 
 ### 生命周期约定
@@ -67,7 +67,7 @@
 | 已经被要求停止过 | 一律记 `stopped`，返回的结局只写日志（`emerge/runtime/supervisor.py:854-867`，决策［去掉 unknown 状态］） |
 | `teardown()` 抛异常 | 只写日志，不影响结果（`emerge/runtime/process.py:195-200`） |
 
-### Outcome（`emerge/graph/node.py:30-48`）
+### Outcome（`emerge/graph/node.py:34-52`）
 
 `frozen=True`、`extra="forbid"`。字段为 `name`（`NAME_PATTERN`）和 `reason`（默认 `""`）。
 
@@ -75,14 +75,14 @@
 |---|---|
 | `Outcome("success", "cup placed")` | 可以用位置参数（positional-only） |
 | `Outcome(name="x")`、`Outcome("x", reason="r")`、`Outcome.model_validate({...})` | 正常 |
-| `Outcome("x", None)` | `reason` 取默认值 `""`：值为 `None` 的位置参数会被丢掉（`emerge/graph/node.py:47-48`） |
+| `Outcome("x", None)` | `reason` 取默认值 `""`：值为 `None` 的位置参数会被丢掉（`emerge/graph/node.py:47-52`） |
 | `Outcome("x", name="y")` | `TypeError: got multiple values for keyword argument 'name'` |
 | `Outcome()` | `ValidationError`：`name` 必填 |
 | `name` 含点或空白 | `ValidationError` |
 | `Outcome("*")` | 模型层能通过。但节点类不可能声明 `"*"`，执行时会按"返回了未声明的结局"处理 |
 | 传多余字段、构造后改字段 | `ValidationError` |
 
-### NodeContext（`emerge/graph/node.py:51-200`）
+### NodeContext（`emerge/graph/node.py:55-204`）
 
 它是 `runtime_checkable` 的 `Protocol`。`isinstance` 只检查成员是否都存在，缺一个就返回 `False`，不检查同步还是异步，也不检查签名（实验 `e14_protocol.py`）。
 
@@ -94,6 +94,7 @@
 | `artifacts_dir` | `<session_dir>/runs/<run_id>/nodes/<node_id>/<instance_id>/` |
 | `instance_description` | 主 Agent 放置实例时写的那句话 |
 | `outcomes` | 本类型声明的结局，只读 |
+| `emitter` | 节点里运行的代码发事件的出口，比如 agent 循环（`AgentLoop(callbacks=ctx.emitter)`）：发到主进程，由 bus 盖上运行、节点和实例 |
 
 | 方法 | 同步/异步 | 作用 | 协议 docstring 写明的异常 |
 |---|---|---|---|
@@ -108,11 +109,11 @@
 | `take_main_agent_messages()` | async | 取走主 Agent 发来、还没被取的全部消息，旧的在前；没有时返回空元组；不等新消息 | — |
 | `wait_for_main_agent_message(timeout=None)` | async | 等下一条主 Agent 消息。它和 `take_main_agent_messages` 共用一个队列，每条消息只交出一次 | `WaitTimeout`、`StopRequested` |
 | `set_status_snapshot(data)` | async | 覆盖写一份"我正在做什么"的小结构，只保留最新一份，不主动推送 | — |
-| `ref_dir(ref)` | 同步 | 返回引用对应的目录 `runs/<run_id>/nodes/<producer>/<producer_instance>/<port>/<key>/` | — |
+| `ref_dir(ref)` | 同步 | 返回引用对应的目录 `<session_dir>/runs/<run_id>/nodes/<producer>/<producer_instance>/<port>/<key>/` | — |
 | `wait_for_run_permission()` | async | 协作式检查点：暂停时阻塞；被要求停止后返回 `False`。在暂停状态下启动的实例，第一次调用就会阻塞 | — |
 | `get_model_client()` | 同步 | 第一次调用时才创建模型客户端 | — |
 
-`runtime/context.py` 的实现还会抛出协议没写的异常：端口不是本类型声明的、`data` / 快照 / 事件不能 JSON 序列化，都抛 `NodeError`；`publish_output_message`、`ask_main_agent` 这类请求如果执行侧回复"已停止"，抛 `StopRequested`。细节见 Runtime 部分。
+`runtime/context.py` 的实现还会抛出协议没写的异常：端口不是本类型声明的、`refs` 里有不是 `Ref` 的元素、`data` / 快照 / 事件不能 JSON 序列化，都抛 `NodeError`；`publish_output_message`、`ask_main_agent` 这类请求如果执行侧回复"已停止"，抛 `StopRequested`。细节见 Runtime 部分。
 
 ### 节点可能遇到的三个异常（`emerge/exceptions.py:45-63`）
 
@@ -165,7 +166,7 @@
 | `Message.timestamp` | 执行侧 | 钟表时间（float） |
 | `Message.content_time` | 执行侧，由 bus 盖章 | 必填 int，`>= 0`。整个运行共用一条递增时间线，跨节点也能比较先后。节点不能设置它，`publish_output_message` 也没有这个参数。它与图片帧号无关 |
 | `Message.text` | 节点 | `""` |
-| `Message.data` | 节点 | 必须是 Mapping，给 list 会报 `ValidationError`。会被冻结。只放小结构，内容本体走 `refs` |
+| `Message.data` | 节点 | 默认 `None`；给了就必须是 Mapping，给 list 会报 `ValidationError`。会被冻结。只放小结构，内容本体走 `refs` |
 | `Message.refs` | 节点 | `tuple[Ref, ...]`；给 dict 会自动转成 `Ref` |
 | `MainAgentMessage.seq` | 执行侧 | `>= 1` |
 | `MainAgentMessage.timestamp`、`content_time` | 执行侧 | `content_time` 必填，`>= 0`，与 `Message` 共用同一个计数器 |
@@ -323,14 +324,14 @@
 
 ## registry.py
 
-本文件记录有哪些节点类型、各自从哪里来、怎样在另一个进程里重新加载。它不是纯函数，会 import 模块或 exec 文件。调用方有：`agent/tools/graph.py` 的 `register_node_code`（先在临时注册表里试注册一次，再注册到正式注册表）、`runtime/process.py:226-249`（子进程用新的注册表按 locator 重新加载）、`runtime/checkpoint.py:183-193`（恢复运行时补登实例固定的旧版本）、`validation.py`（`find_entry`）、builder 和 patch（`pin`）。
+本文件记录有哪些节点类型、各自从哪里来、怎样在另一个进程里重新加载。它不是纯函数，会 import 模块或 exec 文件。调用方有：`application.py:259-275` 的 `load_registry`（打开对话时先加载配置模块，再登记对话里生成过的每个版本）、`agent/tools/graph.py:208-250` 的 `register_node_code`（先在临时注册表里试注册一次，再注册到正式注册表）、`runtime/process.py:226-249`（子进程用新的注册表按 locator 重新加载）、`runtime/checkpoint.py:180-193`（恢复运行时补登实例固定的旧版本）、`validation.py`（`find_entry`）、builder 和 patch（`pin`）。
 
 ### 数据
 
 | 结构 | 字段 | 说明 |
 |---|---|---|
 | `NodeLocator` | `origin`（`"module"` 表示配置模块，`"file"` 表示生成代码）、`module`、`path`、`version`、`digest` | `path`、`version`、`digest` 只对 `"file"` 有值。`digest` 是注册时文件字节的 sha256；子进程加载前会先比对（`emerge/runtime/process.py:232-243`），文件内容被改过就拒绝加载 |
-| `NodeEntry` | `name`、`cls`、`locator`、`params_schema` | `description`、`inputs`、`outputs`、`reads`、`acts_on_environment`、`outcomes`、`params_model`、`version` 都从类或 locator 读取。`params_schema` 是 `Params.model_json_schema()`，没有 `Params` 时为 `{"type": "object", "properties": {}}`。`to_dict()` 是目录视图（schema 会被深拷贝） |
+| `NodeEntry` | `name`、`cls`、`locator`、`params_schema` | `description`、`inputs`、`outputs`、`reads`、`reads_names`（只取 `reads` 的名字）、`acts_on_environment`、`outcomes`、`params_model`、`version` 都从类或 locator 读取。`params_schema` 是 `Params.model_json_schema()`，没有 `Params` 时为 `{"type": "object", "properties": {}}`。`to_dict()` 是目录视图（schema 会被深拷贝） |
 | `_entries` | 名字 → 当前实现 | 这就是目录 |
 | `_versions` | `(名字, 版本)` → 条目 | 只记录 file 来源的条目。实例固定在其中某个版本上，注册新版本不影响已放置的旧实例 |
 | `loading` | 正在执行的文件的 locator | 装饰器据此把来源记为 file |
@@ -364,7 +365,7 @@
 |---|---|
 | 正常 | 临时把自己设为 active registry，逐个 import 模块；模块里加了 `@register_node` 的类会被注册，没加装饰器的不会 |
 | 某个模块 import 失败 | `RegistryError: cannot import node module 'x': ModuleNotFoundError: ...`。失败之前已 import 的模块所注册的类会保留，不回滚（实验 `e16_misc.py`）；active registry 会恢复 |
-| 调用方 | 仓库里目前没有调用方。按计划由应用入口用 `config.nodes` 调用（阶段 9） |
+| 调用方 | `emerge/application.py:263` 的 `load_registry` 用 `config.nodes` 调用；抛出的 `RegistryError` 被转成 `StartupError` |
 
 ### register_from_file(path, version)（`emerge/graph/registry.py:220-268`）
 
@@ -383,7 +384,7 @@
 | 情况（实验 `e2_registry.py`） | 结果 |
 |---|---|
 | 同一文件、同一版本、同样内容注册两次 | 复用已有模块，不新建模块对象 |
-| 同一版本，但文件内容改了 | `RegistryError`（包了一层：`cannot load node file ...: RegistryError: node type 'g' version '1' is already registered with different code ...`），目录保持不变 |
+| 同一版本，但文件内容改了 | `RegistryError`，目录保持不变。类加了装饰器时在 exec 里注册，报错包了一层：`cannot load node file ...: RegistryError: node type 'g' version '1' is already registered with different code ...`；没加装饰器的类在第 7 步注册，直接抛里面那条，不包 |
 | 新版本 | 新版本成为当前实现；旧版本按 `find_entry(name, "1")` 仍能查到；两个模块都留在 `sys.modules` 里，正在运行的旧进程不受影响 |
 | 新版本的文件去掉了某个类 h | h 退出目录，`find_entry("h", 旧版本)` 仍能查到 |
 | 语法错误 | `RegistryError: cannot load node file ...: SyntaxError: ...` |
@@ -419,36 +420,37 @@
 
 ## validation.py
 
-`validate(graph, catalog)` 返回 `ValidationResult`，自身不抛异常。调用方有 `builder.build`、`apply_graph_patch`，以及间接经由 builder 的 `graph_from_graph_spec`。`catalog` 只需要满足一个 Protocol，即实现 `find_entry(name, code)`（`emerge/graph/validation.py:91-94`）。每个实例按它固定的版本查找类型（`emerge/graph/validation.py:100`）。
+`validate(graph, catalog)` 返回 `ValidationResult`，自身不抛异常。调用方有 `builder.build`、`apply_graph_patch`，以及间接经由 builder 的 `graph_from_graph_spec`。`catalog` 只需要满足一个 Protocol，即实现 `find_entry(name, code)`（`emerge/graph/validation.py:94-97`）。每个实例按它固定的版本查找类型（`emerge/graph/validation.py:103`）。
 
 ### 错误码总表
 
 | 错误码 | 触发条件 | 级别 | Issue 上的定位字段 | 位置 |
 |---|---|---|---|---|
-| `DUPLICATE_ID` | 同一个 id 再次出现，每多出现一次报一条 | error | `node` | `emerge/graph/validation.py:129-136` |
-| `DUPLICATE_INSTANCE` | `instance_id` 在图内重复，或者等于替换历史里某个 `old_instance_id`（旧实例不能复活，否则它的旧消息会重新算数） | error | `node` | `emerge/graph/validation.py:139-154` |
-| `UNKNOWN_TYPE` | 类型没注册；写了 `code` 但类型本身也没注册时，同样报这个 | error | `node` | `emerge/graph/validation.py:115-116` |
-| `UNKNOWN_CODE_VERSION` | 写了 `code`，类型已注册但没有这个版本（包括给模块类型写了 `code`） | error | `node` | `emerge/graph/validation.py:107-114` |
-| `PARAM_INVALID` | 类型没有 `Params` 但 `params` 非空，报 `node type takes no parameters`；`Params` 校验失败，报 `loc: msg; loc: msg`。类型未知时不检查参数 | error | `node` | `emerge/graph/validation.py:157-170` |
-| `ENDPOINT_MISSING` | 订阅的来源或目标节点不在图里；节点类型已知，但没有这个输出 / 输入端口。端点所在节点类型未知时不报（端口无从得知，避免同一原因报两次） | error | `subscription` | `emerge/graph/validation.py:180-187` |
-| `INPUT_MULTIPLE_SOURCES` | 同一个（节点，输入端口）出现第二条订阅，完全相同的重复订阅也算；端点缺失时也照样检查 | error | `node`、`port`、`subscription` | `emerge/graph/validation.py:188-199` |
-| `TYPE_TAG_MISMATCH` | 两端端口都能找到，但 `type_tag` 不同 | **warning** | `subscription` | `emerge/graph/validation.py:200-210` |
-| `START_EDGE_EMPTY` | 某条启动边没有来源（消息里带边的序号） | error | `node` | `emerge/graph/validation.py:229-236` |
-| `START_DUPLICATE_SOURCE` | 一条边里同一个来源出现不止一次，不管要求的结局是否相同 | error | `node` | `emerge/graph/validation.py:237-245` |
-| `START_UNKNOWN_NODE` | 来源不在图里，每出现一次报一条 | error | `node` | `emerge/graph/validation.py:246-255` |
-| `START_UNKNOWN_OUTCOME` | 要求的结局不在来源类型（按来源实例固定的版本）声明的结局里。来源类型未知时不报 | error | `node` | `emerge/graph/validation.py:256-268` |
-| `START_CYCLE` | `start_edge_cycles()` 返回的每个环报一条，消息为 `start edges form a cycle: p -> q -> p` | error | `node`=路径起点，`path`=完整闭合路径 | `emerge/graph/validation.py:269-277` |
+| `DUPLICATE_ID` | 同一个 id 再次出现，每多出现一次报一条 | error | `node` | `emerge/graph/validation.py:133-140` |
+| `RESERVED_ID` | 节点 id 等于 `MAIN_AGENT_ID`（`"main_agent"`），即主 Agent 用的名字，每个这样的节点报一条：`node id 'main_agent' is the main agent's; choose another` | error | `node` | `emerge/graph/validation.py:143-148` |
+| `DUPLICATE_INSTANCE` | `instance_id` 在图内重复，或者等于替换历史里某个 `old_instance_id`（旧实例不能复活，否则它的旧消息会重新算数） | error | `node` | `emerge/graph/validation.py:151-166` |
+| `UNKNOWN_TYPE` | 类型没注册；写了 `code` 但类型本身也没注册时，同样报这个 | error | `node` | `emerge/graph/validation.py:119-120` |
+| `UNKNOWN_CODE_VERSION` | 写了 `code`，类型已注册但没有这个版本（包括给模块类型写了 `code`） | error | `node` | `emerge/graph/validation.py:111-118` |
+| `PARAM_INVALID` | 类型没有 `Params` 但 `params` 非空，报 `node type takes no parameters`；`Params` 校验失败，报 `loc: msg; loc: msg`。类型未知时不检查参数 | error | `node` | `emerge/graph/validation.py:169-182` |
+| `ENDPOINT_MISSING` | 订阅的来源或目标节点不在图里；节点类型已知，但没有这个输出 / 输入端口。端点所在节点类型未知时不报（端口无从得知，避免同一原因报两次） | error | `subscription` | `emerge/graph/validation.py:192-199` |
+| `INPUT_MULTIPLE_SOURCES` | 同一个（节点，输入端口）出现第二条订阅，完全相同的重复订阅也算；端点缺失时也照样检查 | error | `node`、`port`、`subscription` | `emerge/graph/validation.py:200-211` |
+| `TYPE_TAG_MISMATCH` | 两端端口都能找到，但 `type_tag` 不同 | **warning** | `subscription` | `emerge/graph/validation.py:212-222` |
+| `START_EDGE_EMPTY` | 某条启动边没有来源（消息里带边的序号） | error | `node` | `emerge/graph/validation.py:241-248` |
+| `START_DUPLICATE_SOURCE` | 一条边里同一个来源出现不止一次，不管要求的结局是否相同 | error | `node` | `emerge/graph/validation.py:249-257` |
+| `START_UNKNOWN_NODE` | 来源不在图里，每出现一次报一条 | error | `node` | `emerge/graph/validation.py:258-267` |
+| `START_UNKNOWN_OUTCOME` | 要求的结局不在来源类型（按来源实例固定的版本）声明的结局里。来源类型未知时不报 | error | `node` | `emerge/graph/validation.py:268-280` |
+| `START_CYCLE` | `start_edge_cycles()` 返回的每个环报一条，消息为 `start edges form a cycle: p -> q -> p` | error | `node`=路径起点，`path`=完整闭合路径 | `emerge/graph/validation.py:281-289` |
 | `REPLACEMENT_PORT_MISMATCH` | 只由 `apply_graph_patch` 产生，见 patch 一节 | error | `subscription` | `emerge/graph/patch.py:341-369` |
 
 ### 其他行为
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| issue 的顺序 | 依次为：`DUPLICATE_ID` → `DUPLICATE_INSTANCE` → 逐个节点的类型 / 版本 / 参数 → 逐条订阅（来源缺失、目标缺失、多来源、标签不同）→ 逐条启动边（空边、重复来源、未知节点、未知结局）→ 环 | `emerge/graph/validation.py:97-122` |
-| 级别怎么定 | `Issue.severity` 由错误码推出，只有 `TYPE_TAG_MISMATCH` 是 warning | `emerge/graph/validation.py:48`、`62-64` |
-| 结果接口 | `errors`、`warnings`、`ok`（没有 error 即为真）；`raise_if_invalid()` 抛 `GraphValidationError: graph has N error(s):\n  CODE: msg` | `emerge/graph/validation.py:67-88` |
-| 有重复 id 时的类型查询 | `types` 以 id 为键，同 id 的节点都按最后一个的类型检查。实验中把已注册的类型报成了 `unknown node type 'src'`（见疑点 6） | `emerge/graph/validation.py:100` |
-| 两个实例固定在不同版本上 | 各自按自己的版本检查结局和端口。实验：k 固定在 v1，v2 才有的结局 `bad` 报 `START_UNKNOWN_OUTCOME` | `emerge/graph/validation.py:100`、`256-258` |
+| issue 的顺序 | 依次为：`DUPLICATE_ID` → `RESERVED_ID` → `DUPLICATE_INSTANCE` → 逐个节点的类型 / 版本 / 参数 → 逐条订阅（来源缺失、目标缺失、多来源、标签不同）→ 逐条启动边（空边、重复来源、未知节点、未知结局）→ 环 | `emerge/graph/validation.py:100-126` |
+| 级别怎么定 | `Issue.severity` 由错误码推出，只有 `TYPE_TAG_MISMATCH` 是 warning | `emerge/graph/validation.py:51`、`65-67` |
+| 结果接口 | `errors`、`warnings`、`ok`（没有 error 即为真）；`raise_if_invalid()` 抛 `GraphValidationError: graph has N error(s):\n  CODE: msg` | `emerge/graph/validation.py:70-91` |
+| 有重复 id 时的类型查询 | `types` 以 id 为键，同 id 的节点都按最后一个的类型检查。实验中把已注册的类型报成了 `unknown node type 'src'`（见疑点 6） | `emerge/graph/validation.py:103` |
+| 两个实例固定在不同版本上 | 各自按自己的版本检查结局和端口。实验：k 固定在 v1，v2 才有的结局 `bad` 报 `START_UNKNOWN_OUTCOME` | `emerge/graph/validation.py:103`、`268-270` |
 
 ## patch.py
 
@@ -489,8 +491,8 @@
 | `replace_node` | `pending`、`starting`、`running`、`paused` | 见下文"替换" | `stopping` 或终止状态：`node 't' is stopping: only a node that has not started or is still running can be replaced or given new parameters`（`stopping` 的进程已经在退出）；本 patch 里已经给它分配过新实例：`node 't' already gets a new instance in this patch`；不在图里 | `emerge/graph/patch.py:286-319` |
 | `update_params` | `pending`：原地修改。`starting` / `running` / `paused`：转成 `replace_node`，得到新实例，`code` 保持原来固定的版本 | 整组替换参数 | 终止状态：`node 't' is finished: an ended node stays as it ended, so its parameters cannot change`；`stopping`：走替换那条路，报 `... is stopping: only a node that has not started or is still running can be replaced or given new parameters`；已开始的节点在同一 patch 里第二次拿新实例：`already gets a new instance` | `emerge/graph/patch.py:249-259` |
 | `set_description` | 除终止状态外都允许，包括 `stopping` | 原地修改描述 | 终止状态：`... so its description cannot change` | `emerge/graph/patch.py:260-263` |
-| `connect` | 目标节点不能是终止状态；来源节点任意状态（已结束节点的输出照样可以接） | 追加一条订阅；如果完全相同的订阅已存在，什么也不做，也不检查状态 | 目标已终止：`node 't' is finished: an ended node stays as it ended, so its inputs are part of what it ended with`；端点格式错误；目标输入已有别的来源，最后校验报 `INPUT_MULTIPLE_SOURCES`（需要在同一 patch 里先 `disconnect` 旧的） | `emerge/graph/patch.py:264-268` |
-| `disconnect` | 目标节点不能是终止状态；来源节点任意状态 | 删除这条订阅 | 订阅不存在：`no subscription a.aux -> t.inp`；目标已终止：同 `connect` | `emerge/graph/patch.py:269-276` |
+| `connect` | 目标节点不能是终止状态；来源节点任意状态（已结束节点的输出照样可以接） | 追加一条订阅；如果完全相同的订阅已存在，什么也不做，也不检查状态 | 目标已终止：`node 't' is finished: an ended node stays as it ended, so its inputs take no new subscriptions`；端点格式错误；目标输入已有别的来源，最后校验报 `INPUT_MULTIPLE_SOURCES`（需要在同一 patch 里先 `disconnect` 旧的） | `emerge/graph/patch.py:264-268` |
+| `disconnect` | 目标节点不能是终止状态；来源节点任意状态 | 删除这条订阅 | 订阅不存在：`no subscription a.aux -> t.inp`；目标已终止：`node 't' is finished: an ended node stays as it ended, so its inputs are part of what it ended with` | `emerge/graph/patch.py:269-276` |
 | `set_start_edges` | 只允许 `pending` | 整组替换启动边 | 非 pending：`node 't' is running: start edges can only change before the node starts` | `emerge/graph/patch.py:277-284` |
 
 op × 状态（实验 `e6_patch_matrix.py`，表中的节点 t 是被操作的节点）：
@@ -560,7 +562,7 @@ op × 状态（实验 `e6_patch_matrix.py`，表中的节点 t 是被操作的�
 | `GraphPatch.replace_node` | 新类型（或原类型）的当前版本 |
 | 对已开始的节点 `update_params` | 原来固定的版本（`emerge/graph/patch.py:259`） |
 | 图文件：类型不变且不写 `code` | 原来固定的版本；类型变了则取新类型的当前版本（`emerge/graph/spec.py:366`） |
-| 恢复运行时替换中断的节点（Runtime） | 显式传入原来固定的版本（`emerge/runtime/supervisor.py:283-287`） |
+| 恢复运行时替换中断的节点（Runtime） | 显式传入原来固定的版本（`emerge/runtime/supervisor.py:283-289`） |
 | 写了一个没注册的版本，或给模块类型写了 `code` | 校验报 `UNKNOWN_CODE_VERSION` |
 
 ### diff_graphs(old, new)（`emerge/graph/patch.py:453-515`）
@@ -591,7 +593,7 @@ patch 不接收结局，所以"新加的启动边是否已经满足"由调用方
 
 ## serialization.py
 
-存储用的完整、无损格式，覆盖 `Graph` 和 `GraphPatch`。`storage/sqlite.py:640-652` 用 `dumps_graph` / `loads_graph` 存取图，`runtime/mutations.py:180` 用 `patch_to_dict` 把 patch 写进 `graph.patched` 事件。它和主 Agent 编辑的图文件（`spec.py`）是两种格式，互不替代。
+存储用的完整、无损格式，覆盖 `Graph` 和 `GraphPatch`。`storage/sqlite.py:639-652` 用 `dumps_graph` / `loads_graph` 存取图，`runtime/mutations.py:180` 用 `patch_to_dict` 把 patch 写进 `graph.patched` 事件。它和主 Agent 编辑的图文件（`spec.py`）是两种格式，互不替代。
 
 ### 输出
 
@@ -630,7 +632,7 @@ patch 不接收结局，所以"新加的启动边是否已经满足"由调用方
 
 ## spec.py
 
-图文件 `emerge.graph-spec/v1` 是主 Agent 读写的图：它只写主 Agent 该决定的内容，交回一份改过的文件就等于提交一个差异 patch。哪些修改允许，只在 `patch.py` 里规定一次，文件做不到 patch 做不到的事。Runtime 负责把文件写到 `runs/<run_id>/graph.json`，并通过 `mutations.commit_graph_file` 提交（详见 Runtime 部分）。本文件函数的调用方有：`mutations.render_graph_file`（`dumps_graph_spec(graph_spec_from_graph(g))`）、`commit_graph_file` 和 `graph_file_status`（`loads_graph_spec`、`patch_from_graph_spec`）、`checkpoint` 读取草稿的 `graph_version`、`service._values`，以及 `agent/tools/graph.py` 用来检查新节点有没有写描述。`apply_graph_spec` 和 `graph_from_graph_spec` 在仓库里没有 Runtime 调用方。
+图文件 `emerge.graph-spec/v1` 是主 Agent 读写的图：它只写主 Agent 该决定的内容，交回一份改过的文件就等于提交一个差异 patch。哪些修改允许，只在 `patch.py` 里规定一次，文件做不到 patch 做不到的事。Runtime 负责把文件写到 `runs/<run_id>/graph.json`，并通过 `mutations.commit_graph_file` 提交（详见 Runtime 部分）。本文件函数的调用方有：`mutations.render_graph_file`（`dumps_graph_spec(graph_spec_from_graph(g))`）、`commit_graph_file` 和 `graph_file_status`（`loads_graph_spec`、`patch_from_graph_spec`）、`checkpoint` 读取草稿的 `graph_version`、`service._values`，以及 `agent/tools/graph.py` 的 `_nodes_missing_description`（检查新加和换实例的节点有没有写描述，`emerge/agent/tools/graph.py:256-265`）和 `_commit_approval_text`（列出需要用户批准、会作用于环境的节点，`emerge/agent/tools/graph.py:39-65`）。`apply_graph_spec` 和 `graph_from_graph_spec` 在仓库里没有 Runtime 调用方。
 
 ### 格式
 
@@ -647,11 +649,12 @@ patch 不接收结局，所以"新加的启动边是否已经满足"由调用方
 | | `start_when` | 不写或写 `null` 表示根节点。`{"any_of": [{"all_of": {来源: 结局}}]}`，`any_of` 和 `all_of` 都不能为空，结局写 `"*"` 表示任意结局 |
 | 不出现在文件里 | 实例 id、替换历史、节点状态和结局 | 由框架管理 |
 
-对应关系：每条 `inputs` 对应一条 `Subscription`；`any_of` 的每一项对应一条 `StartEdge`；`all_of` 的每个键值对对应一个 `StartSource`，其中 `"*"` 对应 `outcome=None`（`emerge/graph/spec.py:100-111`）。示例文件中的一个节点：
+对应关系：每条 `inputs` 对应一条 `Subscription`；`any_of` 的每一项对应一条 `StartEdge`；`all_of` 的每个键值对对应一个 `StartSource`，其中 `"*"` 对应 `outcome=None`（`emerge/graph/spec.py:100-111`）。示例文件 `docs/graph-examples/dual-arm-fruit-fridge.json` 中的一个节点（`inputs`、`start_when` 合成了一行）：
 
 ```json
 "left_stage_apple": {
   "type": "arm_place",
+  "description": "两边抓取均确认成功后，将苹果放到暂存台左侧并释放夹爪",
   "params": {"arm": "left", "slot": "left"},
   "inputs": {"held_object": "left_check_grasp.held_object", "destination": "observe_scene.staging_table"},
   "start_when": {"any_of": [{"all_of": {"left_check_grasp": "success", "right_check_grasp": "success"}}]}
@@ -803,7 +806,7 @@ patch 不接收结局，所以"新加的启动边是否已经满足"由调用方
 
 ## visualization.py
 
-本文件提供两个纯函数：`to_text` 和 `to_mermaid`。它们都可以接收 `states={id: 状态}` 和 `outcomes={id: 结局}` 作为叠加信息，只读不写，也不修改图。`to_text` 由 `agent/tools/graph.py:103` 的 `show_graph` 调用；`to_mermaid` 目前在仓库里没有调用方。
+本文件提供两个纯函数：`to_text` 和 `to_mermaid`。它们都可以接收 `states={id: 状态}` 和 `outcomes={id: 结局}` 作为叠加信息，只读不写，也不修改图。`to_text` 由 `agent/tools/graph.py:195` 的 `show_graph` 调用；`to_mermaid` 目前在仓库里没有调用方。
 
 | 叠加 | 显示 | 位置 |
 |---|---|---|
@@ -854,8 +857,8 @@ flowchart LR
 1. **成环检测在几个环共用一个节点时只报一个环**。`emerge/graph/graph.py:265-266` 的 docstring（"Distinct loops sharing a node are reported once each"）和决策记录 HANDOFF.md:168（"共用一个节点的不同环各报一条"）都说每个环都会报出，但 `emerge/graph/graph.py:279` 每一步只走"第一个在残余里的依赖"。实验 `e3b_cycles.py`：a 等 b 或 c，b 等 a，c 等 a，结果只有 `[('a', 'b', 'a')]`；三角形加一条弦的图也只报一个环。图照样会被拒绝，只是报错信息不全，主 Agent 修好一个环之后才会看到下一个。
 2. **图文件的格式检查并不会"一次报出这一步的所有错误"**。`emerge/graph/spec.py:245-247` 的 docstring 和 HANDOFF.md:235 都说每一步会报出它发现的全部错误。实际上，第 1 步遇到第一个重复键就停止（`emerge/graph/spec.py:270-272`）；第 2 步里节点 id、`inputs`、`all_of` 三个校验器都是遇到第一个坏项就抛出（`emerge/graph/spec.py:45-69`）。实验：两处重复键只报 1 处，两个非法 id 只报 1 个，同一节点的两条非法输入只报 1 条。
 3. **`all_of` 出错时会多报一条误导性的错误**。`all_of` 为空或结局名不合法时，除了这条错误本身，还会多出 `nodes.X.start_when.any_of: Tuple should have at least 1 item after validation, not 0`，而文件里的 `any_of` 其实并不为空（`emerge/graph/spec.py:79`、`87`；实验 `e11_spec_format.py`）。主 Agent 看到的就是这段文字。
-4. **生成代码文件里不能有没写 `name` 的公共基类**。`emerge/graph/registry.py:254-256` 会注册文件中定义的每一个 `Node` 子类，所以一个没有 `name` 的公共基类会报 `RegistryError: node class Shared has no name`，整个文件都注册失败（实验 `e2_registry.py`）。`emerge/graph/node.py:227-229` 的注释说公共基类可以不写 `name`；这对配置模块成立，因为那里只注册加了装饰器的类，但对生成代码不成立。
+4. **生成代码文件里不能有没写 `name` 的公共基类**。`emerge/graph/registry.py:254-256` 会注册文件中定义的每一个 `Node` 子类，所以一个没有 `name` 的公共基类会报 `RegistryError: node class Shared has no name`，整个文件都注册失败（实验 `e2_registry.py`）。`emerge/graph/node.py:231-233` 的注释说公共基类可以不写 `name`；这对配置模块成立，因为那里只注册加了装饰器的类，但对生成代码不成立。
 5. **非空但实际什么都没改的 patch 也会生成新版本**。`emerge/graph/patch.py:156-157` 只对"没有 edit"的 patch 原样返回。重复 `connect` 一条已有订阅、写入相同的描述，都会让版本号加 1，diff 却是空的（实验：`set_description` 写相同文字，得到 v1，`bool(diff) == False`）。`emerge/runtime/supervisor.py:454` 和 `emerge/runtime/mutations.py:196` 只判断 `new is old`，因此这次提交会被当成一次真实的改图，报成 `committed=True`。这与 HANDOFF.md:172"避免给版本历史塞无意义的空版本"的本意不一致。图文件这条路径不会生成这种 patch，只有直接提交 patch 的调用方会遇到。
-6. **重复 id 时，校验用最后一个节点的类型检查所有同 id 节点**。`emerge/graph/validation.py:100` 的 `types` 字典以 id 为键，后出现的覆盖先出现的，而 `Graph.node()` 取的是第一个。实验：先放 `a: src`、再放 `a: nope`，会报出 `unknown node type 'src'`，可 `src` 是已注册的类型。这种图本来就会因为 `DUPLICATE_ID` 被拒绝，所以只是多了一条误导信息。
+6. **重复 id 时，校验用最后一个节点的类型检查所有同 id 节点**。`emerge/graph/validation.py:103` 的 `types` 字典以 id 为键，后出现的覆盖先出现的，而 `Graph.node()` 取的是第一个。实验：先放 `a: src`、再放 `a: nope`，会报出 `unknown node type 'src'`，可 `src` 是已注册的类型。这种图本来就会因为 `DUPLICATE_ID` 被拒绝，所以只是多了一条误导信息。
 7. **`loads_graph` / `loads_patch` 读到非对象的 JSON 时抛 `AttributeError`**。`emerge/graph/serialization.py:125` 直接调用 `data.get`，`loads_graph("[]")`、`loads_graph("null")` 抛的是 `AttributeError`，而不是 `GraphValidationError`。Storage 只读自己写进去的数据，所以实际风险不大。
-8. **定义期和注册时都不检查端口元素的类型和 `reads` 的形状**。`emerge/graph/node.py:231-233` 只是把它们转成 tuple，`emerge/graph/registry.py:172-204` 也不检查。实验 `e15_badports.py`：`inputs = ("img",)` 可以定义，也可以注册，要到 `NodeEntry.to_dict()`（`emerge/graph/registry.py:104`）或校验 `_port`（`emerge/graph/validation.py:222`）时才抛 `AttributeError`。`reads` 形状不对时，定义期抛的是 `ValueError`，不是 `NodeError`。主 Agent 生成的节点代码如果写错，得到的会是一个难懂的错误。
+8. **定义期和注册时都不检查端口元素的类型和 `reads` 的形状**。`emerge/graph/node.py:235-237` 只是把它们转成 tuple，`emerge/graph/registry.py:172-204` 也不检查。实验 `e15_badports.py`：`inputs = ("img",)` 可以定义，也可以注册，要到 `NodeEntry.to_dict()`（`emerge/graph/registry.py:104`）或校验 `_port`（`emerge/graph/validation.py:234`）时才抛 `AttributeError`。`reads` 形状不对时，定义期抛的是 `ValueError`，不是 `NodeError`。主 Agent 生成的节点代码如果写错，得到的会是一个难懂的错误。

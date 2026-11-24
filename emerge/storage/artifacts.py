@@ -3,7 +3,7 @@
 A workspace holds the settings every conversation shares, and one folder per conversation holding
 everything that conversation has. The layout is the contract other packages rely on:
 
-    config.json, AGENTS.md, USER.md, skills/        the settings, shared by every conversation
+    config.json, AGENTS.md, USER.md                 the settings, shared by every conversation
     sessions/<session_id>/                           one conversation, all of it:
         .emerge/state.db                                 its database
         trace.jsonl                                      its events outside any run
@@ -11,8 +11,11 @@ everything that conversation has. The layout is the contract other packages rely
         code/<node_name>/v<version>.py                   node code generated in it
         runs/<run_id>/                                   a run's root, with trace.jsonl
         runs/<run_id>/graph.json                         the main agent's draft of the graph
-        runs/<run_id>/nodes/<node_id>/<instance_id>/     one node instance's artifacts
+        runs/<run_id>/nodes/<node_id>/<instance_id>/     one node instance's artifacts, with
+            node.log                                         its log (runtime/transcript.py)
+            process.log                                      what its process wrote to stdout and stderr itself
         runs/<run_id>/nodes/<node_id>/<instance_id>/<port>/<key>/   what one `Ref` points at
+        images/<node_id>/                                images an agent made (tools_library/images.py)
 
 Every path inside a conversation is derived from its folder, and every path the code hands out there
 is relative to that folder, so moving a workspace or a conversation does not invalidate a stored
@@ -36,6 +39,8 @@ if TYPE_CHECKING:
 _STATE_DIR = ".emerge"
 _DB_NAME = "state.db"
 _TRACE_FILE = "trace.jsonl"
+_NODE_LOG = "node.log"
+_PROCESS_LOG = "process.log"
 _CODE_VERSION = re.compile(r"^v?(\d+)$")
 
 
@@ -79,6 +84,17 @@ def graph_file(session_dir: Path, run_id: str) -> Path:
 
 def node_dir(session_dir: Path, run_id: str, node_id: str, instance_id: str) -> Path:
     return run_dir(session_dir, run_id) / "nodes" / node_id / instance_id
+
+
+def node_log_file(session_dir: Path, run_id: str, node_id: str, instance_id: str) -> Path:
+    """The node instance's log: what it did, said, received and logged, written for a person to read."""
+    return node_dir(session_dir, run_id, node_id, instance_id) / _NODE_LOG
+
+
+def process_output_file(session_dir: Path, run_id: str, node_id: str, instance_id: str) -> Path:
+    """What the node instance's process wrote to stdout and stderr itself, around its log: native
+    libraries, the interpreter when it crashes."""
+    return node_dir(session_dir, run_id, node_id, instance_id) / _PROCESS_LOG
 
 
 def ref_dir(session_dir: Path, run_id: str, ref: Ref) -> Path:

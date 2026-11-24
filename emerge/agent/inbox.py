@@ -20,8 +20,8 @@ notifications and question records merged into one message, so a burst of notifi
 model call instead of one each.
 
 The intent counter goes up by one for every user message and every control command, never for a
-notification or a question record. The main agent refuses a graph or execution tool call the
-model made before the counter last moved: better to stop one change too many (the user only asked
+notification or a question record. The main agent refuses any tool call the model made before
+the counter last moved: better to stop one change too many (the user only asked
 about progress) than to carry out one the user has just overruled.
 """
 

@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from emerge.agent.context import RequestBuilder, call_model
 from emerge.agent.messages import History
 from emerge.agent.middleware import MiddlewareChain
-from emerge.agent.state import RunContext, RunLimits
+from emerge.agent.state import TurnContext, TurnLimits
 from emerge.agent.tool import ToolResult, Toolset, error_result
 from emerge.callbacks import EventEmitter
 from emerge.events import Event, EventType
@@ -24,7 +24,7 @@ FinishReason = Literal[
 
 # Called at each boundary of a turn, i.e. before every model call and before every tool call;
 # returns False (or awaits a hook that returns False) to end the turn there.
-BoundaryHook = Callable[[RunContext], Awaitable[bool | None]]
+BoundaryHook = Callable[[TurnContext], Awaitable[bool | None]]
 
 # What a turn starts or carries on with: one input, or several that enter together.
 TurnInput = str | Message | Sequence[Message]
@@ -69,7 +69,7 @@ class AgentLoop:
         builder: RequestBuilder,
         history: History,
         middleware: MiddlewareChain | None = None,
-        limits: RunLimits | None = None,
+        limits: TurnLimits | None = None,
         *,
         callbacks: EventEmitter | None = None,
         stream: bool = True,
@@ -79,7 +79,7 @@ class AgentLoop:
         self.builder = builder
         self.history = history
         self.chain = middleware or MiddlewareChain()
-        self.limits = limits or RunLimits()
+        self.limits = limits or TurnLimits()
         self.callbacks = callbacks
         self.stream = stream
         # Set by close_turn(); cleared when the turn it ended is over.
@@ -89,7 +89,7 @@ class AgentLoop:
     async def run_turn(
         self,
         user_input: TurnInput,
-        run_context: RunContext,
+        ctx: TurnContext,
         *,
         boundary_hook: BoundaryHook | None = None,
     ) -> TurnResult:
@@ -100,13 +100,13 @@ class AgentLoop:
         if rest:
             self.history.append_messages_to_current_turn(*rest)
         for message in (first, *rest):
-            self._emit(EventType.AGENT_MESSAGE, run_context, role="user", text=message.text)
-        return await self._drive(turn_index, run_context, boundary_hook)
+            self._emit(EventType.AGENT_MESSAGE, ctx, role="user", text=message.text)
+        return await self._drive(turn_index, ctx, boundary_hook)
 
     async def continue_turn(
         self,
         user_input: TurnInput,
-        run_context: RunContext,
+        ctx: TurnContext,
         *,
         boundary_hook: BoundaryHook | None = None,
     ) -> TurnResult:
@@ -116,13 +116,13 @@ class AgentLoop:
         continues from there. Cancelling the continuation drops the whole turn, like any cancellation.
         """
         if not self.history.turns:
-            return await self.run_turn(user_input, run_context, boundary_hook=boundary_hook)
+            return await self.run_turn(user_input, ctx, boundary_hook=boundary_hook)
         messages = _messages(user_input)
         turn_index = len(self.history.turns) - 1
         self.history.append_messages_to_current_turn(*messages)
         for message in messages:
-            self._emit(EventType.AGENT_MESSAGE, run_context, role="user", text=message.text)
-        return await self._drive(turn_index, run_context, boundary_hook)
+            self._emit(EventType.AGENT_MESSAGE, ctx, role="user", text=message.text)
+        return await self._drive(turn_index, ctx, boundary_hook)
 
     def close_turn(self) -> None:
         """End the running turn as `closed`, keeping what it completed.
@@ -135,31 +135,31 @@ class AgentLoop:
         if self._inflight is not None:
             self._inflight.cancel()
 
-    async def _drive(self, turn_index: int, run_context: RunContext, boundary_hook: BoundaryHook | None) -> TurnResult:
+    async def _drive(self, turn_index: int, ctx: TurnContext, boundary_hook: BoundaryHook | None) -> TurnResult:
         try:
-            await self.chain.notify_turn_start(run_context)
+            await self.chain.notify_turn_start(ctx)
             try:
-                result = await self._run(run_context, boundary_hook)
+                result = await self._run(ctx, boundary_hook)
             except _Cancelled:
                 # The boundary hook ended the turn; the unfinished turn is not written.
                 self.history.truncate_to_turn_count(turn_index)
-                result = TurnResult(usage=run_context.usage, finish_reason="cancelled")
-                await self.chain.notify_turn_end(run_context, result)
+                result = TurnResult(usage=ctx.usage, finish_reason="cancelled")
+                await self.chain.notify_turn_end(ctx, result)
             except (asyncio.CancelledError, StopRequested):
                 # A stop raised from inside a tool leaves the turn half done; drop it like a cancellation
                 # so the history never holds a tool call without its result.
                 self.history.truncate_to_turn_count(turn_index)
-                result = TurnResult(usage=run_context.usage, finish_reason="cancelled")
+                result = TurnResult(usage=ctx.usage, finish_reason="cancelled")
                 with contextlib.suppress(asyncio.CancelledError):
-                    await self.chain.notify_turn_end(run_context, result)
+                    await self.chain.notify_turn_end(ctx, result)
                 raise
             else:
-                await self.chain.notify_turn_end(run_context, result)
+                await self.chain.notify_turn_end(ctx, result)
             return result
         finally:
             self._closing = False
 
-    async def _run(self, ctx: RunContext, boundary_hook: BoundaryHook | None) -> TurnResult:
+    async def _run(self, ctx: TurnContext, boundary_hook: BoundaryHook | None) -> TurnResult:
         text = ""
         calls: list[ToolCall] = []
         iterations = 0
@@ -182,8 +182,10 @@ class AgentLoop:
                 assistant = response.message
                 self.history.append_messages_to_current_turn(assistant)
                 text = assistant.text or text
-                if assistant.text:
-                    self._emit(EventType.AGENT_MESSAGE, ctx, role="assistant", text=assistant.text)
+                if assistant.text or assistant.reasoning:
+                    self._emit(
+                        EventType.AGENT_MESSAGE, ctx, role="assistant", text=assistant.text, reasoning=assistant.reasoning
+                    )
                 if not assistant.tool_calls:
                     return TurnResult(text=text, tool_calls=calls, usage=ctx.usage, finish_reason="stop")
 
@@ -208,7 +210,7 @@ class AgentLoop:
         except _Closed:
             return TurnResult(text=text, tool_calls=calls, usage=ctx.usage, finish_reason="closed")
 
-    async def _call_model(self, ctx: RunContext, request: ModelRequest) -> ModelResponse:
+    async def _call_model(self, ctx: TurnContext, request: ModelRequest) -> ModelResponse:
         # Run as its own task so close_turn() can cancel the reply without cancelling the turn.
         call = asyncio.ensure_future(self.chain.model_call(ctx, request, self._model_call))
         self._inflight = call
@@ -222,7 +224,7 @@ class AgentLoop:
         finally:
             self._inflight = None
 
-    def _check_limits(self, ctx: RunContext, iterations: int) -> FinishReason | None:
+    def _check_limits(self, ctx: TurnContext, iterations: int) -> FinishReason | None:
         if self.limits.max_iterations is not None and iterations >= self.limits.max_iterations:
             return "max_iterations"
         if self.limits.max_input_tokens is not None and ctx.usage.input_tokens >= self.limits.max_input_tokens:
@@ -234,14 +236,14 @@ class AgentLoop:
             return "max_output_tokens"
         return None
 
-    async def _at_boundary(self, hook: BoundaryHook | None, ctx: RunContext) -> None:
+    async def _at_boundary(self, hook: BoundaryHook | None, ctx: TurnContext) -> None:
         if hook is not None and await hook(ctx) is False:
             raise _Cancelled
 
-    async def _model_call(self, ctx: RunContext, request: ModelRequest) -> ModelResponse:
+    async def _model_call(self, ctx: TurnContext, request: ModelRequest) -> ModelResponse:
         return await call_model(self.client, request, stream=self.stream)
 
-    async def _tool_call(self, ctx: RunContext, call: ToolCall) -> ToolResult:
+    async def _tool_call(self, ctx: TurnContext, call: ToolCall) -> ToolResult:
         self._emit(EventType.TOOL_STARTED, ctx, tool=call.name, call_id=call.id, arguments=call.arguments)
         tool = self.tools.get(call.name)
         if tool is None:
@@ -255,10 +257,11 @@ class AgentLoop:
             call_id=call.id,
             is_error=result.is_error,
             content=result.content,
+            images=result.images,
         )
         return result
 
-    def _emit(self, type: EventType, ctx: RunContext, **payload: object) -> None:
+    def _emit(self, type: EventType, ctx: TurnContext, **payload: object) -> None:
         if self.callbacks is not None:
             self.callbacks.emit_nowait(Event(type=type, run_id=ctx.run_id, payload=dict(payload)))
 

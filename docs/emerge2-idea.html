@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EMERGE-Policy 2.0 构思</title>
+<style>
+:root{
+  --bg:#fbfaf7; --fg:#1f2328; --muted:#5b6370; --line:#e3e0d8; --card:#ffffff; --accent:#2f5d8a;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){ --bg:#16181c; --fg:#e6e6e3; --muted:#9aa1ab; --line:#2c3038; --card:#1d2026; --accent:#8db8e3; }
+}
+:root[data-theme="dark"]{ --bg:#16181c; --fg:#e6e6e3; --muted:#9aa1ab; --line:#2c3038; --card:#1d2026; --accent:#8db8e3; }
+*{box-sizing:border-box}
+html,body{overflow-x:hidden}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:16.5px/1.9 -apple-system,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:44px 16px 90px}
+h1{font-size:28px;line-height:1.4;margin:0 0 6px}
+.en{color:var(--muted);font-style:italic;margin:0 0 4px}
+.sub{color:var(--muted);font-size:14px;margin:0 0 30px}
+h2{font-size:21px;margin:48px 0 10px}
+h3{font-size:17.5px;margin:30px 0 6px}
+p{margin:10px 0;text-align:justify}
+ol{padding-left:24px} li{margin:6px 0}
+.abstract{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 20px 12px;margin:8px 0}
+.abstract h2{margin:12px 0 4px;font-size:18px}
+/* 图：比正文更宽，始终用浅色底，保证暗色模式下也清晰 */
+figure{margin:26px 0;width:min(1200px,calc(100vw - 32px));position:relative;left:50%;transform:translateX(-50%)}
+.fig{background:#ffffff;border:1px solid #e3e0d8;border-radius:10px;padding:10px;overflow-x:auto}
+.fig svg{display:block;width:100%;min-width:900px;height:auto}
+figcaption{color:var(--muted);font-size:14.5px;line-height:1.75;margin:10px auto 0;max-width:860px;padding:0 4px}
+.fig svg text{font-family:"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;fill:#1f2328}
+.fig .t14{font-size:14px} .fig .t13{font-size:13px} .fig .t12{font-size:12px} .fig .t11{font-size:11px} .fig .b{font-weight:700}
+.fig .g{fill:#5b6370} .fig .w{fill:#ffffff} .fig .blu{fill:#2f5d8a} .fig .grn{fill:#2e6b45} .fig .org{fill:#c0661a} .fig .wrm{fill:#9a5b13} .fig .pur{fill:#6b4f9a}
+.fig .agent{fill:#2f5d8a;stroke:#2f5d8a} .fig .model{fill:#e8f0f8;stroke:#2f5d8a} .fig .func{fill:#f1f1ee;stroke:#8a8f98}
+.fig .now{fill:#fbf1e3;stroke:#9a5b13} .fig .anc{fill:#f1ecf8;stroke:#6b4f9a} .fig .photo{fill:#f6f6f3;stroke:#8a8f98}
+.fig .eg{stroke:#8a8f98;stroke-width:1.6;fill:none} .fig .ed{stroke:#8a8f98;stroke-width:1.4;fill:none;stroke-dasharray:4 4}
+</style>
+</head>
+<body>
+<main>
+
+<h1>EMERGE-Policy 2.0：以 Graph Engineering 组织多本体协同</h1>
+<p class="en">Working title: EMERGE-Policy 2.0: Graph Engineering for Multi-Embodiment Collaboration</p>
+<p class="sub">论文思路稿 · 第五版 · 不涉及 VLA</p>
+
+<div class="abstract">
+<h2>摘要</h2>
+<p>现有的 robot-use agent（RUA）工作已能让 Agent 获取观测、为单台机器人下发动作，并围绕这台机器人维护记忆与校验结果等上下文。然而，当任务需要多个本体共同参与时，往往会同时面临分工不合理与上下文混乱：任务如何拆分、交给哪个本体、谁先谁后，都只隐含在 Agent 的推理里，难以在执行中检查和调整；在上下文上，各本体的观测、动作、记忆与校验结果混在同一个上下文中，Agent 难以分辨。</p>
+<p>EMERGE-Policy 2.0 是一个以 Graph Engineering 为核心的多本体协同框架。主 Agent 不再直接求解具体任务，而是围绕整体目标构建 Graph，由它来管理分工和上下文：</p>
+<ol>
+<li>由异构的节点（Node）承载具体功能。节点可以是 Agent、小模型，甚至可以是函数，具体负责操作机器人、加工原始上下文（以观测为主）、校验执行结果、在线编写与改进代码等。</li>
+<li>由边（Edge）定义分工与协作关系，并组织本体之间的信息交换。</li>
+</ol>
+<p>通过这种方式，Graph 把分工与上下文统一组织起来。分工不再隐含在推理里：每个操作节点绑定到一台本体，边显式规定谁先谁后、谁等谁。执行中某个本体失败，或目标超出它的能力范围时，主 Agent 修改 Graph，把任务交给其他本体继续完成。</p>
+<p>依托 Graph Engineering 的范式，每个节点都拥有一个流式上下文窗口（Streaming Context Window）。它像邮箱一样，按时间顺序接收和发送消息，通信对象包括主 Agent、其他节点与用户。哪些消息能进入窗口由边决定，校验结果、相关记忆等也以消息的形式经边送达，因此每个节点只看到属于自己、并且与当前这一步相关的信息。对操作机器人的节点而言，窗口中的当前观测保留原始形式，以确保信息完整；历史观测则由加工节点处理，既反映过去动作的执行效果，也为后续动作提供指引。加工与决策并行进行，当前帧转入历史时就已完成加工。</p>
+<p>我们在 RoboDojo、RoboTwin、RoboCasa 仿真基准与四臂真机上验证了 EMERGE-Policy 2.0，结果表明……（待补）</p>
+</div>
+
+<!-- ============================ 1 ============================ -->
+<h2>1　引言</h2>
+
+<p>让通用视觉语言模型直接操作机器人，是近来发展很快的一条路线。这类系统被称为 robot-use agent（RUA）：Agent 获取相机观测，直接为机器人下发动作，并围绕这台机器人维护记忆、校验结果等上下文，中间不经过专门训练的策略。Show-Harness、JustRUA、PyRUA-Lean 等工作表明，前沿模型已经能用这种方式完成不少单臂和双臂的操作任务。</p>
+
+<p>然而，真实场景中的长程任务往往需要多台异构机器人共同参与，单本体的做法在这里会遇到两个问题。第一是分工不合理：任务如何拆分、交给哪个本体、谁先谁后、谁等谁，都只隐含在 Agent 的推理里，既没有结合各本体的能力、可达范围与进度，也难以在执行中检查和调整。第二是上下文混乱：各本体的观测、动作、记忆与校验结果堆在同一个上下文中，Agent 难以分辨哪些信息属于哪个本体、哪些与当前这一步真正相关。我们的 1.0 版本由单一 Agent 承担全部工作，就遇到了调度混乱和上下文相互干扰的问题。</p>
+
+<p>这两个问题有同一个根源：系统是如何组织的——谁负责什么、信息怎么流动——并没有被显式地表达出来，而只存在于某个 Agent 的推理和它不断变长的上下文里。为此，我们提出 Graph Engineering：由主 Agent 把整个系统组织成一张图，并在执行中持续修改它。图中的节点承载具体功能，形式不受限制，可以是 Agent、小模型，也可以只是一个函数，分别负责操作机器人、加工观测、校验结果、在线编写和改进代码等。边则显式规定节点之间的分工与协作关系，并控制信息在节点之间、进而在本体之间如何流动。主 Agent 不再直接求解具体任务，它的工作是设计这张图：放哪些节点、怎么连接、出了状况怎么修改。</p>
+
+<p>Graph Engineering 赋予系统两种能力。这两种能力都来自图的结构本身，而不是另外附加的模块。</p>
+
+<p><b>第一种能力是多本体协同。</b>分工一旦成为图的结构，就变得可以检查、可以调整。每个操作节点绑定到一台本体，主 Agent 依据各本体的能力、可达范围与进度为它分配子任务；结果边表达先后与等待，互不依赖的子任务自然并行；当两台本体需要共享对现场的认识时，就用边把一台加工出的信息接给另一台。如果某个本体执行失败，或目标超出了它的能力范围，主 Agent 就修改这张图：依赖这一步的后续节点不再启动，在其他本体上新增接手的节点，并把已经积累的信息一并接过去。协作、交接与跨本体的失败恢复，都成了图上的操作。</p>
+
+<p><b>第二种能力是流式上下文。</b>信息只沿着边流动，因此每个节点都拥有自己的流式上下文窗口（Streaming Context Window）。它像邮箱一样，按时间顺序接收和发送消息，通信对象包括主 Agent、其他节点和用户。进入窗口的，只有边送来的、与这个节点相关的信息；窗口长度有上限，较早的内容会被压缩或移出。对操作机器人的节点来说，窗口中的当前观测保留原始形式，以确保信息完整；历史观测则由并行运行的加工节点处理，既反映过去动作的执行效果，也为后续动作提供指引。加工与决策并行进行，当前帧转入历史时就已完成加工。这样，上下文不再堆积在某一个 Agent 那里，而是以合适的形式流向需要它的节点。</p>
+
+<p>这两种能力由同一张图承载：节点绑定到哪台本体，决定了谁负责什么；边连到哪里，决定了谁能看到什么。图 1 是一个例子：两台单臂机器人把几样水果装进盒子，再盖上盖子。主 Agent 先画出两台本体各自的子任务序列和彼此间的等待关系；运行中，一台本体遇到失败，主 Agent 通过改图把剩下的工作交给另一台。</p>
+
+<figure>
+<div class="fig"><svg viewBox="0 0 1200 720" xmlns="http://www.w3.org/2000/svg"><defs>
+<marker id="ac" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#9a5b13"/></marker>
+<marker id="an" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#c0661a"/></marker>
+<marker id="as" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#3b3f46"/></marker>
+<marker id="ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#b8bec7"/></marker>
+<marker id="ad" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#3b3f46"/></marker>
+</defs><rect x="430" y="12" width="340" height="54" rx="10" fill="#3b3f46"/><text x="600" y="37" text-anchor="middle" class="t14 b" style="fill:#ffffff">主 Agent · Graph Engineering</text><text x="600" y="56" text-anchor="middle" class="t11" style="fill:#d5dbe3">不做具体操作，只构建和修改这张图</text><path d="M430 40 Q300 44 260 96" stroke="#3b3f46" stroke-width="2" fill="none" marker-end="url(#ad)"/><text x="318" y="62" text-anchor="middle" class="t12 b">构图</text><rect x="20" y="98" width="1160" height="560" rx="14" fill="#fafbfc" stroke="#9aa3ad" stroke-dasharray="8 5"/><text x="40" y="124" text-anchor="start" class="t13 b">任务：把苹果、橙子、香蕉装进盒子，再盖上盖子</text><rect x="140" y="204" width="1030" height="92" rx="46" fill="#f1f4f8"/><rect x="48" y="274" width="44" height="10" rx="2" fill="#c9ccd1"/><path d="M70 274 L62 250 L82 234" stroke="#5b6370" stroke-width="5" fill="none" stroke-linecap="round"/><path d="M82 234 l6 -8 M82 234 l10 -2" stroke="#5b6370" stroke-width="3" stroke-linecap="round"/><text x="70" y="302" text-anchor="middle" class="t12 b">本体 A · 单臂</text><rect x="140" y="434" width="1030" height="92" rx="46" fill="#f1f4f8"/><rect x="48" y="504" width="44" height="10" rx="2" fill="#c9ccd1"/><path d="M70 504 L62 480 L82 464" stroke="#5b6370" stroke-width="5" fill="none" stroke-linecap="round"/><path d="M82 464 l6 -8 M82 464 l10 -2" stroke="#5b6370" stroke-width="3" stroke-linecap="round"/><text x="70" y="532" text-anchor="middle" class="t12 b">本体 B · 单臂</text><path d="M202 158 L222 216" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><circle cx="202" cy="158" r="11" fill="#e8f0f8" stroke="#2f5d8a"/><text x="202" y="141" text-anchor="middle" class="t11" style="fill:#5b6370">分割</text><path d="M258 158 L238 216" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><rect x="249" y="149" width="18" height="18" rx="2" transform="rotate(45 258 158)" fill="#f1f1ee" stroke="#8a8f98"/><text x="258" y="141" text-anchor="middle" class="t11" style="fill:#5b6370">位姿</text><path d="M392 158 L412 216" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><circle cx="392" cy="158" r="11" fill="#e8f0f8" stroke="#2f5d8a"/><path d="M448 158 L428 216" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><rect x="439" y="149" width="18" height="18" rx="2" transform="rotate(45 448 158)" fill="#f1f1ee" stroke="#8a8f98"/><path d="M572 158 L592 216" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><circle cx="572" cy="158" r="11" fill="#e8f0f8" stroke="#2f5d8a"/><path d="M628 158 L608 216" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><rect x="619" y="149" width="18" height="18" rx="2" transform="rotate(45 628 158)" fill="#f1f1ee" stroke="#8a8f98"/><path d="M202 572 L222 514" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><circle cx="202" cy="572" r="11" fill="#e8f0f8" stroke="#2f5d8a"/><text x="202" y="598" text-anchor="middle" class="t11" style="fill:#5b6370">分割</text><path d="M258 572 L238 514" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><rect x="249" y="563" width="18" height="18" rx="2" transform="rotate(45 258 572)" fill="#f1f1ee" stroke="#8a8f98"/><text x="258" y="598" text-anchor="middle" class="t11" style="fill:#5b6370">核对</text><path d="M362 572 L382 514" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><circle cx="362" cy="572" r="11" fill="#e8f0f8" stroke="#2f5d8a"/><path d="M418 572 L398 514" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><rect x="409" y="563" width="18" height="18" rx="2" transform="rotate(45 418 572)" fill="#f1f1ee" stroke="#8a8f98"/><path d="M522 572 L542 514" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><circle cx="522" cy="572" r="11" fill="#e8f0f8" stroke="#2f5d8a"/><path d="M578 572 L558 514" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><rect x="569" y="563" width="18" height="18" rx="2" transform="rotate(45 578 572)" fill="#f1f1ee" stroke="#8a8f98"/><path d="M702 572 L722 514" stroke="#c0661a" stroke-width="1.4" fill="none" stroke-dasharray="5 3" marker-end="url(#an)"/><circle cx="702" cy="572" r="11" fill="#e8f0f8" stroke="#c0661a" stroke-width="1.8" stroke-dasharray="4 2"/><path d="M758 572 L738 514" stroke="#c0661a" stroke-width="1.4" fill="none" stroke-dasharray="5 3" marker-end="url(#an)"/><rect x="749" y="563" width="18" height="18" rx="2" transform="rotate(45 758 572)" fill="#f1f1ee" stroke="#c0661a" stroke-width="1.8" stroke-dasharray="4 2"/><path d="M862 572 L882 514" stroke="#c0661a" stroke-width="1.4" fill="none" stroke-dasharray="5 3" marker-end="url(#an)"/><circle cx="862" cy="572" r="11" fill="#e8f0f8" stroke="#c0661a" stroke-width="1.8" stroke-dasharray="4 2"/><path d="M918 572 L898 514" stroke="#c0661a" stroke-width="1.4" fill="none" stroke-dasharray="5 3" marker-end="url(#an)"/><rect x="909" y="563" width="18" height="18" rx="2" transform="rotate(45 918 572)" fill="#f1f1ee" stroke="#c0661a" stroke-width="1.8" stroke-dasharray="4 2"/><path d="M1042 572 L1062 514" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><circle cx="1042" cy="572" r="11" fill="#e8f0f8" stroke="#2f5d8a"/><path d="M1098 572 L1078 514" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><rect x="1089" y="563" width="18" height="18" rx="2" transform="rotate(45 1098 572)" fill="#f1f1ee" stroke="#8a8f98"/><path d="M262 250 L386 250" stroke="#3b3f46" stroke-width="1.8" fill="none" marker-end="url(#as)"/><path d="M452 250 L566 250" stroke="#3b3f46" stroke-width="1.8" fill="none" marker-end="url(#as)"/><path d="M632 250 L756 250" stroke="#b8bec7" stroke-width="1.8" fill="none" stroke-dasharray="4 4" marker-end="url(#ag)"/><path d="M262 480 L356 480" stroke="#3b3f46" stroke-width="1.8" fill="none" marker-end="url(#as)"/><path d="M422 480 L516 480" stroke="#3b3f46" stroke-width="1.8" fill="none" marker-end="url(#as)"/><path d="M582 480 L696 480" stroke="#c0661a" stroke-width="2" fill="none" stroke-dasharray="6 4" marker-end="url(#an)"/><path d="M762 480 L856 480" stroke="#c0661a" stroke-width="2" fill="none" stroke-dasharray="6 4" marker-end="url(#an)"/><path d="M922 480 L1036 480" stroke="#c0661a" stroke-width="2" fill="none" stroke-dasharray="6 4" marker-end="url(#an)"/><path d="M252 456 L398 274" stroke="#3b3f46" stroke-width="1.8" fill="none" marker-end="url(#as)"/><text x="196" y="372" text-anchor="start" class="t12 b">A2 等 B1 打开盒盖</text><path d="M466 352 L434 282" stroke="#9a5b13" stroke-width="1.4" fill="none" stroke-dasharray="3 3" marker-end="url(#ac)"/><circle cx="474" cy="364" r="14" fill="#e8f0f8" stroke="#2f5d8a"/><text x="496" y="362" text-anchor="start" class="t11" style="fill:#5b6370">盒盖状态</text><text x="496" y="377" text-anchor="start" class="t11" style="fill:#5b6370">来自 B 的视角</text><path d="M1000 356 L1056 448" stroke="#9a5b13" stroke-width="1.4" fill="none" stroke-dasharray="3 3" marker-end="url(#ac)"/><rect x="978" y="354" width="24" height="24" rx="3" transform="rotate(45 990 366)" fill="#f1f1ee" stroke="#8a8f98"/><text x="968" y="364" text-anchor="end" class="t11" style="fill:#5b6370">盒内核对</text><text x="968" y="379" text-anchor="end" class="t11" style="fill:#5b6370">两台的视角</text><path d="M574 230 Q520 140 560 68" stroke="#b3261e" stroke-width="1.8" fill="none" stroke-dasharray="5 3" marker-end="url(#ad)"/><text x="536" y="126" text-anchor="end" class="t12 b" style="fill:#b3261e">够不着 → 结束并上报</text><path d="M630 66 Q720 200 672 346" stroke="#3b3f46" stroke-width="2" fill="none" marker-end="url(#ad)"/><text x="706" y="160" text-anchor="start" class="t12 b">改图</text><path d="M610 282 L656 350" stroke="#c0661a" stroke-width="2" fill="none" stroke-dasharray="6 4" marker-end="url(#an)"/><path d="M670 376 L716 447" stroke="#c0661a" stroke-width="2" fill="none" stroke-dasharray="6 4" marker-end="url(#an)"/><rect x="650" y="350" width="24" height="24" rx="3" transform="rotate(45 662 362)" fill="#f1f1ee" stroke="#c0661a" stroke-width="2" stroke-dasharray="4 2"/><text x="684" y="360" text-anchor="start" class="t11 b" style="fill:#c0661a">坐标换算</text><text x="684" y="375" text-anchor="start" class="t11" style="fill:#c0661a">A3 的上下文 → B</text><text x="588" y="308" text-anchor="end" class="t11" style="fill:#b3261e">香蕉被碰到 B 那侧</text><text x="790" y="300" text-anchor="middle" class="t11" style="fill:#8a8f98">不再启动</text><text x="770" y="440" text-anchor="start" class="t12 b" style="fill:#c0661a">接管</text><circle cx="230" cy="250" r="32" fill="#2f5d8a"/><text x="230" y="247" text-anchor="middle" class="t12 b" style="fill:#ffffff">A1</text><text x="230" y="263" text-anchor="middle" class="t12" style="fill:#ffffff">抓苹果</text><circle cx="420" cy="250" r="32" fill="#2f5d8a"/><text x="420" y="247" text-anchor="middle" class="t12 b" style="fill:#ffffff">A2</text><text x="420" y="263" text-anchor="middle" class="t12" style="fill:#ffffff">放苹果</text><circle cx="600" cy="250" r="32" fill="#9fb2c6" stroke="#9fb2c6"/><text x="600" y="247" text-anchor="middle" class="t12 b" style="fill:#ffffff">A3</text><text x="600" y="263" text-anchor="middle" class="t12" style="fill:#ffffff">抓香蕉</text><circle cx="624" cy="226" r="10" fill="#b3261e"/><text x="624" y="230" text-anchor="middle" class="t12 b" style="fill:#ffffff">✗</text><circle cx="790" cy="250" r="32" fill="#ffffff" stroke="#b8bec7" stroke-width="2" stroke-dasharray="4 3"/><text x="790" y="247" text-anchor="middle" class="t12 b" style="fill:#8a8f98">A4</text><text x="790" y="263" text-anchor="middle" class="t12" style="fill:#8a8f98">放香蕉</text><circle cx="230" cy="480" r="32" fill="#2f5d8a"/><text x="230" y="477" text-anchor="middle" class="t12 b" style="fill:#ffffff">B1</text><text x="230" y="493" text-anchor="middle" class="t12" style="fill:#ffffff">开盒盖</text><circle cx="390" cy="480" r="32" fill="#2f5d8a"/><text x="390" y="477" text-anchor="middle" class="t12 b" style="fill:#ffffff">B2</text><text x="390" y="493" text-anchor="middle" class="t12" style="fill:#ffffff">抓橙子</text><circle cx="550" cy="480" r="32" fill="#2f5d8a"/><text x="550" y="477" text-anchor="middle" class="t12 b" style="fill:#ffffff">B3</text><text x="550" y="493" text-anchor="middle" class="t12" style="fill:#ffffff">放橙子</text><circle cx="730" cy="480" r="32" fill="#2f5d8a" stroke="#c0661a" stroke-width="3" stroke-dasharray="6 3"/><text x="730" y="477" text-anchor="middle" class="t12 b" style="fill:#ffffff">B5</text><text x="730" y="493" text-anchor="middle" class="t12" style="fill:#ffffff">抓香蕉</text><circle cx="890" cy="480" r="32" fill="#2f5d8a" stroke="#c0661a" stroke-width="3" stroke-dasharray="6 3"/><text x="890" y="477" text-anchor="middle" class="t12 b" style="fill:#ffffff">B6</text><text x="890" y="493" text-anchor="middle" class="t12" style="fill:#ffffff">放香蕉</text><circle cx="1070" cy="480" r="32" fill="#2f5d8a"/><text x="1070" y="477" text-anchor="middle" class="t12 b" style="fill:#ffffff">B4</text><text x="1070" y="493" text-anchor="middle" class="t12" style="fill:#ffffff">合盖</text><circle cx="30" cy="686" r="8" fill="#2f5d8a"/><text x="44" y="690" text-anchor="start" class="t12">智能体节点（一个子任务）</text><circle cx="214" cy="686" r="7" fill="#e8f0f8" stroke="#2f5d8a"/><text x="227" y="690" text-anchor="start" class="t12">小模型节点</text><rect x="318" y="679" width="13" height="13" transform="rotate(45 324 686)" fill="#f1f1ee" stroke="#8a8f98"/><text x="338" y="690" text-anchor="start" class="t12">函数节点</text><path d="M410 686 H442" stroke="#3b3f46" stroke-width="1.8" fill="none" marker-end="url(#as)"/><text x="448" y="690" text-anchor="start" class="t12">结果边（先后 / 等待）</text><path d="M590 686 H622" stroke="#9a5b13" stroke-width="1.4" fill="none" marker-end="url(#ac)"/><text x="628" y="690" text-anchor="start" class="t12">上下文边</text><path d="M700 686 H732" stroke="#9a5b13" stroke-width="1.4" fill="none" stroke-dasharray="3 3" marker-end="url(#ac)"/><text x="738" y="690" text-anchor="start" class="t12">跨本体的上下文</text><path d="M850 686 H882" stroke="#c0661a" stroke-width="2" fill="none" stroke-dasharray="6 4" marker-end="url(#an)"/><text x="888" y="690" text-anchor="start" class="t12">运行中新增的节点和边</text></svg></div>
+<figcaption>图 1　Graph Engineering 示例：两台单臂机器人把苹果、橙子、香蕉装进盒子，再盖上盖子。主 Agent 构建 Graph：每个子任务是一个绑定到本体的 Agent 节点，周围的小模型、函数节点并行为它加工上下文；结果边规定先后，A2 要等 B1 打开盒盖；中间的节点把一台本体的视角交给另一台。A3 抓香蕉时把香蕉碰到了 B 那一侧，以失败结束并上报；主 Agent 随即改图（橙色）：A4 不再启动，B 接着执行新增的 B5、B6，A3 的加工信息经坐标换算交给 B5，B4 改为等 B6 完成。</figcaption>
+</figure>
+
+<p>本文的贡献有三点：</p>
+<ol>
+<li><b>提出 Graph Engineering。</b>主 Agent 通过构建和修改由异构节点组成的图来组织多本体系统，把分工与上下文统一在同一张图中。</li>
+<li><b>基于图的多本体协同。</b>分工、等待、协作、交接与跨本体的失败恢复，都表达为图的结构及其修改，既可以检查，也可以在运行中调整。</li>
+<li><b>基于图的流式上下文窗口。</b>每个节点按边收发消息；对操作机器人的节点，当前观测保留原始形式，历史观测由并行节点加工，兼顾对过去动作效果的回顾与对后续动作的指引。</li>
+</ol>
+<p>我们在 RoboDojo、RoboTwin、RoboCasa 仿真基准与四臂真机上验证了这一框架，覆盖独立作业、协作、交接与跨本体的失败恢复。</p>
+
+<!-- ============================ 2 ============================ -->
+<h2>2　方法</h2>
+
+<h3>2.1　Graph Engineering</h3>
+
+<p>主 Agent 是系统中唯一与用户对话的角色。它把用户的目标翻译成 Graph，启动它，再根据 Graph 传回的消息决定下一步，比如某个节点以什么结局结束了、整张图是否已经空闲、某个节点在运行中汇报了什么或提出了什么问题。它不需要一次画完整个任务，而是分阶段推进：先画出下一阶段的节点和边（包括按不同结局走的分支），交给运行时执行；这一阶段结束后，看清结果，再续画下一段。</p>
+
+<p>节点是承担具体功能的执行单元，彼此独立、并行运行，实现形式不受限制。需要综合判断的子任务由 Agent 承担；分割、深度、位姿估计、点追踪等由小模型承担；裁剪、坐标换算、状态核对等由函数承担；还可以有专门校验执行结果、在线编写与改进代码的节点。每个节点都声明自己的输入、输出和可能的结局，例如成功、失败、够不着。直接操作机器人的节点绑定到某一台本体，只能动用这台本体的机械臂，只能看到这台本体的相机。现有节点不够用时，主 Agent 还可以编写新的节点类型，放进 Graph 中使用。</p>
+
+<p>边有两种。<b>数据边</b>让一个节点读取另一个节点的输出，上下文沿着它流动，因此它决定了每个节点、进而每台本体能看到什么。<b>结果边</b>让一个节点等其他节点以指定的结局结束后才启动，因此它表达了先后顺序、本体之间的等待，以及按结局分叉的分支。如果一个节点的启动条件已经不可能满足，它就不会启动。</p>
+
+<p>本体之间默认互不可见：一台本体上的节点只能看到自己相机的观测和自己机械臂的状态，信息只沿着主 Agent 连好的边流动。这条原则让上下文保持干净，每个节点看到的只有它自己需要的部分，加上主 Agent 明确交给它的部分。于是，分工和上下文被统一在同一张图里：节点绑定到哪台本体，决定了谁负责什么；数据边连到哪里，决定了谁能看到什么。</p>
+
+<p>图只会向前生长。已经结束的节点连同它的结局会一直留在图中，节点也不会自行重启；需要重做或换人做时，主 Agent 就新增节点。对环境的动作无法撤回，所以失败之后，主 Agent 会先安排感知、确认现场，再在新的状态上继续，而不是简单地重复原来的动作。任务结束时，这张长成的图本身就完整记录了任务是怎样完成的。</p>
+
+<h3>2.2　流式上下文窗口</h3>
+
+<p>Graph 决定了每个节点能收到哪些信息，流式上下文窗口则决定这些信息如何组织起来、交给决策。每个节点都有一个窗口，它像邮箱一样按时间顺序接收和发送消息：收到的是其他节点的输出、主 Agent 的指示和用户的要求，发出的是自己的结果、进度汇报，以及向主 Agent 提出的问题。哪些消息能进入一个节点的窗口，完全由 Graph 中的边决定，所以窗口里只有属于这个节点、与它当前工作相关的信息。窗口长度有上限，较早的内容会被压缩或移出。</p>
+
+<p>对操作机器人的节点来说，窗口还要解决另一个问题：腕部画面和第三视角画面的原图配上任务指令，并不是大模型最容易理解的输入；把历史原图一并塞进上下文，既占篇幅，又看不出变化。因此，这类窗口由三部分组成：当前一拍的原始观测、此前几拍经过加工的历史，以及少量锚点。当前观测保留原始形式，只叠加末端坐标轴这类几何信息，以保证决策依据完整：系统里没有真值，加工难免出错，原始观测是唯一未经解释的证据。历史观测由加工节点处理，越旧压缩得越多：最近一拍是完整的标注图，再早一些是小图加一句话，更早的只剩一句话。锚点是子任务的起点和目标帧，不会随时间滚出窗口。</p>
+
+<p>加工有两个目的。一是回顾：标出上一步动作之后发生了什么变化，比如夹爪移动了多少、物体有没有跟着动，让 Agent 从历史中理解自己动作的效果。二是前瞻：在信息最完整的时刻，为后续动作留下指引。夹爪靠近物体后，腕部视角往往会被遮挡；趁物体还完整可见时标出的抓取位姿，会作为历史留在窗口里，持续引导之后的动作。</p>
+
+<p>加工与决策由不同的节点承担，二者并行。每一拍的观测按拍号保存，写好后不再改动；多个加工节点各自读取同一拍的观测，同时处理，并在结果上标明它对应哪一拍。Agent 依据第 t 拍推理时，会声明自己基于第 t 拍；与此同时，加工节点已经在处理这一拍，到第 t+1 拍时，第 t 拍就已经是加工好的历史。因此，每一次决策都建立在完整的当前观测和已经整理好的历史之上，加工与决策互不阻塞。</p>
+
+<p>加工后的信息默认只送给本体自己的操作节点；需要时，也可以沿着 Graph 的边送进其他本体节点的窗口。一台本体看不清的地方，可以由另一台的视角补上；一台本体做不下去时，它积累的加工信息可以交给接手的节点。</p>
+
+<figure>
+<div class="fig"><svg viewBox="0 0 1200 450" role="img" aria-label="流式上下文窗口示例">
+  <defs>
+    <marker id="bg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#8a8f98"/></marker>
+    <marker id="bb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#2f5d8a"/></marker>
+  </defs>
+  <path d="M20 46 H1186" class="eg" marker-end="url(#bg)"/>
+  <text x="1140" y="38" class="t12 g">时间</text>
+
+
+  <rect x="20" y="62" width="224" height="224" rx="8" fill="#ffffff" stroke="#d5dbe3"/>
+  <rect x="20" y="62" width="224" height="34" rx="8" class="model"/>
+  <text x="132" y="85" text-anchor="middle" class="t14 b">t-3 · 一句话摘要</text>
+  <text x="132" y="168" text-anchor="middle" class="t14">“苹果已放进盒子”</text>
+  <text x="132" y="192" text-anchor="middle" class="t12 g">只剩一句话</text>
+  <text x="132" y="272" text-anchor="middle" class="t13 b">作用：过去动作的效果</text>
+
+
+  <rect x="256" y="62" width="224" height="224" rx="8" fill="#ffffff" stroke="#d5dbe3"/>
+  <rect x="256" y="62" width="224" height="34" rx="8" class="model"/>
+  <text x="368" y="85" text-anchor="middle" class="t14 b">t-2 · 小图 + 一句话</text>
+  <rect x="318" y="108" width="100" height="84" rx="3" class="photo"/>
+  <path d="M350 158 Q368 176 386 158 Q368 167 350 158 Z" fill="#f3d36b" stroke="#b8962e"/>
+
+  <g fill="none" stroke="#2f5d8a" stroke-width="1.6" stroke-dasharray="4 2">
+    <rect x="365" y="116" width="6" height="12"/>
+    <rect x="348" y="128" width="40" height="5"/>
+    <rect x="348" y="133" width="5" height="34"/>
+    <rect x="383" y="133" width="5" height="34"/>
+  </g>
+  <text x="368" y="214" text-anchor="middle" class="t12">“香蕉完整可见，</text>
+  <text x="368" y="232" text-anchor="middle" class="t12">已标出预估的抓取位姿”</text>
+  <text x="368" y="272" text-anchor="middle" class="t13 b">作用：后续动作的指引</text>
+
+
+  <rect x="492" y="62" width="224" height="224" rx="8" fill="#ffffff" stroke="#d5dbe3"/>
+  <rect x="492" y="62" width="224" height="34" rx="8" class="model"/>
+  <text x="604" y="85" text-anchor="middle" class="t14 b">t-1 · 完整标注图</text>
+  <rect x="528" y="106" width="152" height="130" rx="3" class="photo"/>
+  <path d="M571 204 Q591 224 611 204 Q591 214 571 204 Z" fill="#f3d36b" stroke="#b8962e"/>
+
+  <g fill="#cfd8e3" stroke="#2f5d8a" stroke-width="1.4">
+    <rect x="588" y="122" width="6" height="14"/>
+    <rect x="571" y="136" width="40" height="6"/>
+    <rect x="571" y="142" width="6" height="24"/>
+    <rect x="605" y="142" width="6" height="24"/>
+  </g>
+  <path d="M626 124 V164" stroke="#2f5d8a" stroke-width="1.8" fill="none" marker-end="url(#bb)"/>
+  <text x="631" y="148" class="t12 blu">约 5cm</text>
+  <text x="620" y="214" class="t12 blu">香蕉未动</text>
+  <text x="604" y="254" text-anchor="middle" class="t12 g">夹爪靠近香蕉</text>
+  <text x="604" y="272" text-anchor="middle" class="t13 b">作用：过去动作的效果</text>
+
+
+  <rect x="728" y="62" width="224" height="224" rx="8" fill="#ffffff" stroke="#d5dbe3"/>
+  <rect x="728" y="62" width="224" height="34" rx="8" class="now"/>
+  <text x="840" y="85" text-anchor="middle" class="t14 b">t · 原图 + 轻标注</text>
+  <rect x="742" y="110" width="92" height="74" class="photo"/>
+  <path d="M748 178 L770 152 L788 168 L800 158 L828 178 Z" fill="#d5dbe3"/>
+  <g stroke-width="1.8" fill="none">
+    <path d="M770 160 H792" stroke="#c0661a"/><path d="M770 160 V140" stroke="#2e6b45"/><path d="M770 160 L758 170" stroke="#2f5d8a"/>
+  </g>
+  <rect x="846" y="110" width="92" height="74" class="photo"/>
+  <path d="M852 178 L874 152 L892 168 L904 158 L932 178 Z" fill="#d5dbe3"/><circle cx="920" cy="124" r="6" fill="#e6d3a8"/>
+  <text x="788" y="202" text-anchor="middle" class="t12 g">腕部相机</text>
+  <text x="892" y="202" text-anchor="middle" class="t12 g">头部相机</text>
+  <text x="840" y="232" text-anchor="middle" class="t12 g">直接取第 t 拍的原始观测</text>
+  <text x="840" y="250" text-anchor="middle" class="t12 g">只叠加末端坐标轴等几何信息</text>
+  <text x="840" y="272" text-anchor="middle" class="t13 b">作用：完整的当下</text>
+
+
+  <rect x="964" y="62" width="224" height="224" rx="8" fill="#ffffff" stroke="#d5dbe3"/>
+  <rect x="964" y="62" width="224" height="34" rx="8" class="anc"/>
+  <text x="1076" y="85" text-anchor="middle" class="t14 b">锚点 · 子任务起点 / 目标帧</text>
+  <text x="1076" y="126" text-anchor="middle" class="t12">子任务：A3 抓起香蕉</text>
+  <rect x="1026" y="138" width="100" height="76" rx="3" class="photo"/>
+  <g fill="#cfd8e3" stroke="#2f5d8a" stroke-width="1.2"><rect x="1073" y="146" width="6" height="12"/><rect x="1058" y="158" width="36" height="5"/><rect x="1058" y="163" width="5" height="22"/><rect x="1089" y="163" width="5" height="22"/></g>
+  <path d="M1032 206 H1120" stroke="#8a8f98"/>
+  <path d="M1062 178 Q1076 192 1090 178 Q1076 186 1062 178 Z" fill="#f3d36b" stroke="#b8962e"/>
+  <text x="1076" y="234" text-anchor="middle" class="t12 g">目标帧：香蕉被夹起</text>
+  <text x="1076" y="272" text-anchor="middle" class="t13 b">作用：不随时间滚出</text>
+
+
+  <path d="M20 302 H1188" class="ed"/>
+  <text x="20" y="322" class="t12 g">← 越旧越压缩：完整标注图 → 小图 + 一句话 → 一句话</text>
+
+
+  <rect x="300" y="336" width="600" height="42" rx="8" class="agent"/>
+  <text x="600" y="362" text-anchor="middle" class="t14 w">操作节点 · Agent：用这个窗口推理，并声明“我基于第 t 帧”</text>
+  <rect x="660" y="392" width="528" height="42" rx="8" class="model"/>
+  <text x="924" y="418" text-anchor="middle" class="t14">加工节点：同时加工第 t 帧，到 t+1 已就绪</text>
+</svg></div>
+<figcaption>图 2　操作节点 A3 的流式上下文窗口（A 执行 A3 抓香蕉时）。只有当前一拍是原始观测，只叠加几何信息；过去几拍由加工节点处理，越旧压缩得越多，既反映过去动作的效果（t-3、t-1），也为后续动作留下指引（t-2）；锚点不随时间滚出。Agent 依据第 t 拍推理的同时，加工节点在处理这一拍，到第 t+1 拍时它已是加工好的历史。</figcaption>
+</figure>
+
+<h3>2.3　多本体协同在 Graph 上的体现</h3>
+
+<p>在 EMERGE 中，多本体协同的各种形态都落实为图的结构，不需要另外的协同机制。</p>
+
+<p><b>分工与并行。</b>主 Agent 把任务拆成子任务，每个子任务是一个绑定到某台本体的 Agent 节点。不同本体上的子任务如果互不依赖，就会自然地并行执行。</p>
+
+<p><b>等待与协作。</b>如果一台本体的某一步依赖另一台本体的结果，就用结果边表达等待，比如放入物体前，要等另一台先打开盒盖。如果两台本体需要共享对现场的认识，就用数据边把一台的加工结果接到另一台的窗口里。至于需要紧密同步的动作，比如两台本体一起抬起同一个物体，则由一个 Agent 节点同时绑定这两台本体，在同一个窗口里统一决策。</p>
+
+<p><b>交接与跨本体的失败恢复。</b>当一台本体执行失败，或者目标进入了它够不着的区域，对应的节点会以相应的结局结束并上报。主 Agent 据此修改 Graph：原计划中依赖这一步的节点不再启动；在合适的本体上新增接手的节点，再把失败本体积累的加工信息换算到接手本体的坐标系，接入它的窗口。合适与否，取决于各本体当前的进度、可达范围和能力。这样，接手者不是从头开始，而是在已有进度的基础上继续。</p>
+
+<!-- ============================ 3 ============================ -->
+<h2>3　论文需要拿出的证据</h2>
+
+<p><b>整体效果。</b>在 RoboDojo、RoboTwin、RoboCasa 上，与单一智能体的 1.0 版本以及现有的 RUA 方法比较，考察长程任务的成功率和 token 消耗，并与同期工作对比 token 用量。</p>
+
+<p><b>流式上下文窗口。</b>比较只给当前帧、给原始历史、给加工后历史三种情况，并进一步区分回顾式加工与前瞻式加工各自的作用。</p>
+
+<p><b>多本体协同。</b>构造需要分工、等待和交接的多本体长程任务。在本体失败或目标超出可达范围时，比较三种做法：不改图、只交接一段文字描述、通过 Graph 接入加工信息，看协作与恢复的效果有何差别。</p>
+
+<p><b>真机。</b>用四台异构机械臂展示三种情况：各自独立作业、协同作业，以及失败后由其他本体接管任务。</p>
+
+<!-- ============================ 4 ============================ -->
+<h2>4　和已有工作的关系</h2>
+
+<p><b>Robot-use agent。</b>Show-Harness、Robo-Harness K1、VIA、World Action Agent、JustRUA、PyRUA-Lean、OpenRUA、Agent as Policy 等工作，让大模型直接操作单台机器人，在动作接口、感知工具、代码执行、历史和深度信息等方面做了大量探索。EMERGE 关注的是它们尚未覆盖的多本体场景：如何组织多台本体的分工与上下文。我们使用的平移、旋转、夹爪等动作原语与 Show-Harness 类似，不作为贡献。</p>
+
+<p><b>多机器人大模型协作。</b>EMOS、RoCo、COHERENT、DynaHMRC 等工作用大模型为多台机器人分配任务。机器人之间交换的主要是文字计划或符号状态，执行依赖预定义的技能。EMERGE 的每个子任务都由在环的 Agent 直接操作，本体之间流动的是经过加工的上下文，而且流动范围由图中的边约束。</p>
+
+<p><b>历史与上下文。</b>MemER、Keyframe Chaining、HiMe、GPT-Policy 等工作在单个本体内挑选关键帧、组织历史。EMERGE 的窗口区分当前与历史：历史由并行节点加工，既用于回顾，也用于前瞻，并且可以在本体之间流动。</p>
+
+<p><b>动态的任务结构。</b>LLM 生成行为树、LangGraph 一类的智能体工作流，同样用结构来组织执行。EMERGE 的图由主 Agent 在运行中逐段构建和修改，节点可以是任意形式的执行单元，主 Agent 还能编写新的节点类型。同一张图既承载分工，也承载上下文。</p>
+
+<!-- ============================ 5 ============================ -->
+<h2>5　讨论与扩展</h2>
+
+<p>有两个问题还需要进一步想清楚。第一，窗口里放哪些加工结果、压缩到什么程度，是采用固定的配方，还是由主 Agent 按子任务决定，即在 Graph 中为不同子任务接入不同的加工节点。第二，什么情况下应当把一台本体的信息交给另一台：交得太少，补不上缺失的信息；交得太多，又会干扰对方的上下文。</p>
+
+<p>这个框架也可以自然地向两个方向扩展。一是经验：子任务成功时的关键帧可以长期保留，作为后续任务的锚点。它们可以来自数据集，可以来自运行中的积累，也可以从人类示教视频中提取。二是固化：反复成功的节点组合，可以由主 Agent 编写成新的节点类型，直接复用。</p>
+
+</main>
+</body>
+</html>

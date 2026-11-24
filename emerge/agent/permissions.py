@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from emerge.agent.middleware import AgentMiddleware, ToolHandler
-from emerge.agent.state import RunContext
+from emerge.agent.state import TurnContext
 from emerge.agent.tool import ToolResult, Toolset, error_result
 from emerge.models.types import ToolCall
 
@@ -88,7 +88,7 @@ class Approval(AgentMiddleware):
             self.mode = mode
             self._on_change(self.mode, self.allowed)
 
-    async def wrap_tool_call(self, ctx: RunContext, call: ToolCall, handler: ToolHandler) -> ToolResult:
+    async def wrap_tool_call(self, ctx: TurnContext, call: ToolCall, handler: ToolHandler) -> ToolResult:
         tool = self.tools.get(call.name)
         if self.mode == "full" or tool is None or call.name in self.allowed:
             return await handler(ctx, call)

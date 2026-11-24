@@ -20,11 +20,16 @@ from emerge.graph.ports import NAME_PATTERN, MainAgentMessage, Message, Port, Re
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from emerge.callbacks import EventEmitter
     from emerge.config import WorkspaceConfig
     from emerge.events import Event
     from emerge.models.client import ModelClient
 
 _NAME_RE = re.compile(NAME_PATTERN)
+
+# The id the main agent goes by wherever a node id is expected: the robot names it as the holder of an
+# arm it holds, as it names a node by its id. No node may take it (graph/validation.py).
+MAIN_AGENT_ID = "main_agent"
 
 
 class Outcome(BaseModel):
@@ -72,6 +77,9 @@ class NodeContext(Protocol):
     instance_description: str
     # The outcomes this node's type declared; the node cannot change them.
     outcomes: tuple[str, ...]
+    # Where the events of what runs inside the node go, an agent loop's for one
+    # (`AgentLoop(callbacks=ctx.emitter)`): to the main process, stamped with the run, the node and the instance.
+    emitter: EventEmitter
 
     async def get_latest_input_message(self, port: str) -> Message | None:
         """Newest message on a subscribed input, or None if nothing arrived yet."""
@@ -206,6 +214,9 @@ class Node:
     `run()` returning means the node is done; looping inside it means it keeps running. There is no
     separate mode field for the two. The constructor is for cheap assignment only: I/O belongs in
     `setup()`.
+
+    What the node logs (`logging`) and prints goes into its log, next to what it received and sent: the
+    user reads it in the interface's view of the node, and in node.log in its artifacts directory.
     """
 
     name: str = ""

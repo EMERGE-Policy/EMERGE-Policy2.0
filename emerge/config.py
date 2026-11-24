@@ -99,7 +99,7 @@ class ModelConfig(_Section):
         return self
 
 
-class RunLimits(_Section):
+class TurnLimits(_Section):
     # Per-turn budget. All fields default to None (no limit). Omit the entire
     # "limits" key from config.json to disable all limits.
     max_iterations: int | None = Field(default=None, gt=0)
@@ -114,11 +114,24 @@ class AgentConfig(_Section):
     max_context_tokens: int = Field(default=100000, gt=0)
     compact_threshold: float = Field(default=0.8, ge=0, le=1)
     max_retries: int = Field(default=3, ge=0)
-    limits: RunLimits = RunLimits()
+    limits: TurnLimits = TurnLimits()
     # The permission mode a conversation starts in (agent/permissions.py): "ask" makes a call that acts on
     # the real world wait for the user's approval, "full" runs every call at once. Shift+Tab or /permissions
     # in the TUI switches it for the conversation.
     permission_mode: Literal["ask", "full"] = "ask"
+    # How many images a request of any agent (the main agent, a robot_agent node's) carries: once it would
+    # carry max_images, all but the latest keep_images go as a line naming their file (agent/middleware.py
+    # RecentImages), and the next batch goes the same way at max_images again.
+    max_images: int = Field(default=20, gt=0)
+    keep_images: int = Field(default=5, ge=0)
+
+    @model_validator(mode="after")
+    def _keep_fewer_images_than_max(self) -> "AgentConfig":
+        if self.keep_images >= self.max_images:
+            raise ValueError(
+                f"agent.keep_images ({self.keep_images}) must be below agent.max_images ({self.max_images})"
+            )
+        return self
 
 
 class RuntimeConfig(_Section):
@@ -164,10 +177,6 @@ class WorkspaceConfig(_Section):
     def user_md(self) -> Path:
         return self._workspace / "USER.md"
 
-    @property
-    def skills_dir(self) -> Path:
-        return self._workspace / "skills"
-
 
 def _format_errors(error: ValidationError) -> str:
     lines = []
@@ -185,8 +194,6 @@ _TEMPLATE_FILES = (
     "config.json",
     "AGENTS.md",
     "USER.md",
-    "skills/recovery-after-environment-action-failure.md",
-    "skills/sense-before-act.md",
 )
 
 

@@ -17,6 +17,7 @@ dependencies = [
     "aiosqlite>=0.20,<1",
     "numpy>=1.26",
     "pillow>=10",
+    "imageio-ffmpeg>=0.5",
 ]
 
 [project.optional-dependencies]

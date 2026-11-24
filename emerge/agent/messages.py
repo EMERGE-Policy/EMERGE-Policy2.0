@@ -73,6 +73,18 @@ class History:
         # Native items travel attached to the assistant messages that produced them.
         return [item for message in self.flatten_messages() for item in message.native_items]
 
+    def awaiting_tool_results(self) -> bool:
+        """Whether the last reply's tool calls are still being answered: until they are, nothing else may go
+        into the history, since a provider takes a tool call's result only right after the call."""
+        if not self.turns:
+            return False
+        messages = self.turns[-1].messages
+        for index in range(len(messages) - 1, -1, -1):
+            if messages[index].role == "assistant":
+                answered = {m.tool_call_id for m in messages[index + 1 :] if m.role == "tool"}
+                return any(call.id not in answered for call in messages[index].tool_calls)
+        return False
+
     def truncate_to_turn_count(self, count: int) -> None:
         """Drop turns added at the end, keeping the first `count`; used to roll back an unfinished turn."""
         stop = len(self.turns)
@@ -112,7 +124,8 @@ def strip_thinking(message: Message) -> Message:
     """Return the message without thinking / redacted_thinking native items.
 
     Anthropic validates that a thinking block's signature matches everything before it, so those
-    blocks cannot be replayed once compaction rewrites the prefix. Other native items are kept.
+    blocks cannot be replayed once the prefix is rewritten: by compaction, or by `RecentImages` taking
+    images out of a request (agent/middleware.py). Other native items are kept.
     """
     if message.role != "assistant" or not message.native_items:
         return message

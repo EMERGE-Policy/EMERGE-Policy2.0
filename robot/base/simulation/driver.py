@@ -1,12 +1,13 @@
 """`RobotDriver`: what a simulator implements to run behind the robot folder.
 
 `run_simulation` owns the beat: when a tick happens, when a snapshot is taken, and what the files say.
-A driver only knows its simulator: what its arms, cameras and action types are, how to start it in the
-scene its config names and stop it, how to read the arms and cameras, how to advance one tick with every
-arm's current action, and how to save the whole scene to a file and bring it back exactly. Saved scenes are
-the simulation's own business: it saves one after every tick and brings it back when started again, so a
-simulation killed and started again carries on where it was; nodes never see them. Resetting needs nothing
-more: a reset is the simulation closed and started again without its saved scene.
+A driver only knows its simulator: what its arms, cameras and action types are and how long a tick lasts,
+how to start it in the scene its config names and stop it, how to read the arms and cameras, how far the task's
+episode has got, how to advance one tick with every arm's current action, and how to save the whole scene to a
+file and bring it back exactly. Saved scenes are the simulation's own business: it saves one after every tick
+and brings it back when started again, so a simulation killed and started again carries on where it was; nodes
+never see them. Resetting needs nothing more: a reset is the simulation closed and started again without its
+saved scene.
 
 A driver does not share its parts out among bodies. It says what each part is (`arms()`, `cameras()`,
 `actions()`) and hands over its hand-written manifest, which does the sharing; the simulation writes each
@@ -17,6 +18,10 @@ steps all arms at once, is the driver's job in `execute_action`.
 
 What a driver can start from is listed by `scenes()`, without starting anything, so a front end (the TUI)
 can offer the choice before a simulation runs.
+
+How far the episode has got (`get_score`, `is_success`, `get_steps`, `get_step_limit`, `get_end_reason`) is read
+with every snapshot and goes to status.json only, for whoever watches. The simulation decides nothing on it: when
+it ends is `is_finished()` alone.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from typing import Any
 import numpy as np
 
 from robot.base.protocol.manifest import Manifest
+from robot.base.protocol.snapshots import EndReason
 
 
 @dataclass(frozen=True)
@@ -62,10 +68,6 @@ class RobotDriver(ABC):
     """One simulator. The constructor takes the configuration only, the scene to start in included; `start()`
     does the heavy work."""
 
-    # The conversation's robot folder, set by the simulation before `start()`: a driver may keep files of its own
-    # there, such as videos. Nodes do not read them.
-    folder: Path | None = None
-
     @classmethod
     def scenes(cls) -> list[SceneChoice]:
         """What this simulator can start from; cheap, nothing is started. Empty when it cannot say."""
@@ -73,7 +75,7 @@ class RobotDriver(ABC):
 
     @classmethod
     def config_path(cls) -> Path | None:
-        """The config.json of this environment (see `robot.base.config`); None when it has none."""
+        """This environment's config.json, which `python -m robot` reads (robot/__main__.py); None when it has none."""
         return None
 
     # -- the robot (asked once, after start) ---------------------------------
@@ -99,6 +101,11 @@ class RobotDriver(ABC):
         refuses to run otherwise.
         """
 
+    @abstractmethod
+    def tick_seconds(self) -> float:
+        """How long one tick (one `execute_action`) lasts in the simulated world, in seconds: the videos, a frame a
+        tick, play in real time at one over it frames a second."""
+
     # -- one snapshot (all called within one tick, while the world stands still) -----
 
     @abstractmethod
@@ -107,7 +114,13 @@ class RobotDriver(ABC):
 
     @abstractmethod
     def get_ee_pose(self, arm: str) -> list[float]:
-        """The arm's measured end-effector pose [x, y, z, qw, qx, qy, qz], world frame, metres."""
+        """The arm's measured end-effector pose [x, y, z, qw, qx, qy, qz], world frame, metres.
+
+        The end effector is the gripper's grasp point: what is held between the fingers is held there. A pose
+        an action takes for the end effector (`ActionSpec.poses`) is the same point, so a point seen on an
+        object is where to send the end effector to grasp it. How its axes lie on the gripper is the driver's
+        to say, in the arm's words of `arms()`.
+        """
 
     @abstractmethod
     def get_gripper(self, arm: str) -> float:
@@ -115,19 +128,64 @@ class RobotDriver(ABC):
 
     @abstractmethod
     def get_images(self) -> dict[str, np.ndarray]:
-        """Every camera's current image: {camera: H×W×3 uint8 RGB array}, all taken at this moment."""
+        """Every camera's current image: {camera: H×W×3 uint8 RGB array}, all taken at this moment.
+
+        Current means rendered for the world as it is now: a simulator that does not render while it steps renders
+        here. While the config records, the simulation asks for them after every tick too, for its videos.
+        """
+
+    def get_depths(self) -> dict[str, np.ndarray]:
+        """The depth images of the cameras that measure depth, taken with `get_images`: {camera: H×W float32
+        array}, metres, NaN where nothing was measured. Pixel for pixel the camera's image of `get_images`.
+
+        A value is the distance to the image plane, the point's z in the camera's frame (see `get_extrinsics`),
+        not its distance from the camera. A camera without depth is left out: none, unless a driver says so.
+        """
+        return {}
 
     @abstractmethod
     def get_intrinsics(self, camera: str) -> np.ndarray:
-        """The camera's 3×3 intrinsic matrix."""
+        """The camera's 3×3 intrinsic matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]], pixels: pixel (u, v) is
+        column u from the left and row v from the top."""
 
     @abstractmethod
     def get_extrinsics(self, camera: str) -> np.ndarray:
-        """The camera's 4×4 camera-to-world matrix, in the world frame of the end-effector poses."""
+        """The camera's 4×4 camera-to-world matrix, in the world frame of the end-effector poses.
+
+        The camera's frame is the optical one of OpenCV and ROS: x to the right of the image, y down it, z
+        along the line of sight, so a point [x, y, z] in it lies at pixel (fx·x/z + cx, fy·y/z + cy).
+        """
 
     def get_extra(self) -> dict[str, Any]:
         """Optional fields for the observation's `extra`, e.g. the task instruction. JSON-ready."""
         return {}
+
+    # -- the task's episode (read with every snapshot, for status.json) -------------
+    #
+    # Readings of what the environment has already settled, taken with the snapshot: none advances the world,
+    # carries out an action, registers the task's checks again or settles the episode.
+
+    @abstractmethod
+    def get_score(self) -> float:
+        """The task's current score, on the environment's own scale (the driver's documentation says which)."""
+
+    @abstractmethod
+    def is_success(self) -> bool:
+        """Whether the episode has achieved the task."""
+
+    @abstractmethod
+    def get_steps(self) -> int:
+        """The environment steps the current episode has used: counted again from 0 in a new episode, carried on
+        in one brought back by `load_scene`."""
+
+    @abstractmethod
+    def get_step_limit(self) -> int | None:
+        """The episode's step limit in force: the one configured, else the task's own; None when it has none."""
+
+    @abstractmethod
+    def get_end_reason(self) -> EndReason | None:
+        """Why the episode ended: "success", "step_limit" (out of steps without succeeding) or "failure" (the
+        environment judged it failed); None while it goes on. A failed action alone does not end it."""
 
     # -- execution -------------------------------------------------------------
 

@@ -1,14 +1,20 @@
-"""Skills loaded from the workspace `skills/` directory.
+"""Skills: written procedures an agent loads when one applies to what it is about to do.
 
-A skill is a markdown file with YAML frontmatter: `name` and `description` say when it applies,
-the body is the procedure. Files are read once at construction and never reloaded, and `list()`
-omits bodies so the model can choose a skill without paying for all of them.
+An agent's skills ship with its code, in a `skills/` folder next to it: the agent of every `robot_agent`
+node has emerge/nodes/robot_agent/skills/. A skill is a markdown file with YAML frontmatter: `name` and
+`description` say when it applies, the body is the procedure. They are disclosed step by step, as with
+Anthropic's Agent Skills: the agent sees each skill's name and description in the description of its
+`use_skill` tool, and loads a body only when it needs it. Files are read once, when the agent starts, and
+never reloaded.
 """
 
 import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
+
+from emerge.agent.tool import Tool, tool
+from emerge.exceptions import ToolError
 
 logger = logging.getLogger(__name__)
 
@@ -27,13 +33,11 @@ class Skill:
 
 
 class SkillStore:
-    """All skills of one workspace, keyed by name in filename order."""
+    """The skills of one agent, the markdown files of its folder, keyed by name in filename order."""
 
     def __init__(self, skills_dir: Path) -> None:
         self.skills_dir = Path(skills_dir)
         self._skills: dict[str, Skill] = {}
-        if not self.skills_dir.is_dir():
-            return
         for path in sorted(self.skills_dir.glob("*.md")):
             skill = _load(path)
             if skill is None:
@@ -54,6 +58,34 @@ class SkillStore:
 
     def __len__(self) -> int:
         return len(self._skills)
+
+
+def make_use_skill_tool(store: SkillStore) -> Tool | None:
+    """The tool that loads one of `store`'s skills, its description listing them; None when there are none.
+
+    Made when an agent starts, not at import: the skills it offers are the ones in the agent's folder then.
+    """
+    skills = store.list()
+    if not skills:
+        return None
+    listing = "; ".join(f"{skill.name}: {skill.description}" for skill in skills)
+
+    @tool(
+        description=(
+            "Load a skill: a written procedure for a recurring situation. Load one when its description "
+            f"matches what you are about to do, then follow it. Available: {listing}"
+        )
+    )
+    def use_skill(name: str) -> str:
+        """Args:
+        name: The skill's name.
+        """
+        skill = store.get(name)
+        if skill is None:
+            raise ToolError(f"no skill {name!r}; available: {', '.join(s.name for s in skills)}")
+        return f"Skill {skill.name}:\n\n{skill.body}"
+
+    return use_skill
 
 
 def _load(path: Path) -> Skill | None:

@@ -13,6 +13,34 @@ What the arms, cameras and action types are is written once, in ARMS, CAMERAS an
 simulation puts each body's share of them into the body's body.json. Every action moves in joint space
 (`move_ee` solves inverse kinematics once, at its start), RoboDojo moves both arms in one `take_action`, and
 an arm without an action keeps its last command.
+
+An action lasts as many ticks as its largest change needs. What it moves (the joints, the gripper when it gives
+one) goes in a straight line from its last command to its target, and no joint's command moves more than
+`max_joint_delta_per_tick` in one tick, nor the gripper's more than `max_gripper_delta_per_tick`:
+
+    ticks = max(1, ceil(max_i |target_i - last_i| / max_joint_delta_per_tick),
+                   ceil(|gripper target - gripper last| / max_gripper_delta_per_tick))
+
+All of it ends on the same tick; what the action leaves alone keeps its last command. Starting from the last
+command rather than from what the arm measures keeps the commands from jumping: a gripper closed on an object
+measures it open by the object's width, and a move that started there would loosen its hold first. The limits
+bound the commands, not the motion: an action ends once its ticks have run, whether or not the arm got there.
+
+The end effector is the grasp point between the fingers, `gripper_bias` (RoboDojo's own robot config: 0.145 m
+for the X5) out along the x axis of link6, the link RoboDojo reports and solves inverse kinematics for. Every
+camera measures depth too, which arx_x5 leaves off and `start()` turns on in the config it loads.
+`take_action` only steps the physics; `get_obs()` renders the cameras, once for all that is read at one tick:
+a snapshot's images and depth images, and the frame of the simulation's videos. RoboDojo places a camera as
+USD does; `get_extrinsics` gives OpenCV's frame, the one its intrinsics are written in.
+
+The episode is RoboDojo's own, read as its last `take_action` left it: every `take_action` ends with
+`is_episode_end()`, which checks the task and settles `end_flag`, `success` and the score; reading them settles
+nothing. `success` starts true and turns false only when the episode fails or runs out of steps, so it means
+success only once `end_flag` is set. The score is the reward manager's, 0 to 100 (stack_bowls_random: 15 once
+two bowls stand stacked with the grippers open, 100 on success); a task that registers no score has 0
+throughout. A scene brought back does not bring the score back (RoboDojo keeps its checks inside the task): it
+starts again from 0. The step limit is the task's own (stack_bowls_random: 800) unless the config sets
+`step_lim`.
 """
 
 from __future__ import annotations
@@ -21,6 +49,7 @@ import argparse
 import importlib
 import json
 import logging
+import math
 import os
 import sys
 from copy import deepcopy
@@ -30,8 +59,9 @@ from typing import Any
 import numpy as np
 
 from robot.base.errors import RobotError
+from robot.base.protocol.frames import pose_to_world
 from robot.base.protocol.manifest import Manifest
-from robot.base.protocol.paths import recorder_dir
+from robot.base.protocol.snapshots import EndReason
 from robot.base.simulation.driver import ActionSpec, RobotDriver, SceneChoice
 
 logger = logging.getLogger(__name__)
@@ -43,13 +73,18 @@ MANIFEST_PATH = Path(__file__).with_name("manifest.json")
 CONFIG_PATH = Path(__file__).with_name("config.json")
 # Kit extensions RoboDojo's scripts/eval_policy.sh enables.
 KIT_EXTENSIONS = ("isaacsim.replicator.behavior", "isaacsim.sensors.camera")
+# RoboDojo's camera frame (USD's: x right, y up, looking along -z) to OpenCV's (x right, y down, z forward).
+USD_TO_OPENCV = np.diag([1.0, -1.0, -1.0, 1.0])
 
-# One tick is one take_action, 0.04 s of simulated time; an action lasts `ticks` of them.
+# One tick is one take_action, 0.04 s of simulated time.
 TICK = 0.04
-DEFAULT_TICKS = {"move_joints": 25, "move_ee": 25, "set_gripper": 10, "stay": 1}
 
 # What each arm, camera and action type is: the words body.json carries.
-ARM = "ARX X5 arm of a RoboDojo dual-arm robot (Isaac Sim): 6 joints, parallel gripper; joint speed limit 5 rad/s"
+ARM = (
+    "ARX X5 arm of a RoboDojo dual-arm robot (Isaac Sim): 6 joints, parallel gripper; joint speed limit 5 rad/s. "
+    "Its end effector is the grasp point between the fingers: the x axis of its pose points out from the wrist "
+    "through the fingers, the y axis is the direction the fingers close along, z = x × y."
+)
 ARMS = {"left_arm": ARM, "right_arm": ARM}
 CAMERAS = {
     "cam_head": "fixed, above and behind the table",
@@ -58,17 +93,21 @@ CAMERAS = {
 }
 ACTIONS = {
     "move_joints": ActionSpec(
-        f"joints: 6 angles, rad; gripper: 0..1, optional; ticks: default {DEFAULT_TICKS['move_joints']}, {TICK} s each. "
-        "A straight line in joint space."
+        "joints: 6 angles, rad; gripper: 0..1, optional, left out it keeps its last command. A straight line in "
+        "joint space from the last command; a larger move takes longer. It ends once the move has run, whether or "
+        "not the arm got there."
     ),
     "move_ee": ActionSpec(
-        "pose: [x, y, z, qw, qx, qy, qz] of the end effector in this body's frame, metres; gripper: 0..1, optional; "
-        f"ticks: default {DEFAULT_TICKS['move_ee']}, {TICK} s each. Inverse kinematics once, then as move_joints; "
-        "fails at once when there is no solution.",
+        "pose: [x, y, z, qw, qx, qy, qz] of the end effector in this body's frame, metres; gripper: 0..1, optional, "
+        "left out it keeps its last command. Inverse kinematics once, then as move_joints; fails at once when there "
+        "is no solution.",
         poses=("pose",),
     ),
-    "set_gripper": ActionSpec(f"gripper: 0..1, 1 is fully open; ticks: default {DEFAULT_TICKS['set_gripper']}, {TICK} s each."),
-    "stay": ActionSpec(f"ticks: default {DEFAULT_TICKS['stay']}, {TICK} s each. Stays where last commanded."),
+    "set_gripper": ActionSpec(
+        "gripper: 0..1, 1 is fully open. From the last command to the opening given; it ends once the gripper's "
+        "command has got there, whether or not the fingers did."
+    ),
+    "stay": ActionSpec("No parameters. Keeps the arm where it was last commanded, for one tick."),
 }
 
 
@@ -94,12 +133,14 @@ class RoboDojoDriver(RobotDriver):
         env_cfg                RoboDojo env config under env_cfg/, default "arx_x5"
         device_id              GPU index, default 0
         layout_seed            evaluation layout set under Assets/Eval_Layout/RoboDojo/<env_cfg>/<seed>/, default 0
-        step_lim               the episode's step limit, default 100000 (the tasks' own, e.g. 550, are for one
-                               evaluation episode; an agent trying things uses them up quickly)
-        finish_on_episode_end  end the simulation when RoboDojo ends the episode (success or step limit), default true
+        step_lim               the episode's step limit; left out or null, the task's own (stack_bowls_random: 800)
+        finish_on_episode_end  end the simulation when RoboDojo ends the episode (success, failure or step limit),
+                               default true
         headless               default true
-        record                 RoboDojo's own episode video, one frame per tick, one mp4 per camera, default false;
-                               saved in the conversation's robot/recorder/ when the simulation closes
+        max_joint_delta_per_tick    the most a joint's command moves in one tick, rad, default 0.034906585 (2°)
+        max_gripper_delta_per_tick  the most the gripper's command moves in one tick, of its 0..1 opening, default 0.1
+
+    Raises RobotError for a limit that is not a finite number above 0.
     """
 
     def __init__(
@@ -109,27 +150,35 @@ class RoboDojoDriver(RobotDriver):
         env_cfg: str = "arx_x5",
         device_id: int = 0,
         layout_seed: int = 0,
-        step_lim: int = 100_000,
+        step_lim: int | None = None,
         finish_on_episode_end: bool = True,
         headless: bool = True,
-        record: bool = False,
+        max_joint_delta_per_tick: float = 0.034906585,
+        max_gripper_delta_per_tick: float = 0.1,
     ) -> None:
+        for name, limit in (("max_joint_delta_per_tick", max_joint_delta_per_tick),
+                            ("max_gripper_delta_per_tick", max_gripper_delta_per_tick)):
+            if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit <= 0:
+                raise RobotError(f"{name} must be a finite number above 0, got {limit!r}")
         self.task = task
         self.layout_id = int(layout_id)
         self.env_cfg_name = env_cfg
         self.device_id = int(device_id)
         self.layout_seed = int(layout_seed)
-        self.step_lim = int(step_lim)
+        self.step_lim = None if step_lim is None else int(step_lim)
         self.finish_on_episode_end = bool(finish_on_episode_end)
         self.headless = bool(headless)
-        self.record = bool(record)
+        self.max_joint_delta_per_tick = float(max_joint_delta_per_tick)
+        self.max_gripper_delta_per_tick = float(max_gripper_delta_per_tick)
         self.app = None
         self.env = None
-        # Per arm: the action under way, {"id", "joints": [start, target], "gripper": [start, target], "ticks", "done"}.
+        # Per arm: the action under way, {"id", "action_type", "joints": (start, target), "gripper": (start, target),
+        # "ticks", "done"}: how many ticks it takes, and how many it has run.
         self._plans: dict[str, dict[str, Any]] = {}
         # Per arm: the last command, {"joints": [6], "gripper": 0..1}.
         self._last: dict[str, dict[str, Any]] = {}
-        # When recording: the observation taken after the last tick, which recorded its frame; None before the first.
+        # The observation of the world as it stands, which get_images and get_depths share; None once the world has
+        # moved and none has been taken since.
         self._observation: dict[str, Any] | None = None
 
     @classmethod
@@ -165,6 +214,9 @@ class RoboDojoDriver(RobotDriver):
 
     def manifest(self) -> Manifest:
         return Manifest.read(MANIFEST_PATH)
+
+    def tick_seconds(self) -> float:
+        return TICK
 
     # -- lifecycle ---------------------------------------------------------------------
 
@@ -204,10 +256,14 @@ class RoboDojoDriver(RobotDriver):
             task_name=self.task, num_envs=1, device_id=self.device_id, eval_batch=False, policy_name="EMERGE",
             additional_info="emerge", seed=self.layout_seed, physx_monitor_enabled=False,
         )
+        # Depth, in float32 metres, from a distance_to_image_plane annotator on every camera.
+        eval_cfg["observation"]["vision"].update(depth=True, approximate_depth=False)
         sections = {
             part: load_yaml(os.path.join(ENV_CONFIG_PATH, part, eval_cfg["config"][part] + ".yml"))
             for part in ("sim", "scene", "camera", "robot")
         }
+        for annotators in sections["camera"]["annotator"].values():
+            annotators["distance_to_image_plane_capture"] = {"type": "distance_to_image_plane", "device": "cpu"}
         config = OmegaConf.create({
             **sections,
             "task_env": load_yaml(registry.task_config_path(os.path.join(ROOT_DIR, "task", BENCHMARK, "config"), self.task)),
@@ -222,13 +278,12 @@ class RoboDojoDriver(RobotDriver):
         OmegaConf.update(config, "camera.default_frequency", eval_cfg["observation"].get("collect_freq", 0), force_add=True)
         config.sim.seed = [0]
         env = self.env = eval_env.create_eval_env(config, self.app)
-        env.step_lim = self.step_lim
-        if self.record:
-            # RoboDojo's videos, in progress and done, go to the conversation's recorder/ instead of its eval_result/.
-            env._stream_dir = str(recorder_dir(self.folder))
-        else:
-            # RoboDojo adds a frame to its episode video at every get_obs.
-            env._stream_vision = lambda env_idx, frame: None
+        # The task set its own limit when it was built; RoboDojo checks the steps against env.step_lim.
+        if self.step_lim is not None:
+            env.step_lim = self.step_lim
+        # RoboDojo would add every get_obs to an episode video of its own, under its eval_result/, which only its
+        # run_eval finishes; the simulation keeps the videos (robot.base.simulation.recorder).
+        env._stream_vision = lambda env_idx, frame: None
         layouts = env.seed_manager.seed_info
         if self.layout_id not in layouts:
             raise RobotError(f"task {self.task} has no evaluation layout {self.layout_id} (it has {len(layouts)})")
@@ -245,11 +300,6 @@ class RoboDojoDriver(RobotDriver):
         self.env = self.app = None
         if env is not None:
             try:
-                if self.record and env.video_writers.get(0):
-                    # Finish the episode's video, as recorder/<start time>_<camera>_<success|fail|unfinished>.mp4:
-                    # the time this process started, so a simulation started again does not write over it.
-                    tag = ("success" if env.success[0] else "fail") if env.end_flag[0] else "unfinished"
-                    env.save_video(0, os.path.join(env._stream_dir, f"{env.run_id}.mp4"), tag)
                 env.close()
             except Exception:
                 logger.exception("closing the RoboDojo environment failed")
@@ -266,9 +316,9 @@ class RoboDojoDriver(RobotDriver):
         return [float(x) for x in env.robot_manager.get_joint(self._robot(arm), env_idx_list=[0])[0]]
 
     def get_ee_pose(self, arm: str) -> list[float]:
-        env = self._env()
-        pose = env.robot_manager.get_real_endpose(self._robot(arm), env_idx_list=[0], is_relative=False)[0]
-        return [float(x) for x in pose]
+        robot = self._robot(arm)
+        link6 = self._env().robot_manager.get_real_endpose(robot, env_idx_list=[0], is_relative=False)[0]
+        return pose_to_world([float(x) for x in link6], [robot.gripper_bias, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
 
     def get_gripper(self, arm: str) -> float:
         robot = self._robot(arm)
@@ -276,9 +326,10 @@ class RoboDojoDriver(RobotDriver):
         return float(np.clip(_normalize_gripper(robot, value), 0.0, 1.0))
 
     def get_images(self) -> dict[str, np.ndarray]:
-        # The tick's own observation when recording, so the snapshot adds no second frame.
-        observation = self._observation or self._env().get_obs()
-        return {name: np.asarray(data["color"])[..., :3] for name, data in observation["vision"].items()}
+        return {name: np.asarray(data["color"])[..., :3] for name, data in self._observation_now()["vision"].items()}
+
+    def get_depths(self) -> dict[str, np.ndarray]:
+        return {name: np.asarray(data["depth"]) for name, data in self._observation_now()["vision"].items()}
 
     def get_intrinsics(self, camera: str) -> np.ndarray:
         manager = self._env().camera_manager
@@ -286,12 +337,35 @@ class RoboDojoDriver(RobotDriver):
 
     def get_extrinsics(self, camera: str) -> np.ndarray:
         manager = self._env().camera_manager
-        return manager.get_camera_extrinsics(manager.camera_names[0].index(camera), 0)
+        return manager.get_camera_extrinsics(manager.camera_names[0].index(camera), 0) @ USD_TO_OPENCV
 
     def get_extra(self) -> dict[str, Any]:
+        return {"instruction": self._env().obs_manager.instruction[0]}
+
+    # -- the episode -------------------------------------------------------------------
+
+    def get_score(self) -> float:
+        # What `is_episode_end` worked out after the last take_action; 0 before the first, nothing checked yet. Not
+        # `env.get_score()`: that is the task registering its score checks, done once in start().
+        return float(self._env().reward_manager.get_score()[0])
+
+    def is_success(self) -> bool:
+        return self.get_end_reason() == "success"
+
+    def get_steps(self) -> int:
+        return int(self._env().take_action_cnt[0])
+
+    def get_step_limit(self) -> int:
+        return int(self._env().step_lim)
+
+    def get_end_reason(self) -> EndReason | None:
         env = self._env()
-        return {"instruction": env.obs_manager.instruction[0], "steps": int(env.take_action_cnt[0]),
-                "step_lim": int(env.step_lim)}
+        if not env.end_flag[0]:
+            return None
+        # `is_episode_end` checks for success first: an episode that succeeds on its last step succeeded.
+        if env.success[0]:
+            return "success"
+        return "step_limit" if env.take_action_cnt[0] >= env.step_lim else "failure"
 
     # -- execution ---------------------------------------------------------------------
 
@@ -326,44 +400,44 @@ class RoboDojoDriver(RobotDriver):
             command[f"{side}_arm_joint_state"] = np.asarray(target["joints"], dtype=float)
             command[f"{side}_ee_joint_state"] = np.asarray([target["gripper"]], dtype=float)
         env.take_action(command)
-        if self.record:
-            # RoboDojo records a frame at every get_obs: one per tick, kept for get_images of the same tick.
-            self._observation = env.get_obs()
+        # The world has moved, and take_action does not render: the next reading takes a new get_obs, which does.
+        self._observation = None
         for arm, plan in list(self._plans.items()):
             if plan["done"] >= plan["ticks"]:
-                results[arm] = f"{plan['verb']} {arm} in {plan['ticks']} ticks."
+                results[arm] = f"Ran {plan['action_type']} on {arm}."
                 del self._plans[arm]
         return results
 
     def _plan(self, arm: str, action: dict[str, Any]) -> dict[str, Any]:
         # Only ACTIONS' types get here: the simulation fails any other before it reaches the driver.
         kind, parameters = action["action_type"], action.get("parameters") or {}
-        ticks = parameters.get("ticks", DEFAULT_TICKS[kind])
-        if isinstance(ticks, bool) or not isinstance(ticks, int) or ticks < 1:
-            raise _Refused(f"ticks must be a whole number >= 1, got {ticks!r}.")
         last = self._last_command(arm)
-        joints, gripper = list(last["joints"]), last["gripper"]
-        if "gripper" in parameters or kind == "set_gripper":
-            gripper = _fraction(parameters.get("gripper"), "gripper")
+        # Everything starts at the last command; what the action leaves alone stays there.
+        joints, gripper = last["joints"], last["gripper"]
         if kind == "move_joints":
             joints = _vector(parameters.get("joints"), 6, "joints")
-            verb = "Moved"
         elif kind == "move_ee":
             joints = self._inverse_kinematics(arm, _vector(parameters.get("pose"), 7, "pose"))
-            verb = "Moved"
-        elif kind == "set_gripper":
-            verb = "Set the gripper of"
-        else:
-            verb = "Kept"
-        return {"id": action["id"], "joints": (list(last["joints"]), joints), "gripper": (last["gripper"], gripper),
-                "ticks": ticks, "done": 0, "verb": verb}
+        if "gripper" in parameters or kind == "set_gripper":
+            gripper = _fraction(parameters.get("gripper"), "gripper")
+        ticks = max(
+            1,
+            math.ceil(max(abs(b - a) for a, b in zip(last["joints"], joints)) / self.max_joint_delta_per_tick),
+            math.ceil(abs(gripper - last["gripper"]) / self.max_gripper_delta_per_tick),
+        )
+        logger.debug("%s: %s %s over %d ticks", arm, kind, action["id"], ticks)
+        return {"id": action["id"], "action_type": kind, "joints": (last["joints"], joints),
+                "gripper": (last["gripper"], gripper), "ticks": ticks, "done": 0}
 
     def _inverse_kinematics(self, arm: str, pose: list[float]) -> list[float]:
         env = self._env()
-        # RoboDojo's planner works in the environment frame; the observation's poses are world poses.
+        robot = self._robot(arm)
+        # RoboDojo solves for link6, gripper_bias behind the grasp point, in the environment frame; the observation's
+        # poses are world poses.
+        link6 = pose_to_world(pose, [-robot.gripper_bias, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
         origin = np.asarray(env.env_origins[0].cpu())
-        relative = list(np.asarray(pose[:3]) - origin) + list(pose[3:])
-        result = env.robot_manager.solve_ik(target_pose=relative, env_idx=0, robot=self._robot(arm))
+        relative = list(np.asarray(link6[:3]) - origin) + list(link6[3:])
+        result = env.robot_manager.solve_ik(target_pose=relative, env_idx=0, robot=robot)
         if result.get("status") != "Success":
             raise _Refused(f"no inverse kinematics solution for that pose ({result.get('status')}).")
         return [float(x) for x in result["joint_value"]]
@@ -383,6 +457,7 @@ class RoboDojoDriver(RobotDriver):
             raise RobotError(f"{path} is a scene of task {scene.get('task')!r} layout {scene.get('layout_id')!r}; "
                              f"this simulation runs task {self.task!r} layout {self.layout_id}")
         _restore(self._env(), scene["state"], self)
+        self._observation = None
 
     def save_scene(self, path: Path) -> None:
         env = self._env()
@@ -400,6 +475,12 @@ class RoboDojoDriver(RobotDriver):
         if arm not in ARMS:
             raise RobotError(f"no arm {arm!r}")
         return self._env().robot_manager.get_robot_by_arm_name(arm)
+
+    def _observation_now(self) -> dict[str, Any]:
+        """The observation of the world as it stands: one `get_obs()` for all that is read at one tick."""
+        if self._observation is None:
+            self._observation = self._env().get_obs()
+        return self._observation
 
 
 class _Refused(Exception):
@@ -493,10 +574,12 @@ def _restore(env, state: dict[str, Any], driver: RoboDojoDriver) -> None:
             obj.set_joint_velocities(tensor(saved["joint_velocities"]))
     env.take_action_cnt[0] = int(state["steps"])
     # An episode the task ended by succeeding stays ended; one that ran out of steps goes on if the step
-    # limit now leaves room (it may have been raised since).
+    # limit now leaves room (it may have been raised since). `success` as RoboDojo keeps it: true while the
+    # episode goes on or once it succeeded, false once it ended otherwise.
     succeeded = bool(state["end_flag"]) and bool(state["success"])
-    env.success[0] = True
-    env.end_flag[0] = succeeded or env.take_action_cnt[0] >= env.step_lim
+    out_of_steps = env.take_action_cnt[0] >= env.step_lim
+    env.success[0] = succeeded or not out_of_steps
+    env.end_flag[0] = succeeded or out_of_steps
     driver._last = {arm: dict(command) for arm, command in state.get("last_command", {}).items()}
     env.sim_step(render=True)
 

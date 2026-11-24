@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 from anthropic import AsyncAnthropic
@@ -17,6 +18,11 @@ from emerge.models.retry import RateLimiter, RetryPolicy
 
 # Opening a connection involves no model, so a short limit cannot cut off any thinking.
 CONNECT_TIMEOUT = 30.0
+
+# The HTTP libraries under the two SDKs (httpx under OpenAI's, httpx2 under Anthropic's) log every request
+# at INFO, a line per model call that buries what the main agent and the nodes log; their warnings still come.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
 
 _OPENAI: dict[str, type[OpenAIResponsesProvider | OpenAIChatCompletionsProvider]] = {
     "responses": OpenAIResponsesProvider,

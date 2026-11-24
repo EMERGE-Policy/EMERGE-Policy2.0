@@ -10,11 +10,11 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from emerge.agent.memory import MemoryImage
-from emerge.agent.state import RunContext
+from emerge.agent.state import TurnContext
 from emerge.agent.tool import Tool, tool
-from emerge.agent.tools import ToolContext
-from emerge.agent.tools.files import IMAGE_SUFFIXES, resolve_path
+from emerge.agent.tools import MainAgentDeps
 from emerge.exceptions import ToolError
+from emerge.tools_library.files import IMAGE_SUFFIXES, relative_path, resolve_path
 
 
 class ImageToKeep(BaseModel):
@@ -28,7 +28,7 @@ class ImageToKeep(BaseModel):
 
 
 @tool
-async def write_memory(ctx: RunContext[ToolContext], text: str, images: list[ImageToKeep] | None = None) -> str:
+async def write_memory(ctx: TurnContext[MainAgentDeps], text: str, images: list[ImageToKeep] | None = None) -> str:
     """Keep something in this conversation's memory, as one entry of its MEMORY.md, optionally with
     images.
 
@@ -45,13 +45,13 @@ async def write_memory(ctx: RunContext[ToolContext], text: str, images: list[Ima
     if not text.strip():
         raise ToolError("the entry is empty")
     deps = ctx.deps
-    kept = [MemoryImage(_image_file(deps.session_dir, image.path), image.description.strip(), image.path) for image in images or ()]
+    kept = [MemoryImage(_resolve_image_path(deps.session_dir, image.path), image.description.strip(), image.path) for image in images or ()]
     block = await deps.memory.write(text, kept)
-    return f"Written to {deps.relative(deps.memory.path)}:\n{block}"
+    return f"Written to {relative_path(deps.session_dir, deps.memory.path)}:\n{block}"
 
 
 @tool
-async def search_memory(ctx: RunContext[ToolContext], query: str, limit: int = 10) -> str:
+async def search_memory(ctx: TurnContext[MainAgentDeps], query: str, limit: int = 10) -> str:
     """Search this conversation's memory by keywords (words or Chinese text), when earlier knowledge
     may help and the memory in your instructions does not show it.
 
@@ -75,7 +75,7 @@ async def search_memory(ctx: RunContext[ToolContext], query: str, limit: int = 1
 TOOLS: list[Tool] = [write_memory, search_memory]
 
 
-def _image_file(session_dir: Path, path: str) -> Path:
+def _resolve_image_path(session_dir: Path, path: str) -> Path:
     target = resolve_path(session_dir, path)
     if target.is_dir():
         images = sorted(p for p in target.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)

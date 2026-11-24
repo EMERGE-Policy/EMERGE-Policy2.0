@@ -14,11 +14,18 @@ clock: the bodies share one world, stepped together.
 body has an action (a held arm without one belongs to a node still deciding on the snapshot), then starts them
 all with the same tick. Arms nobody holds are not waited for.
 
-**During an execution.** Ticks go on until every action of it has ended. An arm whose action ends first
-holds still meanwhile; actions sent now wait for the next execution.
+**During an execution.** Ticks go on until every action of it has ended. How many ticks an action takes is
+the driver's to decide. An arm whose action ends first holds still meanwhile, its action still running in
+action.json; actions sent now wait for the next execution.
 
-**Ending one.** When its last action ends, the snapshots of that tick are published before the endings are
-written, so a node that sees its action end can read the world as it is then.
+**Ending one.** When its last action ends, the snapshots of that tick are published, and then every ending of
+the execution is written at once, so a node that sees its action end reads the world after it.
+
+**status.json.** Published last with every snapshot: its tick, and the task's episode read from the driver with
+the snapshot (score, success, whether and why it ended, steps). It is only shown; nothing here decides on it.
+When `driver.is_finished()` ends the simulation, the last tick may have no snapshot (an episode can end in the
+middle of an execution): it gets one before the simulator closes, so status.json shows how the episode ended. A
+simulation stopped by an error or Ctrl+C publishes nothing more.
 
 **History.** action.json keeps each arm's current action only, so a tick reads it in the same time however
 long the conversation runs. Every action that ends, however it ends, is added once to its body's
@@ -37,8 +44,12 @@ a front end stops the simulation, drops the saved scene and starts it again (`fr
 thread (`writer.Writer`), so the clock does not wait for it. The simulation thread takes the snapshot or the
 scene while the world stands still, as copies, and hands them over. A snapshot that closes an execution
 carries the endings of its actions with it: the writer writes them to action.json only once the snapshot's
-files are in place, and the simulation reads action.json again only after that, so a node that sees its
-action end can read the world as it is then.
+files are in place, and the simulation reads action.json again only after that.
+
+**Videos.** While it records (`record`), the images of every tick go to the videos (`recorder.Recorder`), a frame
+each, played in real time (`RobotDriver.tick_seconds`). They are asked of the driver right after the tick:
+snapshots come out only when an execution ends, and would leave the motion out. The recorder encodes them on a
+thread of its own, apart from the writer, which the clock waits for.
 
 Within a conversation one run uses the robot at a time. When a run shows up that is not the one served
 so far, what the earlier run left (its holders, its unfinished actions) is cleared.
@@ -57,34 +68,47 @@ from pathlib import Path
 
 import numpy as np
 
-from robot.base.config import Config
 from robot.base.protocol import snapshots
 from robot.base.protocol.actions import Action, ActionFile, Arm, Status
 from robot.base.protocol.fileio import write_json
 from robot.base.protocol.frames import pose_to_world
 from robot.base.protocol.paths import body_dir, body_path, history_path, robot_dir, scene_path
-from robot.base.simulation.capture import cut, take
+from robot.base.simulation.capture import cut, take, take_images
 from robot.base.simulation.driver import RobotDriver
+from robot.base.simulation.recorder import Recorder
 from robot.base.simulation.writer import Writer
 
 logger = logging.getLogger(__name__)
 
 
-def run_simulation(driver: RobotDriver, session_dir: Path | str, *, config: Config | None = None) -> None:
+def run_simulation(
+    driver: RobotDriver,
+    session_dir: Path | str,
+    *,
+    poll_interval: float = 0.01,
+    jpeg_quality: int = 95,
+    save_scene: bool = True,
+    record: bool = False,
+) -> None:
     """Start the simulator, serve the conversation in `session_dir` until it is finished, then close it.
 
     The driver starts in the scene its config names; when the conversation has a saved scene (`robot/scene`),
     it is brought back over that, so a simulation started again carries on. Returns once
-    `driver.is_finished()` is true; a driver error or a KeyboardInterrupt ends it too, and propagates.
-    Actions that have not ended by then are failed. `config` (the defaults when not given) holds the knobs.
+    `driver.is_finished()` is true, the last tick published; a driver error or a KeyboardInterrupt ends it too, and
+    propagates. Actions that have not ended by then are failed.
+
+    The knobs are config.json's keys of the same names when `python -m robot` starts it, which checks them there.
+    `poll_interval` is the seconds between looks at the files while nothing moves; `jpeg_quality` the quality of
+    the images kept under each body's obs/, 1 to 100. `save_scene` saves the scene after every tick; off, a
+    simulation started again carries on from the last scene saved, not from where it stopped. `record` keeps a video
+    of every camera in robot/recorder/, a frame every tick, played in real time (`RobotDriver.tick_seconds`); the
+    driver then renders its cameras after every tick, so the simulation runs slower.
     """
-    config = config or Config.read()
     # Absolute from here on: a driver may change the working directory when it starts.
     session_dir = Path(session_dir).resolve()
     folder = robot_dir(session_dir)
     simulation: _Simulation | None = None
     try:
-        driver.folder = folder
         driver.start()
         _take_back_sigint()
         folder.mkdir(parents=True, exist_ok=True)
@@ -93,7 +117,7 @@ def run_simulation(driver: RobotDriver, session_dir: Path | str, *, config: Conf
             logger.info("carrying on from the saved scene %s", scene_path(folder))
         else:
             logger.info("starting from the scene the driver's config names")
-        simulation = _Simulation(driver, session_dir, config)
+        simulation = _Simulation(driver, session_dir, poll_interval, jpeg_quality, save_scene, record)
         simulation.run()
     except BaseException as e:
         if not isinstance(e, KeyboardInterrupt):
@@ -101,12 +125,7 @@ def run_simulation(driver: RobotDriver, session_dir: Path | str, *, config: Conf
         raise
     finally:
         if simulation is not None:
-            # Let the writer finish what it was given, then fail the actions that have not ended, so a node
-            # waiting on one sees it end.
-            simulation.writer.close()
-            with simulation.edit_all() as files:
-                for arm, action in _unfinished(files).items():
-                    simulation._finish(arm, action, "Failed: simulation stopped.")
+            simulation.close()
         # Logged before closing: closing may end the whole process (Isaac Sim's does).
         logger.info("closing the simulator")
         driver.close()
@@ -136,11 +155,21 @@ def _unfinished(files: dict[str, ActionFile], status: Status | None = None) -> d
 class _Simulation:
     """The clock of one conversation, and what moves it on."""
 
-    def __init__(self, driver: RobotDriver, session_dir: Path, config: Config) -> None:
+    def __init__(
+        self,
+        driver: RobotDriver,
+        session_dir: Path,
+        poll_interval: float,
+        jpeg_quality: int,
+        save_scene: bool,
+        record: bool,
+    ) -> None:
         self.driver = driver
         self.session_dir = session_dir
         self.folder = robot_dir(session_dir)
-        self.config = config
+        self.poll_interval = poll_interval
+        self.jpeg_quality = jpeg_quality
+        self.save_scene = save_scene
         self.manifest = driver.manifest()
         arms, cameras, self.action_types = driver.arms(), driver.cameras(), driver.actions()
         self.manifest.check(arms, cameras, self.action_types)
@@ -159,8 +188,14 @@ class _Simulation:
         # Each arm's unfinished action as last seen, by arm: one that is gone the next time was replaced
         # (by another run's node) and ends in history.jsonl all the same.
         self.seen: dict[str, Action] = {}
+        # The actions of the execution under way that the driver has ended, by id: (arm, result). Their arms hold
+        # still, and the endings are written after the snapshot that closes the execution; one failed meanwhile
+        # (its run ended) is passed over then.
+        self.ended: dict[str, tuple[str, str]] = {}
         # Writes snapshots and scenes while the clock goes on.
         self.writer = Writer()
+        # Encodes the videos, when recording: a frame a tick, in real time.
+        self.recorder = Recorder(self.folder, 1 / driver.tick_seconds()) if record else None
 
         # Say what each body is, close what the last start left open, and publish the first snapshots. A body's
         # body.json holds its own share of the robot only, each part in the driver's words.
@@ -181,6 +216,7 @@ class _Simulation:
             for arm, action in _unfinished(files).items():
                 self._finish(arm, action, "Failed: simulation restarted.")
         self._publish_snapshot()
+        self._record()
         logger.info("simulation running for %s at tick %d: bodies %s, arms %s, cameras %s",
                     session_dir, self.tick, list(self.manifest.bodies), self.manifest.arms, self.manifest.cameras)
 
@@ -191,13 +227,27 @@ class _Simulation:
             yield {name: stack.enter_context(ActionFile.edit(folder)) for name, folder in self.folders.items()}
 
     def run(self) -> None:
+        """Go round until the driver is finished, then publish the tick it finished at, if no snapshot has been."""
         while not self.driver.is_finished():
             # action.json is read again only once the snapshot handed over last, and the endings that follow
             # it, are written. In steps, so Ctrl+C is not held up.
             while not self.writer.quiet.wait(0.1):
                 pass
             if not self._step():
-                time.sleep(self.config.poll_interval)
+                time.sleep(self.poll_interval)
+        # The episode may have ended in the middle of an execution: show how, before the simulator closes.
+        if self.published != self.tick:
+            self._publish_snapshot()
+
+    def close(self) -> None:
+        """Stop serving the robot folder: write what the writer was given, fail the actions that have not ended (so a
+        node waiting on one sees it end), and finish the videos. The simulator is the caller's to close, after this."""
+        self.writer.close()
+        with self.edit_all() as files:
+            for arm, action in _unfinished(files).items():
+                self._finish(arm, action, "Failed: simulation stopped.")
+        if self.recorder is not None:
+            self.recorder.close()
 
     def _step(self) -> bool:
         """Advance one tick of the execution under way, or of a new one. Returns whether a tick happened.
@@ -208,8 +258,9 @@ class _Simulation:
             self._notice_replaced(files)
             self._follow_run(files)
             self._enforce(files)
-            actions = _unfinished(files, Status.RUNNING)
-            if not actions:
+            running = _unfinished(files, Status.RUNNING)
+            actions = {arm: action for arm, action in running.items() if action.id not in self.ended}
+            if not running:
                 # No execution under way: start the pending ones, once every held arm has one. A held arm
                 # without an action belongs to a node still deciding on the snapshot.
                 pending = _unfinished(files, Status.PENDING)
@@ -246,28 +297,28 @@ class _Simulation:
             results = {arm: f"Error: {type(e).__name__}: {e}" for arm in execution}
         self.tick += 1
         tick = self.tick
-
-        def end() -> None:
-            # Each result goes to the body that asked, without the names of the other bodies' arms.
-            with self.edit_all() as files:
-                for arm, result in results.items():
-                    body = self.manifest.body_of_arm(arm).name
-                    action = files[body].arm(arm).action
-                    if action is None or not action.unfinished or action.id != execution.get(arm, {}).get("id"):
-                        continue
-                    for other in self.manifest.arms:
-                        if other not in self.manifest.body(body).arms:
-                            result = result.replace(other, "another arm")
-                    self._finish(arm, action, result)
-                    logger.info("tick %d: %s action %s %s: %s", tick, arm, action.id, action.status, result)
-
-        if results and set(execution) <= set(results):
+        self._record()
+        self.ended.update({execution[arm]["id"]: (arm, result) for arm, result in results.items()})
+        if set(execution) <= set(results):
             # The last of this execution ended: the snapshots go out before the endings become visible, so a
-            # node that sees them can read the world as it is now. The writer does both, in that order.
+            # node that sees its action end reads the world as it is now. The writer does both, in that order.
+            ended, self.ended = self.ended, {}
+
+            def end() -> None:
+                # Each result goes to the body that asked, without the names of the other bodies' arms.
+                with self.edit_all() as files:
+                    for action_id, (arm, result) in ended.items():
+                        body = self.manifest.body_of_arm(arm).name
+                        action = files[body].arm(arm).action
+                        if action is None or not action.unfinished or action.id != action_id:
+                            continue
+                        for other in self.manifest.arms:
+                            if other not in self.manifest.body(body).arms:
+                                result = result.replace(other, "another arm")
+                        self._finish(arm, action, result)
+                        logger.info("tick %d: %s action %s %s: %s", tick, arm, action.id, action.status, result)
+
             self._publish_snapshot(then=end)
-        elif results:
-            # Some end, others go on: no snapshot now, so the endings are written at once.
-            end()
         self._save_scene()
         return True
 
@@ -326,11 +377,17 @@ class _Simulation:
         self.published = self.tick
         self.writer.snapshot(lambda: snapshots.publish_all(self.folder, cut(
             moment, self.manifest, folder=self.folder, session_dir=self.session_dir,
-            jpeg_quality=self.config.jpeg_quality)), then)
+            jpeg_quality=self.jpeg_quality), moment.episode), then)
+
+    def _record(self) -> None:
+        """Add this tick's images to the videos, when recording: asked of the driver now, as the world stands
+        after the tick, since most ticks have no snapshot."""
+        if self.recorder is not None:
+            self.recorder.add(take_images(self.driver, self.manifest))
 
     def _save_scene(self) -> None:
         """Save the scene over robot/scene, written aside first so the file is always a whole scene."""
-        if not self.config.save_scene:
+        if not self.save_scene:
             return
         target = scene_path(self.folder)
         temporary = target.with_name(f".{target.name}.saving")

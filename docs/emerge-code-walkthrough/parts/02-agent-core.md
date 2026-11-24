@@ -7,12 +7,12 @@
 | `messages.py` | 按轮组织的对话历史 `History` / `Turn`、监听者协议 `HistoryListener`、去掉 thinking |
 | `tool.py` | `@tool` → `Tool`（参数模型、JSON schema、`invoke`），`Toolset`，`ToolResult`，`error_result` |
 | `middleware.py` | 中间件基类 `AgentMiddleware`、洋葱链 `MiddlewareChain`、`CompactionMiddleware` |
-| `state.py` | 每轮预算 `RunLimits`、每轮运行上下文 `RunContext` |
+| `state.py` | 每轮预算 `TurnLimits`、每轮上下文 `TurnContext` |
 | `context.py` | system 组装与缓存、运行信息追加、请求组装 `RequestBuilder`、压缩 `Compactor`、`call_model`、`transcript` |
 | `loop.py` | `AgentLoop`：一轮内的模型/工具循环，以及取消、关闭、续跑和事件 |
-| `skills.py`、`prompts/compact.md` | 读取工作区 skill；压缩摘要用的提示词 |
+| `skills.py`、`prompts/compact.md` | 读取 agent 自带的 skill；压缩摘要用的提示词 |
 
-文中"实测"指用假 provider 在 `EmergePolicy2.0` 环境里跑过，脚本在 `/data/yuqingchi/tmp/emerge-code-walkthrough/scratch/`，没有调用真实模型。
+文中"实测"指用假 provider 在 `EmergePolicy2.0` 环境里跑过，脚本在 `docs/emerge-code-walkthrough/scratch/`（`fake.py`、`exp_*.py`）；按现在的代码改名后重跑的副本和新写的 `exp_tool2.py` 在 `/data/yuqingchi/tmp/emerge-code-walkthrough/scratch02/`，没有调用真实模型。
 
 ## messages.py
 
@@ -23,8 +23,8 @@
 | 字段/方法 | 含义 | 约束/默认 |
 |---|---|---|
 | `Turn.messages` | 本轮全部消息，按发生顺序 | 默认 `[]`；`extra="forbid"` |
-| `Turn.summary` | 是否是压缩生成的摘要轮 | 默认 `False`，只有 `replace_oldest_turns_with_summary` 会置为 `True` |
-| `History.turns` | 轮列表，是公开属性 | 直接改它不会通知监听者；`session.history_from_rows` 就是这样重建历史的（`emerge/agent/session.py:210-219`） |
+| `Turn.summary` | 是否是压缩生成的摘要轮 | 默认 `False`，`History` 里只有 `replace_oldest_turns_with_summary` 会置为 `True`；`session.history_from_rows` 按存储的行恢复它 |
+| `History.turns` | 轮列表，是公开属性 | 直接改它不会通知监听者；`session.history_from_rows` 就是这样重建历史的（`emerge/agent/session.py:222-231`） |
 | `History._listener` | 监听者 | 构造时为 `None` |
 | `len(history)` | 轮数 | |
 | `set_listener(listener \| None)` | 挂上 / 解除监听者 | |
@@ -33,13 +33,14 @@
 | `flatten_messages()` | 全部消息按顺序展平 | `RequestBuilder.build` 每次请求都调用 |
 | `native_items()` | 汇总所有消息上的原生 item | 目前没有调用方。原生 item 跟着产生它的 assistant 消息送回，`ModelRequest.native_items` 保持为空 |
 | `truncate_to_turn_count(count)` | 只保留前 `count` 轮 | 用于回滚没完成的轮 |
+| `awaiting_tool_results()` | 最后一轮里最后一条回复的工具调用是否还没都得到结果 | 主 Agent 和 robot_agent 在边界上往历史里插消息之前都先查它：provider 只接受紧跟在调用后面的工具结果 |
 | `compact(count, summary)` | 前 `count` 轮换成一个摘要轮，然后对所有轮去 thinking | 只用于压缩 |
 | `replace_oldest_turns_with_summary(count, summary)`、`strip_thinking()` | `compact` 拆开的两步 | 单独调用时不通知监听者 |
 | `SUMMARY_PREFIX` | `"[Earlier conversation, compacted]\n\n"` | 摘要轮里只有一条 user 消息 `SUMMARY_PREFIX + summary.strip()`，永远是第 0 轮 |
 
 ### 监听者 `HistoryListener`
 
-它是 `Protocol`，监听者不需要继承它。四个方法都在修改**完成之后**同步调用，所以不能阻塞；主 Agent 的 `Session` 在这里只把写库操作排进队列（`emerge/agent/session.py:139-153`）。
+它是 `Protocol`，监听者不需要继承它。四个方法都在修改**完成之后**同步调用，所以不能阻塞；主 Agent 的 `Session` 在这里只把写库操作排进队列（`emerge/agent/session.py:141-156`）。
 
 | 方法 | 何时调用 | 参数 |
 |---|---|---|
@@ -63,7 +64,7 @@
 | 没有可删的 item | 返回同一个对象（用 `is` 比较也相同） | `emerge/agent/messages.py:124-125` |
 | 某一轮有消息被改 | 用 `model_copy` 替换整个 `Turn`，`summary` 标记保留；没改的轮还是原来的对象 | `emerge/agent/messages.py:105-108` |
 | `content` 里的 `ReasoningPart` | 不处理，它本来就不会发给 API | `emerge/agent/messages.py:111-126` |
-| 监听者方法抛异常 | 内存里的修改已经做完（先改后通知），异常原样抛给调用方 | `emerge/agent/messages.py:56-58, 65-67, 79-81, 88-92` |
+| 监听者方法抛异常 | 内存里的修改已经做完（先改后通知），异常原样抛给调用方 | `emerge/agent/messages.py:57-59, 65-67, 79-81, 88-92` |
 
 ### 序列化
 
@@ -71,11 +72,11 @@
 
 | 情况 | 结果 | 位置 |
 |---|---|---|
-| 主 Agent 怎么持久化 | 不整体序列化 History。监听者逐条写库；打开会话时按行重建，`turn` 号变了就开新轮，`summary` 跟着行恢复 | `emerge/agent/session.py:139-153, 210-219` |
+| 主 Agent 怎么持久化 | 不整体序列化 History。监听者逐条写库；打开会话时按行重建，`turn` 号变了就开新轮，`summary` 跟着行恢复 | `emerge/agent/session.py:141-156, 222-231` |
 
 ## tool.py
 
-`@tool` 把一个同步或异步函数包装成 `Tool`：用签名和 docstring 生成 Pydantic 参数模型和 JSON schema；`invoke` 负责校验参数、调用函数，并把返回值统一成 `ToolResult`。`AgentLoop._tool_call` 调用 `invoke`；主 Agent 的工具（`emerge/agent/tools/`）都用它定义。
+`@tool` 把一个同步或异步函数包装成 `Tool`：用签名和 docstring 生成 Pydantic 参数模型和 JSON schema；第一个参数注解为 `TurnContext`（或 `TurnContext[X]`）的工具，调用时拿到本轮的上下文，这个参数不进 schema；`invoke` 负责校验参数、调用函数，并把返回值统一成 `ToolResult`。`AgentLoop._tool_call` 调用 `invoke(call.arguments, ctx)`；共享工具库（`emerge/tools_library/`）和主 Agent 自己的工具（`emerge/agent/tools/`）都用它定义。
 
 ### 结构
 
@@ -86,34 +87,40 @@
 | `ToolResult.is_error` | 是否错误 | 默认 `False`。只体现在 `tool.finished` 事件里，发给模型的消息里没有这个字段 |
 | `ToolResult.to_message(call_id)` | 转成 `role="tool"` 的消息 | `content` 为空时文字写 `"(no output)"`；图片作为 `ImagePart` 跟在文字后面 |
 | `Tool.name` | 工具名 | `name` 参数是 `None` 或 `""` 时用 `fn.__name__` |
-| `Tool.description` | 工具描述 | `description` 参数是 `None` 时取 docstring 的第一段；显式传 `""` 就是空描述 |
-| `Tool.args_model` | 参数模型 | 模型名为 `<name>_args`，`extra="forbid"` |
-| `Tool.spec` | `ToolSpec(name, description, parameters=args_model.model_json_schema())` | 构造时生成一次 |
+| `Tool.description` | 工具描述 | `description` 参数是 `None` 时取 docstring 去掉参数段之后的全部内容（见"docstring 解析"）；结果为空（包括显式传 `""`）时抛 `ToolError("tool 'x' needs a description: a docstring, or description=...")`（`emerge/agent/tool.py:76-78`） |
+| `Tool.needs_approval` | 调用前是否要用户批准 | 默认 `False`；可以是 `True`，或者函数 `(ctx, 校验后的参数 dict) -> str \| None`（可以是异步的），返回要给用户看的文字，`None` 表示不用批准。只有主 Agent 的 `Approval` 中间件读它（`emerge/agent/permissions.py:91-113`） |
+| `Tool.takes_context` | 第一个参数是否注解为 `TurnContext` / `TurnContext[X]` | 构造时由 `_args_model` 判断（`emerge/agent/tool.py:175-176, 195-196`） |
+| `Tool.args_model` | 参数模型 | 模型名为 `<name>_args`，`extra="forbid"`；不含 `TurnContext` 参数 |
+| `Tool.spec` | `ToolSpec(name, description, parameters=_without_titles(args_model.model_json_schema()))` | 构造时生成一次；`needs_approval` 不在里面，模型看不到 |
 | `Tool.fn` | 原函数 | `@tool` 返回的是 `Tool` 对象，它没有 `__call__`，不能直接调用；要调原函数用 `.fn` |
-| `async Tool.invoke(arguments: dict)` | 调用协议：校验 → 调用 → 统一返回值 | 总是返回 `ToolResult`；只有 `BaseException`（取消、停止）会抛出来 |
+| `async Tool.approval(arguments, ctx=None)` | 这次调用要用户批准什么 | `needs_approval` 为 `False`、或参数校验不通过（包括 `_raw`）时返回 `None`；为 `True` 时返回校验后参数（含默认值）的 `json.dumps(ensure_ascii=False, default=str)`；为函数时返回它的结果，awaitable 会先 `await`（实测，`emerge/agent/tool.py:82-94`）。函数抛的异常不在这里捕获 |
+| `async Tool.invoke(arguments, ctx=None)` | 调用协议：校验 → 调用 → 统一返回值 | 总是返回 `ToolResult`；只有 `BaseException`（取消、停止）会抛出来 |
 
 ### 定义工具时
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| 用 `@tool`（不带括号）或 `@tool(name=..., description=...)` | 都得到 `Tool` | `emerge/agent/tool.py:99-107` |
-| 写成 `@tool("x")`，用位置参数传字符串 | 字符串被当成函数处理，抛 `AttributeError: 'str' object has no attribute '__name__'`（实测） | `emerge/agent/tool.py:39, 107` |
-| 函数有 `*args` / `**kwargs` | 抛 `ToolError("... cannot use *args or **kwargs")` | `emerge/agent/tool.py:119-120` |
-| 参数没有类型注解（包括 `lambda`） | 抛 `ToolError("... parameter 'x' needs a type annotation")` | `emerge/agent/tool.py:121-123` |
-| 注解写成 `None` | 同上：`hints.get` 拿到 `None`，被当成没有注解 | `emerge/agent/tool.py:121-123` |
-| 传入 `functools.partial` | 不给 `name` 时，取 `fn.__name__` 就抛 `AttributeError`；给了 `name`，也因为拿不到注解抛"needs a type annotation"（实测） | `emerge/agent/tool.py:39, 113, 121-123` |
-| 注解无法求值（前向引用了不存在的名字） | 抛 `ToolError("... has unresolvable type annotations: ...")` | `emerge/agent/tool.py:112-115` |
-| 注解是 Pydantic 不认识的类（任意自定义类） | `create_model` 抛 `PydanticSchemaGenerationError` 并原样传出，不会转成 `ToolError`（实测） | `emerge/agent/tool.py:129-133` |
-| 注解能校验但生成不了 JSON schema（如 `Callable`） | `model_json_schema()` 抛 `PydanticInvalidForJsonSchema` 并原样传出（实测） | `emerge/agent/tool.py:44` |
-| 参数名以下划线开头（如 `_x`） | Pydantic 把它当私有属性，schema 里没有这个参数，定义时不报错。之后每次调用都失败：模型传了 `_x` 就报 "Extra inputs are not permitted"，没传就报 `TypeError: missing ... argument`（实测，见疑点 7） | `emerge/agent/tool.py:129-133, 54-56` |
-| 有仅位置参数（`def f(x: int, /)`） | 定义成功，但调用时 `fn(**kwargs)` 抛 `TypeError`，每次都得到错误结果（实测，见疑点 7） | `emerge/agent/tool.py:54-56` |
-| 仅关键字参数；绑定方法（`self` 不在签名里） | 正常 | `emerge/agent/tool.py:111` |
-| 参数有默认值 | 作为字段默认值，不进 `required`；没有默认值的参数进 `required` | `emerge/agent/tool.py:124` |
-| docstring 的 `Args` 段描述了这个参数 | 字段带 `description`；没描述就不带 | `emerge/agent/tool.py:125-128` |
+| 用 `@tool`（不带括号）或 `@tool(name=..., description=..., needs_approval=...)` | 都得到 `Tool` | `emerge/agent/tool.py:152-164` |
+| 写成 `@tool("x")`，用位置参数传字符串 | 字符串被当成函数处理，抛 `AttributeError: 'str' object has no attribute '__name__'`（实测） | `emerge/agent/tool.py:73, 164` |
+| 第一个参数注解为 `TurnContext` 或 `TurnContext[X]` | `takes_context=True`：这个参数不进参数模型和 schema，也不需要 `Args` 条目；调用时以 `fn(ctx, **kwargs)` 传入本轮的 `TurnContext`（实测）。只看第一个参数，排在后面的参数即使注解为 `TurnContext` 也按普通参数处理 | `emerge/agent/tool.py:175-178, 195-196, 109` |
+| 函数有 `*args` / `**kwargs` | 抛 `ToolError("... cannot use *args or **kwargs")` | `emerge/agent/tool.py:179-180` |
+| 参数没有类型注解（包括 `lambda`） | 抛 `ToolError("... parameter 'x' needs a type annotation")` | `emerge/agent/tool.py:181-183` |
+| 注解写成 `None` | 同上：`hints.get` 拿到 `None`，被当成没有注解 | `emerge/agent/tool.py:181-183` |
+| 参数在 docstring 的 `Args` 段里没有条目（包括没有 docstring、numpy 风格） | 抛 `ToolError("tool 'x' parameter 'y' needs a description in the docstring's Args section")`。参数检查在描述检查之前，所以有参数又没有 docstring 的函数报的是这一条（实测） | `emerge/agent/tool.py:184-185, 75-78` |
+| 没有参数也没有描述 | 抛 `ToolError("tool 'x' needs a description: a docstring, or description=...")`（实测） | `emerge/agent/tool.py:76-78` |
+| 传入 `functools.partial` | 不给 `name` 时，取 `fn.__name__` 就抛 `AttributeError`；给了 `name`，也因为拿不到注解抛"needs a type annotation"（实测） | `emerge/agent/tool.py:73, 171, 181-183` |
+| 注解无法求值（前向引用了不存在的名字） | 抛 `ToolError("... has unresolvable type annotations: ...")` | `emerge/agent/tool.py:170-173` |
+| 注解是 Pydantic 不认识的类（任意自定义类） | `create_model` 抛 `PydanticSchemaGenerationError` 并原样传出，不会转成 `ToolError`（实测） | `emerge/agent/tool.py:188-192` |
+| 注解能校验但生成不了 JSON schema（如 `Callable`） | `model_json_schema()` 抛 `PydanticInvalidForJsonSchema` 并原样传出（实测） | `emerge/agent/tool.py:80` |
+| 参数名以下划线开头（如 `_x`） | `create_model` 抛 `NameError("Fields must not use names with leading underscores; ...")` 并原样传出，不会转成 `ToolError`（实测） | `emerge/agent/tool.py:188-192` |
+| 有仅位置参数（`def f(x: int, /)`） | 定义成功，但调用时 `fn(**kwargs)` 抛 `TypeError`，每次都得到错误结果（实测，见疑点 7） | `emerge/agent/tool.py:109` |
+| 仅关键字参数；绑定方法（`self` 不在签名里） | 正常（实测） | `emerge/agent/tool.py:169, 178` |
+| 参数有默认值 | 作为字段默认值，不进 `required`；没有默认值的参数进 `required` | `emerge/agent/tool.py:186-187` |
+| 参数的描述 | 取 `Args` 段里该参数的条目，作为字段的 `description` | `emerge/agent/tool.py:174, 187` |
 
-### 注解 → JSON schema（实测，Pydantic 2.14）
+### 注解 → JSON schema（实测，Pydantic 2.11）
 
-顶层固定为 `{"type": "object", "additionalProperties": false, "title": "<name>_args", "properties": …}`；有必填参数时才有 `"required": […]`，有嵌套类型时才有 `$defs`。每个属性都带 Pydantic 生成的 `title`。
+顶层固定为 `{"type": "object", "additionalProperties": false, "properties": …}`；有必填参数时才有 `"required": […]`，有嵌套类型时才有 `$defs`。每个属性都带 `Args` 段给的 `description`。Pydantic 生成的 `title`（顶层的 `<name>_args`、每个属性和 `$defs` 里的）都由 `_without_titles` 删掉：凡是值为字符串的 `title` 键都删，名叫 `title` 的参数本身保留，因为它的值是 schema 不是字符串（`emerge/agent/tool.py:199-207`）。
 
 | 注解 | schema |
 |---|---|
@@ -134,33 +141,34 @@
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| 工具描述怎么来 | 取第一段：从第一行到第一个空行或节标题为止，每行 strip 后用空格连起来 | `emerge/agent/tool.py:136-143` |
-| docstring 以节标题开头（如 `Args:`），或者没有 docstring | 描述为空串 | `emerge/agent/tool.py:41, 140-141` |
-| 什么算节标题 | 整行是 `args/arguments/parameters/return(s)/raises/yields/example(s)/note(s)` 加冒号，不区分大小写，冒号后面不能有内容 | `emerge/agent/tool.py:19` |
-| `Args:` / `Arguments:` / `Parameters:` 段里的 `name (type): desc` | `desc` 作为该参数的描述；括号里的类型忽略；`*name` / `**name` 去掉星号 | `emerge/agent/tool.py:20, 158-161` |
-| 段内不符合条目格式的行 | 接到上一个参数的描述后面。每行先 strip，所以缩进不起作用 | `emerge/agent/tool.py:162-163` |
-| 段内的空行 | 跳过，不结束这一段；空行后面的普通句子仍会接到最后一个参数上（实测） | `emerge/agent/tool.py:156-157` |
-| 续行写成 `Word: text`（如 `Note: be careful`） | 被当成名为 `Note` 的新条目，原参数的描述到这里就断了（实测） | `emerge/agent/tool.py:158-161` |
-| 遇到别的节标题（`Returns:` 等） | 参数段结束 | `emerge/agent/tool.py:152-155` |
-| numpy 风格（`Parameters` 下一行是 `----------`） | 标题没有冒号，不识别，参数都没有描述（实测） | `emerge/agent/tool.py:19` |
-| 描述了签名里没有的参数 | 忽略 | `emerge/agent/tool.py:125` |
+| 工具描述怎么来 | `inspect.cleandoc` 之后逐行看：从 `Args:` / `Arguments:` / `Parameters:` 标题到下一个节标题之间的行去掉，其余行（包括 `Returns:`、`Example:` 等别的节和它们的缩进）原样保留，用换行连起来再整体 strip（实测） | `emerge/agent/tool.py:210-220` |
+| docstring 以 `Args:` 开头，或者没有 docstring | 描述为空串，构造时抛 `ToolError`，除非显式传了 `description`（实测） | `emerge/agent/tool.py:76-78, 210-220` |
+| 什么算节标题 | 整行是 `args/arguments/parameters/return(s)/raises/yields/example(s)/note(s)` 加冒号，不区分大小写，冒号前可以有空白，冒号后面不能有内容 | `emerge/agent/tool.py:40` |
+| `Args:` / `Arguments:` / `Parameters:` 段里的 `name (type): desc` | `desc` 作为该参数的描述；括号里的类型忽略；`*name` / `**name` 去掉星号 | `emerge/agent/tool.py:43, 236-239` |
+| 段内不符合条目格式的行 | 接到上一个参数的描述后面。每行先 strip，所以缩进不起作用 | `emerge/agent/tool.py:240-241` |
+| 段内的空行 | 跳过，不结束这一段；空行后面的普通句子仍会接到最后一个条目上（实测） | `emerge/agent/tool.py:234-235` |
+| 续行写成 `Word: text`（如 `Note: be careful`） | 被当成名为 `Note` 的新条目，原参数的描述到这里就断了（实测） | `emerge/agent/tool.py:236-239` |
+| 遇到别的节标题（`Returns:` 等） | 参数段结束 | `emerge/agent/tool.py:229-233` |
+| numpy 风格（`Parameters` 下一行是 `----------`） | 标题没有冒号，不识别；参数都没有描述，构造时抛"needs a description in the docstring's Args section"（实测） | `emerge/agent/tool.py:40, 184-185` |
+| 描述了签名里没有的参数 | 忽略 | `emerge/agent/tool.py:184` |
 
 ### 调用 `invoke`
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| `arguments` 刚好是 `{"_raw": 文本}`（模型层解析 JSON 失败时的约定，`emerge/models/base.py:198-205`） | 不做校验，直接返回错误结果 `"arguments are not valid JSON: <文本>"` | `emerge/agent/tool.py:47-48` |
-| 缺必填参数、类型不对、有多余字段 | 返回错误结果 `"invalid arguments"`，带 `details: [{loc, msg}]`；`loc` 用 `.` 连接嵌套路径，如 `p.x` | `emerge/agent/tool.py:49-53` |
-| 值能宽松转换（给 `int` 传 `"3"`、`1.0`、`true`） | Pydantic 默认是宽松模式，转换后照常调用；给 `int` 传 `1.5` 会报错（实测） | `emerge/agent/tool.py:50` |
-| 参数是嵌套模型 | 函数收到的是模型实例；没传的参数用默认值 | `emerge/agent/tool.py:54` |
-| 同步函数 | 直接在事件循环线程里调用，不放进线程池；执行期间整个事件循环都在等它 | `emerge/agent/tool.py:56` |
-| 异步函数，或同步函数返回了 awaitable | 先 `await`，再统一返回值 | `emerge/agent/tool.py:57-58` |
-| 函数抛出任何 `Exception`（包括 `ToolError`） | 返回错误结果 `"<异常类型>: <消息>"` | `emerge/agent/tool.py:60-61` |
-| 函数抛出 `CancelledError` / `StopRequested`（都是 `BaseException`） | 不捕获，交给循环处理（实测） | `emerge/agent/tool.py:60` |
-| 返回值类型不支持 | 统一返回值时抛 `TypeError`，它在 `try` 里，被转成错误结果 | `emerge/agent/tool.py:59, 182-186` |
-| 参数校验失败的调用 | 也算一次工具调用：计入 `max_tool_calls` 和 `TurnResult.tool_calls`，因为计数在调用前就加了 | `emerge/agent/loop.py:193-194` |
+| `arguments` 刚好是 `{"_raw": 文本}`（模型层解析 JSON 失败时的约定，`emerge/models/base.py:198-205`） | 不做校验，直接返回错误结果 `"arguments are not valid JSON: <文本>"` | `emerge/agent/tool.py:98-99` |
+| 缺必填参数、类型不对、有多余字段 | 返回错误结果 `"invalid arguments"`，带 `details: [{loc, msg}]`；`loc` 用 `.` 连接嵌套路径，如 `p.x`。模型传了 `TurnContext` 参数的名字也算多余字段（实测） | `emerge/agent/tool.py:100-104` |
+| 值能宽松转换（给 `int` 传 `"3"`、`1.0`、`true`） | Pydantic 默认是宽松模式，转换后照常调用；给 `int` 传 `1.5` 会报错（实测） | `emerge/agent/tool.py:101` |
+| 参数是嵌套模型 | 函数收到的是模型实例；没传的参数用默认值 | `emerge/agent/tool.py:105` |
+| 工具要 `TurnContext`，调用时 `ctx` 是 `None` | 返回错误结果 `"this tool works on a turn context, and none was given"`；这个检查在参数校验之后（实测）。循环总是传 `ctx`（`emerge/agent/loop.py:250`） | `emerge/agent/tool.py:106-107` |
+| 同步函数 | 直接在事件循环线程里调用，不放进线程池；执行期间整个事件循环都在等它 | `emerge/agent/tool.py:109` |
+| 异步函数，或同步函数返回了 awaitable | 先 `await`，再统一返回值 | `emerge/agent/tool.py:110-111` |
+| 函数抛出任何 `Exception`（包括 `ToolError`） | 返回错误结果 `"<异常类型>: <消息>"` | `emerge/agent/tool.py:113-114` |
+| 函数抛出 `CancelledError` / `StopRequested`（都是 `BaseException`） | 不捕获，交给循环处理（实测） | `emerge/agent/tool.py:113` |
+| 返回值类型不支持 | 统一返回值时抛 `TypeError`，它在 `try` 里，被转成错误结果 | `emerge/agent/tool.py:112, 260-264` |
+| 参数校验失败的调用 | 也算一次工具调用：计入 `max_tool_calls` 和 `TurnResult.tool_calls`，因为计数在调用前就加了 | `emerge/agent/loop.py:202-203` |
 
-错误结果都由 `error_result(tool_name, message, details=None)` 生成：`ToolResult(content=json.dumps({"tool", "error"[, "details"]}, ensure_ascii=False), is_error=True)`，`details` 为空时不写这个键（`emerge/agent/tool.py:189-194`）。用到它的地方有：`invoke`、循环里的未知工具（`emerge/agent/loop.py:238-239`）、主 Agent 的 `StaleCallGuard`（`emerge/agent/agent.py:123`）。
+错误结果都由 `error_result(tool_name, message, details=None)` 生成：`ToolResult(content=json.dumps({"tool", "error"[, "details"]}, ensure_ascii=False), is_error=True)`，`details` 为空时不写这个键（`emerge/agent/tool.py:267-272`）。用到它的地方有：`invoke`（经 `_error`，`emerge/agent/tool.py:275-276`）、循环里的未知工具（`emerge/agent/loop.py:248`）、主 Agent 的 `StaleCallGuard`（`emerge/agent/agent.py:137`）和 `Approval`（`emerge/agent/permissions.py:98, 104, 109`）。
 
 ### 返回值 → `ToolResult`（均实测）
 
@@ -175,21 +183,21 @@
 | `dict` 的键是 `tuple` 等类型 | `json.dumps` 抛 `TypeError`，转成错误结果 |
 | `list[ImagePart]` | 按 list 处理，每个 `ImagePart` 变成 `str()` 文字，**不会附上图片**；要返回多张图，得返回 `ToolResult(images=[...])` |
 | `set`、`bytes`、异步生成器等 | `TypeError("tool returned set; expected ...")`，转成错误结果 |
-| 图片路径不存在或读不出来 | 工具这里不检查。要到下一次组装模型请求、provider 读图时才抛 `ModelError("cannot read image ...")`（`emerge/models/base.py:185-188`，实测），这一轮因此失败（见疑点 8） |
+| 图片路径不存在或读不出来 | 工具这里不检查。要到下一次组装模型请求、provider 读图时才抛 `ModelError("cannot read image ...")`（`emerge/models/base.py:186-188`，实测），这一轮因此失败（见疑点 8） |
 
 ### `Toolset`
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| `add` 时重名（和已注册的重名，或和同一次 `add` 里前面的重名） | 抛 `ToolError("duplicate tool name: x")`；同一次调用里排在它前面的工具已经注册了，不会撤销（实测） | `emerge/agent/tool.py:74-78` |
-| `remove` 一个不存在的名字 | 抛 `KeyError` | `emerge/agent/tool.py:80-81` |
-| `get` 一个不存在的名字 | 返回 `None` | `emerge/agent/tool.py:83-84` |
-| `specs()` | 按注册顺序返回 `ToolSpec` 列表，这就是发给模型的顺序 | `emerge/agent/tool.py:86-87` |
-| `RequestBuilder` 建好之后再增删工具 | `RequestBuilder` 构造时拷贝了 specs，发给模型的工具列表不会变；循环却按名字实时查找。所以删掉的工具被调用时返回 unknown tool 错误，新加的工具模型看不到 | `emerge/agent/context.py:89`、`emerge/agent/loop.py:237` |
+| `add` 时重名（和已注册的重名，或和同一次 `add` 里前面的重名） | 抛 `ToolError("duplicate tool name: x")`；同一次调用里排在它前面的工具已经注册了，不会撤销（实测）。构造 `Toolset([...])` 时同样检查 | `emerge/agent/tool.py:123-131` |
+| `remove` 一个不存在的名字 | 抛 `KeyError` | `emerge/agent/tool.py:133-134` |
+| `get` 一个不存在的名字 | 返回 `None` | `emerge/agent/tool.py:136-137` |
+| `specs()` | 按注册顺序返回 `ToolSpec` 列表，这就是发给模型的顺序 | `emerge/agent/tool.py:139-140` |
+| `RequestBuilder` 建好之后再增删工具 | `RequestBuilder` 构造时拷贝了 specs，发给模型的工具列表不会变；循环却按名字实时查找。所以删掉的工具被调用时返回 unknown tool 错误，新加的工具模型看不到 | `emerge/agent/context.py:89`、`emerge/agent/loop.py:246` |
 
 ## middleware.py
 
-中间件包在模型调用和工具调用外面，另外还有一轮开始和结束时的通知。`AgentLoop` 持有一个 `MiddlewareChain`。主 Agent 的链从外到内依次是 `TurnControl`、`StaleCallGuard`、`PromptCacheKey`、`CompactionMiddleware`（`emerge/agent/agent.py:346`）。
+中间件包在模型调用和工具调用外面，另外还有一轮开始和结束时的通知。`AgentLoop` 持有一个 `MiddlewareChain`。主 Agent 的链从外到内依次是 `TurnControl`、`StaleCallGuard`、`Approval`、`PromptCacheKey`、`CompactionMiddleware`、`RecentImages`（`emerge/agent/agent.py:401-403`）；robot_agent 节点的 agent 只有 `RecentImages`（`emerge/nodes/robot_agent/agent.py:70`）。
 
 ### 钩子
 
@@ -220,21 +228,21 @@
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| `wrap_model_call` 不调 `handler`，直接返回一个回复 | 内层中间件的 wrap、所有 `before_model` / `after_model` 和 provider 都不执行；返回的回复照常写入历史，计一次迭代，也计入用量（实测） | `emerge/agent/middleware.py:59-75`、`emerge/agent/loop.py:169-174` |
+| `wrap_model_call` 不调 `handler`，直接返回一个回复 | 内层中间件的 wrap、所有 `before_model` / `after_model` 和 provider 都不执行；返回的回复照常写入历史，计一次迭代，也计入用量（实测） | `emerge/agent/middleware.py:59-75`、`emerge/agent/loop.py:178-183` |
 | `wrap_model_call` 多次调用 `handler`（比如自己做重试） | 每次都重新执行全部 `before_model`（包括压缩检查）、真正的调用和 `after_model` | `emerge/agent/middleware.py:60-70` |
-| `wrap_tool_call` 不调 `handler`（拦截） | 核心逻辑不执行，不发 `tool.started` / `tool.finished`；结果照常写入历史；这次调用已经计入 `max_tool_calls` 和 `TurnResult.tool_calls`（实测） | `emerge/agent/middleware.py:77-81`、`emerge/agent/loop.py:193-196` |
+| `wrap_tool_call` 不调 `handler`（拦截） | 核心逻辑不执行，不发 `tool.started` / `tool.finished`；结果照常写入历史；这次调用已经计入 `max_tool_calls` 和 `TurnResult.tool_calls`（实测） | `emerge/agent/middleware.py:77-81`、`emerge/agent/loop.py:202-205` |
 | 任意钩子抛异常 | 链本身不捕获，异常沿洋葱向外传。外层的 `wrap_*` 可以自己 `try`；没人接住就从 `run_turn` 抛出，后果见 loop.py 的"一轮怎么结束" | `emerge/agent/middleware.py:51-81` |
 | "只有 `CompactionMiddleware` 可以改前缀" | 只是 docstring 里的约定，代码不检查 | `emerge/agent/middleware.py:101` |
 | 构造 `MiddlewareChain(列表)` | 构造时拷贝列表，之后改原列表不影响链 | `emerge/agent/middleware.py:48-49` |
-| 各钩子在哪个 task 里跑 | 模型调用这条链在循环专门为它建的 task 里（这样 `close_turn` 能只取消回复）；工具调用和整轮通知在本轮自己的 task 里 | `emerge/agent/loop.py:204, 195, 131` |
+| 各钩子在哪个 task 里跑 | 模型调用这条链在循环专门为它建的 task 里（这样 `close_turn` 能只取消回复）；工具调用和整轮通知在本轮自己的 task 里 | `emerge/agent/loop.py:213, 204, 140` |
 
 `CompactionMiddleware` 放在下面"压缩"一节讲。
 
 ## state.py
 
-`RunLimits` 是每轮的预算，`RunContext` 是一轮的运行上下文，两者都不发给模型。主 Agent 从配置读出 `RunLimits`（`emerge/agent/agent.py:327`），并且每轮新建一个 `RunContext`（`emerge/agent/agent.py:401`）。
+一轮（turn）是 agent 循环跑一次：从开轮的消息起，模型调用和工具调用交替，直到模型说完或碰到限额。它和 run（图的一次执行）是两回事，所以这里的类都以 Turn 命名。`TurnLimits` 是每轮的预算，`TurnContext` 是一轮的上下文，两者都不发给模型。主 Agent 从配置读出 `TurnLimits`，每轮开始时用 `TurnContext.create(对话文件夹, deps=self.deps, intent_counter=当前意图, run_id=会话 id)` 新建一个（`emerge/agent/agent.py:388, 461`）。
 
-### `RunLimits`
+### `TurnLimits`
 
 | 字段/方法 | 含义 | 约束/默认 |
 |---|---|---|
@@ -242,36 +250,38 @@
 | `max_input_tokens` | 本轮累计 input token 的上限 | `None` |
 | `max_output_tokens_total` | 本轮累计 output token 的上限 | `None` |
 | `max_tool_calls` | 本轮最多执行几个工具调用 | `None` |
-| `from_config(limits)` | 有 `model_dump()` 就用它，否则用 `dict(limits)`；每个字段取 `data.get(name)`，缺的为 `None`，多出的键忽略（实测） | `emerge/agent/state.py:20-24` |
+| `from_config(limits)` | 有 `model_dump()` 就用它，否则用 `dict(limits)`；每个字段取 `data.get(name)`，缺的为 `None`，多出的键忽略（实测） | `emerge/agent/state.py:29-33` |
 
-`RunLimits` 是 frozen dataclass，自己不校验取值：设成 `0` 或负数，对应的限额在第一次检查时就会触发。要求 `> 0` 的是配置层的 `config.RunLimits`（`emerge/config.py:105-108`）。
+`TurnLimits` 是 frozen dataclass，自己不校验取值：设成 `0` 或负数，对应的限额在第一次检查时就会触发。要求 `> 0` 的是配置层的 `config.TurnLimits`（`emerge/config.py:102-108`）。
 
 ### 预算
 
 | 预算 | 何时检查 | 超出的结果 |
 |---|---|---|
-| `max_iterations` | 每次调用模型前（迭代开头，在 checkpoint 和关闭检查之后）。`iterations` 是本次 `_run` 里已完成的模型调用次数 | `iterations >= 上限` 时不再调用模型，返回 `finish_reason="max_iterations"`，`text` 是本轮最后一条非空回复的文字；本轮保留在历史里，`on_turn_end` 照常调用。上限为 0 时一次模型都不调，历史里只有本轮的输入（实测） |
+| `max_iterations` | 每次调用模型前（迭代开头，在 boundary hook 和关闭检查之后）。`iterations` 是本次 `_run` 里已完成的模型调用次数 | `iterations >= 上限` 时不再调用模型，返回 `finish_reason="max_iterations"`，`text` 是本轮最后一条非空回复的文字；本轮保留在历史里，`on_turn_end` 照常调用。上限为 0 时一次模型都不调，历史里只有本轮的输入（实测） |
 | `max_input_tokens` | 同上；比较的是 `ctx.usage.input_tokens`，即本轮各次模型调用加上压缩摘要调用的累计 | `>= 上限` 时返回 `"max_input_tokens"`。只在调用前检查，所以单次调用可以越过上限，上一次回复里的工具也会照样执行完（实测：上限 150、每次调用 100，第 2 次调用之后才结束） |
 | `max_output_tokens_total` | 同上；比较的是 `ctx.usage.output_tokens` | `>= 上限` 时返回 `"max_output_tokens"` |
-| `max_tool_calls` | 每个工具调用执行前；`executed` 是本次 `_run` 里已执行的调用数，被拦截、工具不存在、参数错误的调用都算 | `executed >= 上限` 时，这个调用和同一回复里剩下的调用各补一条 `"not executed: tool call budget exhausted"`（这些调用前不再调 checkpoint），补完返回 `"max_tool_calls"`。刚好用完时不会结束，要等模型下一次还要调工具才结束（实测） |
+| `max_tool_calls` | 每个工具调用执行前；`executed` 是本次 `_run` 里已执行的调用数，被拦截、工具不存在、参数错误的调用都算 | `executed >= 上限` 时，这个调用和同一回复里剩下的调用各补一条 `"not executed: tool call budget exhausted"`（这些调用前不再调 boundary hook），补完返回 `"max_tool_calls"`。刚好用完时不会结束，要等模型下一次还要调工具才结束（实测） |
 
-- 同一个边界上几个条件同时成立时，优先级是：checkpoint 返回 `False`（cancelled）→ 已请求关闭（closed）→ `max_iterations` → `max_input_tokens` → `max_output_tokens`（`emerge/agent/loop.py:160-165, 216-226`）。
+- 同一个边界上几个条件同时成立时，优先级是：boundary hook 返回 `False`（cancelled）→ 已请求关闭（closed）→ `max_iterations` → `max_input_tokens` → `max_output_tokens`（`emerge/agent/loop.py:169-174, 225-235`）。
 - 因限额结束时历史是完整的：每个 tool_call 都有结果。
-- `continue_turn` 会重新进入 `_run`，`iterations` 和 `executed` 从 0 开始计。`ctx.usage` 是否从 0 开始，取决于调用方传进来的 `RunContext`。
+- `continue_turn` 会重新进入 `_run`，`iterations` 和 `executed` 从 0 开始计。`ctx.usage` 是否从 0 开始，取决于调用方传进来的 `TurnContext`。
 
-### `RunContext`
+### `TurnContext`
 
 | 字段/方法 | 含义 | 约束/默认 |
 |---|---|---|
-| `run_id` | 本轮事件带的 `run_id` | `create()` 没给时用 `uuid4().hex[:12]`。主 Agent 传入会话 id，它的事件包装层再换成当前运行的 id（`emerge/agent/agent.py:157, 401`） |
-| `workspace` | 这一轮工作的目录，循环本身不用它；主 Agent 传的是对话文件夹（`emerge/agent/agent.py:418`） | 必填 |
-| `intent_counter` | 意图计数 | 默认 0。主 Agent 的 boundary hook 在每个边界更新它（`emerge/agent/agent.py:459`），`StaleCallGuard` 读取它 |
-| `usage` | 本轮累计用量 | 默认 `Usage()`。循环在每次模型响应后累加（`emerge/agent/loop.py:171`），压缩的摘要调用也累加（`emerge/agent/context.py:190-191`） |
+| `run_id` | 本轮事件带的 `run_id` | `create()` 没给时用 `uuid4().hex[:12]`。主 Agent 传入会话 id，它的事件包装层 `_RunEvents` 再换成当前运行的 id |
+| `workspace` | 这一轮工作的目录，循环本身不用它；主 Agent 传的是对话文件夹 | 必填 |
+| `deps` | 这一轮的工具要操作的东西，工具通过 `ctx.deps` 拿到。主 Agent 放 `MainAgentDeps`（`emerge/agent/tools/__init__.py`），robot_agent 节点的 agent 放 `RobotAgentDeps`（`emerge/nodes/robot_agent/tools/__init__.py`），里面带着节点的 `NodeContext`。工具签名里的 `TurnContext[X]` 写明它要 `deps` 是什么，也就定了哪些 agent 能用它：`TurnContext[LibraryDeps]` 是共享工具，任何 agent 都能用（`emerge/tools_library/__init__.py:22-38`）。工具怎么拿到它见 tool.py 一节 | 默认 `None` |
+| `intent_counter` | 意图计数 | 默认 0。主 Agent 的 boundary hook 在每次调模型前的边界把它更新为最新的意图数（上一条回复的工具调用还没都得到结果时不更新，`emerge/agent/agent.py:496-502`）；`StaleCallGuard` 在模型调用时读取它，给这次回复里的工具调用打戳（`emerge/agent/agent.py:127-132`） |
+| `usage` | 本轮累计用量 | 默认 `Usage()`。循环在每次模型响应后累加（`emerge/agent/loop.py:180`），压缩的摘要调用也累加（`emerge/agent/context.py:190-191`） |
+| `create(workspace, *, deps=None, intent_counter=0, run_id=None)` | classmethod，新建一轮的上下文，`usage` 从 `Usage()` 开始 | `emerge/agent/state.py:58-62` |
 | `record_usage(usage)` | `self.usage = self.usage + usage` | `Usage.__add__` 不保留 `speed`；`cached_tokens` / `reasoning_tokens` 两边都是 `None` 时结果仍是 `None`（`emerge/models/types.py:121-132`） |
 
 ## context.py
 
-这个文件负责让请求前缀保持稳定：`ContextBuilder` 组装并缓存 system，并负责追加运行信息；`RequestBuilder` 是唯一组装请求的地方；`Compactor`（见下一节）是唯一会改写前缀的操作。`AgentLoop` 每次调用模型前都用到它们，主 Agent 处理节点提问的旁路请求也用 `RequestBuilder.build()`（`emerge/agent/agent.py:495`）。
+这个文件负责让请求前缀保持稳定：`ContextBuilder` 组装并缓存 system，并负责追加运行信息；`RequestBuilder` 是唯一组装请求的地方；`Compactor`（见下一节）是唯一会改写前缀的操作。`AgentLoop` 每次调用模型前都用到它们，主 Agent 处理节点提问的旁路请求也用 `RequestBuilder.build()`（`emerge/agent/agent.py:553`）。
 
 ### `ContextBuilder`
 
@@ -279,7 +289,7 @@
 |---|---|---|
 | `instructions` | 按顺序排列的指令片段，每段是 `str` 或返回 `str` 的回调 | 拷贝成 list |
 | `runtime_info` | 运行信息回调 | 默认 `None` |
-| `system`（构造参数） | 直接作为缓存的 system 文本，不再组装 | 默认 `None`。主 Agent 传入会话记录里存的 system（`emerge/agent/agent.py:283-285`） |
+| `system`（构造参数） | 直接作为缓存的 system 文本，不再组装 | 默认 `None`。主 Agent 传入会话记录里存的 system（`emerge/agent/agent.py:332-334`） |
 | `get_system_prompt()` | 缓存为 `None` 时组装一次，之后一直返回缓存 | |
 | `rebuild_system_prompt()` | 清空"上次追加的运行信息"，然后重新组装：所有片段回调都会重新求值，比如重读 `MEMORY.md` | 只有 `Compactor.compact` 调用它（`emerge/agent/context.py:183`） |
 | `append_runtime_info(history)` | 见下面的运行信息表 | 返回这次是否追加了 |
@@ -298,7 +308,7 @@
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| 什么时候调用 | 每次调用模型前，在 checkpoint、关闭和限额检查之后，`build()` 之前 | `emerge/agent/loop.py:167` |
+| 什么时候调用 | 每次调用模型前，在 boundary hook、关闭和限额检查之后，`build()` 之前 | `emerge/agent/loop.py:176` |
 | `runtime_info` 为 `None` | 不追加，返回 `False` | `emerge/agent/context.py:61-62` |
 | 回调返回空串或全是空白 | 不追加，`_last_info` 保持不变 | `emerge/agent/context.py:63-64` |
 | 和上次追加的文字相同 | 不追加 | `emerge/agent/context.py:64` |
@@ -306,7 +316,7 @@
 | 回调依次返回 `A`、`""`、`A` | 第二个 `A` 不追加，因为 `_last_info` 还是 `A`（实测） | `emerge/agent/context.py:63-66` |
 | 新建了 `ContextBuilder`（比如重开会话） | `_last_info` 是 `None`，第一次一定追加，即使历史末尾已经有相同的文字（实测） | `emerge/agent/context.py:42` |
 | 压缩之后 | `_last_info` 被清空，下一次请求会再追加一次。当前轮总会被保留下来，所以如果本轮刚追加过同样的内容，当前轮里会出现两条相同的运行信息（实测，见疑点 3） | `emerge/agent/context.py:50-51` |
-| 回调抛异常 | 异常传出，这一轮失败，本轮的输入留在历史里（实测） | `emerge/agent/loop.py:167` |
+| 回调抛异常 | 异常传出，这一轮失败，本轮的输入留在历史里（实测） | `emerge/agent/loop.py:176` |
 | 事件 | 不发 `agent.message` | `emerge/agent/context.py:67` |
 
 ### `RequestBuilder`
@@ -337,7 +347,7 @@
 
 ## 压缩：`Compactor`（context.py）、`CompactionMiddleware`（middleware.py）、prompts/compact.md
 
-`Compactor` 把较早的若干轮交给模型写成摘要，再用一个摘要轮替换它们；`CompactionMiddleware` 在每次调用模型前判断要不要压缩，并维护精确的 token 计数。主 Agent 从配置读 `max_context_tokens` 和 `compact_threshold`，`keep_ratio` 用默认值 0.5（`emerge/agent/agent.py:310-317`）。
+`Compactor` 把较早的若干轮交给模型写成摘要，再用一个摘要轮替换它们；`CompactionMiddleware` 在每次调用模型前判断要不要压缩，并维护精确的 token 计数。主 Agent 从配置读 `max_context_tokens` 和 `compact_threshold`，`keep_ratio` 用默认值 0.5（`emerge/agent/agent.py:372-379`）。
 
 ### 参数
 
@@ -359,7 +369,19 @@
 | `after_model` | 记下 `_input_tokens`，返回 `None` | `emerge/agent/middleware.py:135-137` |
 | `on_turn_end` | 调 `record_usage(...)`，见下 | `emerge/agent/middleware.py:139-141` |
 
-在主 Agent 里它注册在最后（最内层），所以它的 `before_model` 最后执行，拿到的是其他中间件改过的请求；`rebuild` 会保留这些改动，比如 `PromptCacheKey` 设置的 `cache_key`。
+在主 Agent 里它排在 `RecentImages` 前面，倒数第二：它的 `before_model` 拿到的是外层中间件改过的请求，`rebuild` 会保留这些改动，比如 `PromptCacheKey` 设置的 `cache_key`。`rebuild` 从历史重建消息，图都会回来，所以 `RecentImages` 必须排在它里面，处理压缩之后的请求。
+
+### `RecentImages`
+
+历史里的每张图（相机图、工具做出的图、打开的图）之后的每次请求都会重发。`RecentImages(limit, keep)` 只改发出去的请求，历史不动：
+
+| 项 | 内容 | 位置 |
+|---|---|---|
+| 规则 | 请求里的图数 `count` 小于 `limit` 时原样发；否则最旧的 `(count - keep) // (limit - keep) * (limit - keep)` 张换成一行 `\n[earlier image, not sent again: <路径>]`。`limit=20, keep=5` 时：图数 1～19 全发；到 20 张时最旧的 15 张换掉，剩 5 张；再涨到 34 张都只换那 15 张；到 35 张时换掉 30 张，又剩 5 张 | `emerge/agent/middleware.py:123-146` |
+| 为什么分批 | 换掉哪些只由图数决定，总是最旧的那批，所以两次清理之间每次请求的开头都和上一次一样，缓存照常命中。一张一张地换，每次请求开头都会变；实测（2026-11-22，当时配置的 OpenAI 兼容中转、gpt-6-astra）这种情况下这次请求一个 token 都不命中缓存，连前面没改的部分也不命中 | 同上 |
+| 思考块 | 第一张被换掉的图之后的消息，去掉 Anthropic 的 thinking 块（`strip_thinking`），理由同压缩：前面的文字变了，签名就对不上 | 同上；`emerge/agent/messages.py:123-139` |
+| `apply(request)` | 同步版本，`before_model` 就是调它。主 Agent 的旁路请求（回答节点提问的 `fork_request`）不经过中间件链，也调它，所以旁路请求的开头和主对话一致 | `emerge/agent/middleware.py:123`；`emerge/agent/agent.py:572` |
+| 配置 | `config.agent.max_images`（默认 20）、`config.agent.keep_images`（默认 5，必须小于 `max_images`）；主 Agent 和 robot_agent 读同一份 | `emerge/config.py:122-134` |
 
 ### 精确 token 计数怎么来
 
@@ -379,9 +401,9 @@
 2. 从最新一轮往前累计每轮的估算 token：最新一轮无条件保留；更早的轮只要累计值不超过保留预算就保留，碰到第一个放不下的轮就停。所以保留的总是连续的最新若干轮（`emerge/agent/context.py:163-170`）。
 3. 如果所有轮都放得下，仍然折叠最早的 1 轮（`emerge/agent/context.py:171-172`）。
 4. 如果要折叠的只有第 0 轮，而它本身已经是摘要轮：不压缩（守卫，`emerge/agent/context.py:173-176`）。
-5. 把要折叠的轮转成文字记录，请模型写摘要；这次调用的用量计入 `RunContext.usage`（`emerge/agent/context.py:186-192`）。
+5. 把要折叠的轮转成文字记录，请模型写摘要；这次调用的用量计入 `TurnContext.usage`（`emerge/agent/context.py:186-192`）。
 6. 摘要 strip 后为空：不压缩（`emerge/agent/context.py:178-179`）。
-7. 调 `history.compact(index, summary)`：折叠的轮换成一个摘要轮，所有轮去掉 Anthropic thinking，监听者收到一次 `compacted`（`emerge/agent/messages.py:84-93`）。
+7. 调 `history.compact(index, summary)`：折叠的轮换成一个摘要轮，所有轮去掉 Anthropic thinking，监听者收到一次 `compacted`（`emerge/agent/messages.py:83-92`）。
 8. 清空精确计数，重建 system（`emerge/agent/context.py:182-183`）。
 9. 回到 `before_model`，执行 `builder.rebuild(request)`，这一次调用就发出新的前缀（`emerge/agent/middleware.py:129-130`）。
 
@@ -397,16 +419,16 @@
 | 历史是 `[摘要轮, 普通轮, 很大的最新轮]` | 守卫不管：旧摘要和普通轮一起折叠成新摘要（实测） | `emerge/agent/context.py:173` |
 | 所有轮都放得下保留预算，但请求仍超预算（比如 system 很大） | 折叠最早的 1 轮（实测）；下一次再超预算时，多半会被守卫挡住 | `emerge/agent/context.py:171-176` |
 | 摘要为空或全是空白 | 返回 `False`，超预算的原请求照发；下一次调模型时会再试一次，再花一次摘要调用 | `emerge/agent/context.py:178-179` |
-| 摘要调用抛 `ModelError` | 异常从 `before_model` 传出，这一轮以 `ModelError` 失败；历史没有压缩，本轮输入留在历史里（实测） | `emerge/agent/context.py:189`、`emerge/agent/loop.py:129-151` |
-| 摘要调用期间，这一轮被取消或被 `close_turn` | 被取消：整轮丢弃；被关闭：以 `closed` 结束。两种情况历史都没有压缩（实测） | `emerge/agent/loop.py:202-214` |
-| 本轮压缩之后，这一轮又被取消 | 如果折叠了 2 轮或更多，回滚会失效（见疑点 1） | `emerge/agent/loop.py:93, 136, 142` |
+| 摘要调用抛 `ModelError` | 异常从 `before_model` 传出，这一轮以 `ModelError` 失败；历史没有压缩，本轮输入留在历史里（实测） | `emerge/agent/context.py:189`、`emerge/agent/loop.py:138-160` |
+| 摘要调用期间，这一轮被取消或被 `close_turn` | 被取消：整轮丢弃；被关闭：以 `closed` 结束。两种情况历史都没有压缩（实测） | `emerge/agent/loop.py:211-223` |
+| 本轮压缩之后，这一轮又被取消 | 如果折叠了 2 轮或更多，回滚会失效（见疑点 1） | `emerge/agent/loop.py:98, 145, 151` |
 | 被折叠的轮里的图片 | 不保留，在文字记录里写成 `[image: 路径]` | `emerge/agent/context.py:215, 226` |
-| 保留下来的轮里的图片 | 原样保留 | `emerge/agent/messages.py:104-109` |
-| 保留下来的轮里的 Anthropic `thinking` / `redacted_thinking` | 删除，其他原生 item 保留（实测）。原因：thinking 的签名覆盖它之前的前缀，前缀改写后再送回会被拒（决策记录［阶段 3］压缩保留，HANDOFF.md:154） | `emerge/agent/messages.py:104-127` |
+| 保留下来的轮里的图片 | 原样保留 | `emerge/agent/messages.py:103-108` |
+| 保留下来的轮里的 Anthropic `thinking` / `redacted_thinking` | 删除，其他原生 item 保留（实测）。原因：thinking 的签名覆盖它之前的前缀，前缀改写后再送回会被拒（决策记录［阶段 3］压缩保留，HANDOFF.md:154） | `emerge/agent/messages.py:103-126` |
 | 新的 system | 所有片段重新求值，会话中改过的 `MEMORY.md` 等这时才生效（实测：压缩后发出的是新 system） | `emerge/agent/context.py:183` |
-| 摘要调用的用量 | 计入 `RunContext.usage`（实测 150 = 主调用 100 + 摘要 50），因此也计入 `max_input_tokens` / `max_output_tokens_total`；但不计入 `_input_tokens` | `emerge/agent/context.py:190-191` |
-| 直接调 `Compactor.compact(history)`，不传 `run_context` | 摘要调用的用量不记到任何 `RunContext`（`ModelClient` 自己的 `model.usage` 事件照发） | `emerge/agent/context.py:190` |
-| 监听者收到通知的时机 | `compacted` 在 `rebuild_system_prompt()` 之前发出。主 Agent 的 `Session` 用延迟求值的回调取 system，真正写库时拿到的已经是重建后的文本 | `emerge/agent/context.py:180-183`、`emerge/agent/session.py:150-153` |
+| 摘要调用的用量 | 计入 `TurnContext.usage`（实测 150 = 主调用 100 + 摘要 50），因此也计入 `max_input_tokens` / `max_output_tokens_total`；但不计入 `_input_tokens` | `emerge/agent/context.py:190-191` |
+| 直接调 `Compactor.compact(history)`，不传 `ctx` | 摘要调用的用量不记到任何 `TurnContext`（`ModelClient` 自己的 `model.usage` 事件照发） | `emerge/agent/context.py:190` |
+| 监听者收到通知的时机 | `compacted` 在 `rebuild_system_prompt()` 之前发出。主 Agent 的 `Session` 用延迟求值的回调取 system，真正写库时拿到的已经是重建后的文本 | `emerge/agent/context.py:180-183`、`emerge/agent/session.py:152-156` |
 | `compact_threshold = 0` | budget 为 0，每次调模型都会尝试压缩（仍受"只有 1 轮"和守卫的限制） | `emerge/agent/context.py:135` |
 
 ### 摘要请求与文字记录
@@ -434,7 +456,7 @@
 
 ## loop.py
 
-`AgentLoop` 跑一轮：调用模型 → 依次执行工具 → 把结果交回模型，直到回复里没有工具调用、触发限额、被取消或被关闭为止。它不知道 inbox 和控制通道，调用方通过 `boundary_hook` 在边界上插入消息或结束本轮。主 Agent 每轮用一个新 task 调用 `run_turn` 或 `continue_turn`，睡眠时攒下的多条消息一次传入（`emerge/agent/agent.py:411-427`）。
+`AgentLoop` 跑一轮：调用模型 → 依次执行工具 → 把结果交回模型，直到回复里没有工具调用、触发限额、被取消或被关闭为止。它不知道 inbox 和控制通道，调用方通过 `boundary_hook` 在边界上插入消息或结束本轮。主 Agent 每轮用一个新 task 调用 `run_turn` 或 `continue_turn`，睡眠时攒下的多条消息一次传入（`emerge/agent/agent.py:447-465`）。
 
 ### 构造参数
 
@@ -445,7 +467,7 @@
 | `builder` | `RequestBuilder`；运行信息通过 `builder.context` 追加 | 必填 |
 | `history` | 写入的 History | 必填；应当和 `builder.history` 是同一个对象，代码不检查 |
 | `middleware` | `MiddlewareChain` | `None` 时用空链 |
-| `limits` | `RunLimits` | `None` 时全部不限 |
+| `limits` | `TurnLimits` | `None` 时全部不限 |
 | `callbacks` | 事件发射器 | `None` 时不发事件 |
 | `stream` | 调模型走 `stream()` 还是 `generate()` | `True` |
 
@@ -460,30 +482,30 @@
 
 ### 一轮的步骤（`run_turn`）
 
-1. 输入可以是 `str`、一条 `Message` 或一组 `Message`（`TurnInput`）：`str` 转成 `Message.user`，`Message` 原样使用、不检查 role，一组消息按顺序使用，空列表抛 `ValueError`（`emerge/agent/loop.py:29, 265-272`）。
-2. 记下 `turn_index = 当前轮数`，用第一条 `start_turn` 新开一轮，其余用 `append_messages_to_current_turn` 追加到同一轮；所以它们都在第一次模型调用之前进入历史（`emerge/agent/loop.py:96-100`）。
-3. 每条输入各发一次 `agent.message`，`role="user"`，只带文字（`emerge/agent/loop.py:101-102`）。
-4. 依次调用每个中间件的 `on_turn_start`（`emerge/agent/loop.py:131`）。
+1. 输入可以是 `str`、一条 `Message` 或一组 `Message`（`TurnInput`）：`str` 转成 `Message.user`，`Message` 原样使用、不检查 role，一组消息按顺序使用，空列表抛 `ValueError("a turn needs at least one message")`（`emerge/agent/loop.py:30, 266-273`）。
+2. 记下 `turn_index = 当前轮数`，用第一条 `start_turn` 新开一轮，其余用 `append_messages_to_current_turn` 追加到同一轮；所以它们都在第一次模型调用之前进入历史（`emerge/agent/loop.py:97-101`）。
+3. 每条输入各发一次 `agent.message`，`role="user"`，只带文字（`emerge/agent/loop.py:102-103`）。
+4. 依次调用每个中间件的 `on_turn_start`（`emerge/agent/loop.py:140`）。
 5. 每次迭代开头依次检查：boundary hook → 是否已请求关闭 → 限额（`emerge/agent/loop.py:169-174`）。
-6. 追加运行信息，`builder.build()`（`emerge/agent/loop.py:167-168`）。
-7. 在单独的 task 里跑模型调用的中间件链（包括压缩）和 `call_model`（`emerge/agent/loop.py:169, 202-214`）。
-8. `iterations += 1`，`ctx.record_usage`；把 assistant 消息写入历史，有文字就发 `agent.message`（`emerge/agent/loop.py:170-177`）。
-9. 回复里没有工具调用：以 `stop` 结束（`emerge/agent/loop.py:178-179`）。
-10. 按回复里的顺序逐个处理工具调用：预算检查 → boundary hook → 关闭检查 → 计数 → 工具中间件链加 `_tool_call` → 把结果写入历史（`emerge/agent/loop.py:191-205`）。
-11. 有因预算耗尽而补了结果的调用：以 `max_tool_calls` 结束；否则回到第 5 步（`emerge/agent/loop.py:197-198`）。
-12. 结束时调用 `on_turn_end`（以异常结束时除外）；`finally` 里清除关闭标记（`emerge/agent/loop.py:134-151`）。
+6. 追加运行信息，`builder.build()`（`emerge/agent/loop.py:176-177`）。
+7. 在单独的 task 里跑模型调用的中间件链（包括压缩）和 `call_model`（`emerge/agent/loop.py:178, 211-223`）。
+8. `iterations += 1`，`ctx.record_usage`；把 assistant 消息写入历史，有正文或思考就发 `agent.message`，整段带上两者（`emerge/agent/loop.py:179-188`）。
+9. 回复里没有工具调用：以 `stop` 结束（`emerge/agent/loop.py:187-188`）。
+10. 按回复里的顺序逐个处理工具调用：预算检查 → boundary hook → 关闭检查 → 计数 → 工具中间件链加 `_tool_call`（它把本轮的 `ctx` 传给 `tool.invoke`）→ 把结果写入历史（`emerge/agent/loop.py:191-205, 250`）。
+11. 有因预算耗尽而补了结果的调用：以 `max_tool_calls` 结束；否则回到第 5 步（`emerge/agent/loop.py:206-207`）。
+12. 结束时调用 `on_turn_end`（以异常结束时除外）；`finally` 里清除关闭标记（`emerge/agent/loop.py:138-160`）。
 
 ### 工具执行
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| 一次回复里有多个工具调用 | 串行执行，按模型给出的顺序，前一个完成才开始下一个；每个调用前都经过一次 checkpoint；每个结果一出来就写入历史，监听者逐条收到 | `emerge/agent/loop.py:182-196` |
-| 工具名不存在 | 返回错误结果 `"unknown tool; available: a, b"`（一个工具都没有时写 `none`）；`tool.started` / `tool.finished` 照常发 | `emerge/agent/loop.py:238-239` |
-| 工具执行中被取消 | 不发 `tool.finished` | `emerge/agent/loop.py:241-249` |
-| 回复因长度被截断（`ModelResponse.finish_reason="length"`），且没有工具调用 | 仍以 `stop` 结束 | `emerge/agent/loop.py:178-179` |
-| 截断导致工具参数的 JSON 不完整 | 模型层存成 `{"_raw": …}`，工具返回"参数不是合法 JSON"的错误结果，模型下一次可以重试 | `emerge/agent/tool.py:47-48` |
-| 回复既没有文字也没有工具调用 | 空的 assistant 消息照样写入历史，以 `stop` 结束；`text` 是更早的文字，没有就是 `""` | `emerge/agent/loop.py:174-179` |
-| 同一个 `AgentLoop` 同时跑两轮 | 代码没有加锁，也不检查；两轮共用 `_closing`、`_inflight` 和历史。docstring 写的是一次只跑一轮，主 Agent 靠 serve 循环保证串行（`emerge/agent/agent.py:386-397`） | `emerge/agent/loop.py:82-83` |
+| 一次回复里有多个工具调用 | 串行执行，按模型给出的顺序，前一个完成才开始下一个；每个调用前都经过一次 boundary hook；每个结果一出来就写入历史，监听者逐条收到 | `emerge/agent/loop.py:191-205` |
+| 工具名不存在 | 返回错误结果 `"unknown tool; available: a, b"`（一个工具都没有时写 `none`）；`tool.started` / `tool.finished` 照常发 | `emerge/agent/loop.py:246-248` |
+| 工具执行中被取消 | 不发 `tool.finished` | `emerge/agent/loop.py:250-258` |
+| 回复因长度被截断（`ModelResponse.finish_reason="length"`），且没有工具调用 | 仍以 `stop` 结束 | `emerge/agent/loop.py:187-188` |
+| 截断导致工具参数的 JSON 不完整 | 模型层存成 `{"_raw": …}`，工具返回"参数不是合法 JSON"的错误结果，模型下一次可以重试 | `emerge/agent/tool.py:98-99` |
+| 回复既没有文字也没有工具调用 | 空的 assistant 消息照样写入历史，以 `stop` 结束；`text` 是更早的文字，没有就是 `""` | `emerge/agent/loop.py:182-188` |
+| 同一个 `AgentLoop` 同时跑两轮 | 代码没有加锁，也不检查；两轮共用 `_closing`、`_inflight` 和历史。docstring 写的是一次只跑一轮，主 Agent 靠 serve 循环保证串行（`emerge/agent/agent.py:447-457`） | `emerge/agent/loop.py:55, 86-87` |
 
 ### 流式与非流式
 
@@ -491,7 +513,7 @@
 |---|---|
 | `True`（默认） | `call_model(..., stream=True)`，走 `client.stream()`；循环只用最后 `StreamDone` 里的完整响应 |
 | `False` | 走 `client.generate()`，发出的请求和事件与流式相同 |
-| 两者共同点 | 文字和思考的增量由 `ModelClient` 用它自己的 callbacks 以 `model.token` 事件发出；历史只写完整的回复，回复中途被取消时什么都不写 |
+| 两者共同点 | 文字和思考的增量由 `ModelClient` 用它自己的 callbacks 以 `model.token` 事件发出，只给实时显示；历史只写完整的回复，回复中途被取消时什么都不写；完整的回复（正文和思考）由 `agent.message` 发出 |
 
 ### 边界上的新消息（`boundary_hook`）
 
@@ -504,10 +526,10 @@
 |---|---|---|
 | hook 返回 `None`、`True`、`0` 等不是 `False` 的值 | 继续。判断用的是 `is False`，实测返回 `0` 不会取消 | `emerge/agent/loop.py:238` |
 | hook 在边界上往历史末尾追加消息 | 循环不管追加在哪，下一次请求会带上（实测：追加的 user 消息成了第 2 次请求的最后一条） | `emerge/agent/loop.py:169, 177` |
-| hook 在两个工具调用之间追加消息 | 循环不阻止，消息会夹在同一回复的工具结果中间。主 Agent 的 hook 在上一条回复还有工具调用没得到结果时不追加（`emerge/agent/agent.py:453-455`），见疑点 10 | `emerge/agent/loop.py:197` |
+| hook 在两个工具调用之间追加消息 | 循环不阻止，消息会夹在同一回复的工具结果中间。主 Agent 的 hook 在上一条回复还有工具调用没得到结果时不追加（`emerge/agent/agent.py:496-498`），见疑点 10 | `emerge/agent/loop.py:197` |
 | hook 抛异常 | 不回滚，异常向上抛（见"一轮怎么结束"） | `emerge/agent/loop.py:237-239` |
 | 回滚的范围 | 只回滚历史；已经执行的工具在外部产生的效果不会撤销，下一轮的模型也看不到这些调用 | `emerge/agent/loop.py:145, 151` |
-| 主 Agent 怎么用（交接点） | 用户要求中断时返回 `False`；否则把 inbox 里的消息追加到当前轮，并把 `ctx.intent_counter` 更新为最新的意图数 | `emerge/agent/agent.py:449-460` |
+| 主 Agent 怎么用（交接点） | 用户要求中断时返回 `False`；正在关闭、或上一条回复还有工具调用没得到结果时什么都不做，返回 `None`；否则把 inbox 里的消息追加到当前轮，并把 `ctx.intent_counter` 更新为最新的意图数 | `emerge/agent/agent.py:492-503` |
 
 ### 一轮怎么结束
 
@@ -522,14 +544,14 @@
 
 | 实测情况 | 结果 | 位置 |
 |---|---|---|
-| 模型调用中 `task.cancel()` | 历史回滚为空，调用 `on_turn_end(cancelled)`，然后抛出 `CancelledError` | `emerge/agent/loop.py:139-146` |
-| 工具执行中 `task.cancel()` | 工具被打断，整轮回滚 | `emerge/agent/loop.py:139-146` |
-| 工具抛 `StopRequested` | 整轮回滚，然后抛出 `StopRequested` | `emerge/agent/loop.py:139-146` |
-| 第 2 次模型调用抛 `ModelError` | 历史保留 `U, A(calls), T`，不调用 `on_turn_end` | `emerge/agent/loop.py:129-151` |
-| 中间件的 `wrap_tool_call` 在 3 个调用中的第 2 个抛异常 | 历史保留 `A(3 个调用), T[c1]`，c2、c3 没有结果（疑点 4） | `emerge/agent/loop.py:195` |
-| `on_turn_start` 里被取消或抛异常 | 不回滚，本轮输入留在历史里（疑点 6） | `emerge/agent/loop.py:131` |
-| 本轮压缩之后被取消 | 见疑点 1 | `emerge/agent/loop.py:93, 136, 142` |
-| 被取消之后循环自身的状态 | `_closing=False`，`_inflight=None`，`ctx.usage` 里保留已完成调用的用量 | `emerge/agent/loop.py:150-151, 213-214` |
+| 模型调用中 `task.cancel()` | 历史回滚为空，调用 `on_turn_end(cancelled)`，然后抛出 `CancelledError` | `emerge/agent/loop.py:148-155` |
+| 工具执行中 `task.cancel()` | 工具被打断，整轮回滚 | `emerge/agent/loop.py:148-155` |
+| 工具抛 `StopRequested` | 整轮回滚，然后抛出 `StopRequested` | `emerge/agent/loop.py:148-155` |
+| 第 2 次模型调用抛 `ModelError` | 历史保留 `U, A(calls), T`，不调用 `on_turn_end` | `emerge/agent/loop.py:138-160` |
+| 中间件的 `wrap_tool_call` 在 3 个调用中的第 2 个抛异常 | 历史保留 `A(3 个调用), T[c1]`，c2、c3 没有结果（疑点 4） | `emerge/agent/loop.py:204` |
+| `on_turn_start` 里被取消或抛异常 | 不回滚，本轮输入留在历史里（疑点 6） | `emerge/agent/loop.py:140` |
+| 本轮压缩之后被取消 | 见疑点 1 | `emerge/agent/loop.py:98, 145, 151` |
+| 被取消之后循环自身的状态 | `_closing=False`，`_inflight=None`，`ctx.usage` 里保留已完成调用的用量 | `emerge/agent/loop.py:159-160, 222-223` |
 
 ### `close_turn()`
 
@@ -537,42 +559,43 @@
 
 | 调 `close_turn()` 时循环在做什么 | 结果 | 位置 |
 |---|---|---|
-| 正在生成模型回复（包括正在做压缩摘要调用） | 取消那个单独的模型调用 task；回复不写入；以 `closed` 结束（两种都实测）；摘要调用被取消时历史不压缩 | `emerge/agent/loop.py:126-127, 208-211` |
-| 回复已写入，但第一个工具还没开始 | 在第一个工具前发现关闭标记，回复里的所有调用都补一条 `"not executed: session closed"`；以 `closed` 结束 | `emerge/agent/loop.py:188-192` |
-| 某个工具正在执行，后面还有调用 | 正在执行的工具做完，结果照常写入；同一回复里还没执行的调用各补一条 `"not executed: session closed"`；以 `closed` 结束，不再调模型（实测 3 个调用：c1 的结果保留，c2、c3 补了结果） | `emerge/agent/loop.py:188-192` |
-| 正在执行回复里的最后一个工具 | 工具做完，结果写入；下一次迭代开头发现关闭标记，以 `closed` 结束，不调模型（实测） | `emerge/agent/loop.py:161-162` |
+| 正在生成模型回复（包括正在做压缩摘要调用） | 取消那个单独的模型调用 task；回复不写入；以 `closed` 结束（两种都实测）；摘要调用被取消时历史不压缩 | `emerge/agent/loop.py:134-136, 217-220` |
+| 回复已写入，但第一个工具还没开始 | 在第一个工具前发现关闭标记，回复里的所有调用都补一条 `NOT_EXECUTED_CLOSED`（`"not executed: the session closed before this call ran. Call it again if it is still needed."`，`emerge/agent/loop.py:51`）；以 `closed` 结束 | `emerge/agent/loop.py:198-201` |
+| 某个工具正在执行，后面还有调用 | 正在执行的工具做完，结果照常写入；同一回复里还没执行的调用各补一条 `NOT_EXECUTED_CLOSED`；以 `closed` 结束，不再调模型（实测 3 个调用：c1 的结果保留，c2、c3 补了结果） | `emerge/agent/loop.py:198-201` |
+| 正在执行回复里的最后一个工具 | 工具做完，结果写入；下一次迭代开头发现关闭标记，以 `closed` 结束，不调模型（实测） | `emerge/agent/loop.py:170-171` |
 | boundary hook 正在执行 | hook 返回后再检查关闭标记；如果 hook 返回了 `False`，按取消处理 | `emerge/agent/loop.py:169-171` |
-| 同时还有 `task.cancel()` | 取消优先（`current_task().cancelling() > 0`）：整轮丢弃，抛出 `CancelledError`（实测） | `emerge/agent/loop.py:209-212` |
-| 当时没有正在进行的轮 | 关闭标记一直留到下一轮结束，下一轮在第一个边界就以 `closed` 结束，一次模型都不调（实测，疑点 5） | `emerge/agent/loop.py:125, 150-151` |
-| 重复调用 | 没有额外效果 | `emerge/agent/loop.py:125-127` |
+| 同时还有 `task.cancel()` | 取消优先（`current_task().cancelling() > 0`）：整轮丢弃，抛出 `CancelledError`（实测） | `emerge/agent/loop.py:218-221` |
+| 当时没有正在进行的轮 | 关闭标记一直留到下一轮结束，下一轮在第一个边界就以 `closed` 结束，一次模型都不调（实测，疑点 5） | `emerge/agent/loop.py:134, 159-160` |
+| 重复调用 | 没有额外效果 | `emerge/agent/loop.py:134-136` |
 
 ### `continue_turn()`
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| 历史为空 | 和 `run_turn` 一样 | `emerge/agent/loop.py:110-111` |
-| 历史不为空 | 把输入（一条或一组，同 `run_turn`）追加到最后一轮末尾（监听者收到 `messages_appended`），每条发一次 `agent.message(user)`，令 `turn_index = 最后一轮的下标`，然后接着跑 | `emerge/agent/loop.py:112-116` |
-| 预算 | `iterations` 和 `executed` 从 0 开始计 | `emerge/agent/loop.py:156-157` |
-| 续跑被取消 | 整个最后一轮都丢掉，包括续跑之前的部分（实测） | `emerge/agent/loop.py:136, 142` |
-| 续跑被关闭 | 全部保留 | `emerge/agent/loop.py:199-200` |
-| 用在哪里（交接点） | 主 Agent 重开会话时，用它继续上次被关闭的那一轮 | `emerge/agent/agent.py:350-353, 388, 402` |
+| 历史为空 | 和 `run_turn` 一样 | `emerge/agent/loop.py:118-119` |
+| 历史不为空 | 把输入（一条或一组，同 `run_turn`）追加到最后一轮末尾（监听者收到 `messages_appended`），每条发一次 `agent.message(user)`，令 `turn_index = 最后一轮的下标`，然后接着跑 | `emerge/agent/loop.py:120-125` |
+| 预算 | `iterations` 和 `executed` 从 0 开始计 | `emerge/agent/loop.py:165-166` |
+| 续跑被取消 | 整个最后一轮都丢掉，包括续跑之前的部分（实测） | `emerge/agent/loop.py:145, 151` |
+| 续跑被关闭 | 全部保留 | `emerge/agent/loop.py:208-209` |
+| 用在哪里（交接点） | 主 Agent 重开会话时，用它继续上次被关闭的那一轮 | `emerge/agent/agent.py:411-417, 449, 462` |
 
 ### 事件
 
 | 事件 | 时机 | payload 字段 |
 |---|---|---|
 | `agent.message` | `run_turn` / `continue_turn` 把输入写入历史之后，每条输入一次 | `role="user"`，`text`（只有文字，图片不在事件里） |
-| `agent.message` | 每次回复写入历史之后，且回复有文字时 | `role="assistant"`，`text` |
+| `agent.message` | 每次回复写入历史之后，且回复有正文或思考时 | `role="assistant"`，`text`、`reasoning`（都是整段；没有的那个为 `""`） |
 | `tool.started` | 在工具中间件链的最内层，查找工具之前 | `tool`、`call_id`、`arguments` |
-| `tool.finished` | `invoke` 返回之后（工具不存在、参数错误、工具抛异常时也发） | `tool`、`call_id`、`is_error`、`content`（不含图片） |
+| `tool.finished` | `invoke` 返回之后（工具不存在、参数错误、工具抛异常时也发） | `tool`、`call_id`、`is_error`、`content`、`images`（工具交给模型的图片路径） |
 
-- 事件的 `run_id` 取自 `ctx.run_id`；`callbacks=None` 时不发事件（`emerge/agent/loop.py:252-254`）。
+- 事件的 `run_id` 取自 `ctx.run_id`；`callbacks=None` 时不发事件（`emerge/agent/loop.py:264-266`）。
+- 这些事件是 agent 转录的来源：TUI 的对话和节点视图、节点的 `node.log` 都用 `emerge/runtime/transcript.py` 从它们做出同样的条目。
 - 不发事件的有：运行信息、hook 追加的消息、补的 `not executed` 结果、被中间件拦截的工具调用、压缩。
-- `model.started` / `model.token` / `model.finished` / `model.usage` 由 `ModelClient` 用它自己的 callbacks 发出；表示整轮开始和结束的 `agent.turn` 事件由主 Agent 发出（`emerge/agent/agent.py:410, 430`）。
+- `model.started` / `model.token` / `model.finished` / `model.usage` 由 `ModelClient` 用它自己的 callbacks 发出；表示整轮开始和结束的 `agent.turn` 事件由主 Agent 发出（`emerge/agent/agent.py:470, 489`）。
 
 ## skills.py
 
-`SkillStore` 在构造时读入工作区 `skills/` 目录下的全部 skill，之后不再访问磁盘。主 Agent 在 attach 时建一个（`emerge/agent/agent.py:282`）。
+skill 跟着 agent 的代码走，放在它旁边的 `skills/` 文件夹里，随包发布：robot_agent 节点的 agent 是 `emerge/nodes/robot_agent/skills/`。工作区里没有 skill。`SkillStore(文件夹)` 在构造时读入其中全部 skill，之后不再访问磁盘；robot_agent 的 agent 在节点启动时建一个。主 Agent 现在没有 skill，也就没有 `use_skill`。
 
 ### 结构
 
@@ -591,7 +614,7 @@
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| `skills_dir` 不存在，或者不是目录 | 得到空的 store，不报错 | `emerge/agent/skills.py:35-36` |
+| `skills_dir` 不存在，或者不是目录 | `glob` 什么都找不到，得到空的 store，不报错 | `emerge/agent/skills.py:41` |
 | 扫描范围 | `skills_dir.glob("*.md")`，按路径排序。不进子目录；`.MD` 不匹配（Linux 区分大小写）；以点开头的 `.hidden.md` 会被读入（实测） | `emerge/agent/skills.py:37` |
 | 有一个名叫 `x.md` 的目录 | 读取时抛 `IsADirectoryError`（属于 `OSError`），记 warning 后跳过（实测） | `emerge/agent/skills.py:60-64` |
 | 文件不是 UTF-8 | 抛 `UnicodeDecodeError`，记 warning 后跳过（实测） | `emerge/agent/skills.py:60-64` |
@@ -617,7 +640,7 @@
 | 同一个 key 写了两次 | 后面的覆盖前面的 | `emerge/agent/skills.py:89` |
 | 带引号的值被续行续接 | 去引号只在第一行做（第一行的引号不成对就保留），续接之后不再去 | `emerge/agent/skills.py:83, 89` |
 
-交接点：主 Agent 不把 skill 正文放进 system，也不放进运行信息。只要工作区有 skill，`emerge/agent/tools/catalog.py` 就注册 `use_skill` 工具，工具描述里列出 `list()` 返回的名字和描述；调用时用 `get(name)` 返回 `"Skill <name>:\n\n<body>"`，名字不存在时抛 `ToolError`，变成错误结果（`emerge/agent/tools/catalog.py:48-67`）。一个 skill 都没有时不注册这个工具。
+交接点：skill 渐进披露，正文不放进 system，也不放进运行信息。agent 启动时 `make_use_skill_tool(store)`（`emerge/agent/skills.py`）做出 `use_skill` 工具，工具描述里列出 `store.list()` 返回的名字和描述；调用时用 `store.get(name)` 返回 `"Skill <name>:\n\n<body>"`，名字不存在时抛 `ToolError`，变成错误结果。工具闭包住 store，不取 `ctx.deps`，所以哪个 agent 都能用。一个 skill 都没有时它返回 `None`，不注册这个工具。
 
 ## `emerge/agent/__init__.py` 的导出
 
@@ -627,30 +650,32 @@
 | `loop.py` | `AgentLoop`、`FinishReason`、`TurnResult` |
 | `messages.py` | `History`、`HistoryListener`、`Turn` |
 | `middleware.py` | `AgentMiddleware`、`CompactionMiddleware`、`MiddlewareChain` |
-| `skills.py` | `Skill`、`SkillStore` |
-| `state.py` | `RunContext`、`RunLimits` |
+| `permissions.py` | `PERMISSION_MODES`、`Approval`、`ApprovalRequest`、`Approver`、`Decision`、`PermissionMode` |
+| `skills.py` | `Skill`、`SkillStore`、`make_use_skill_tool` |
+| `state.py` | `TurnContext`、`TurnLimits` |
 | `tool.py` | `Tool`、`ToolResult`、`Toolset`、`error_result`、`tool` |
 
-- 上面这些在 `import emerge.agent` 时立即导入。主 Agent 的名字（`MainAgent`、`Session`、`Inbox` 等）通过模块级 `__getattr__` 在第一次访问时才导入，导入后存进模块全局，之后不再经过 `__getattr__`（`emerge/agent/__init__.py:29-53`）。实测 `import emerge.agent` 之后，`emerge.runtime`、`emerge.storage`、`emerge.graph`、`emerge.agent.agent` 都没有被加载；访问不认识的名字抛 `AttributeError`。
-- 没有从包导出、要从子模块导入的名字：`SUMMARY_PREFIX`、`strip_thinking`、`NOT_EXECUTED_CLOSED`、`BoundaryHook`、`ModelHandler`、`ToolHandler`、`Instruction`、`transcript`、`COMPACT_PROMPT`。
-- 依赖方向：这七个模块只 import `emerge.models`、`emerge.callbacks`、`emerge.events`、`emerge.exceptions` 以及彼此（用 grep 核对过），符合计划的硬性要求。
+- 上面这些在 `import emerge.agent` 时立即导入。主 Agent 的名字（`MainAgent`、`Session`、`Inbox` 等）通过模块级 `__getattr__` 在第一次访问时才导入，导入后存进模块全局，之后不再经过 `__getattr__`（`emerge/agent/__init__.py:30-58`）。实测 `import emerge.agent` 之后，`emerge.runtime`、`emerge.storage`、`emerge.graph`、`emerge.agent.agent` 都没有被加载；访问不认识的名字抛 `AttributeError`。
+- 没有从包导出、要从子模块导入的名字：`SUMMARY_PREFIX`、`strip_thinking`、`NOT_EXECUTED_CLOSED`、`BoundaryHook`、`ModelHandler`、`ToolHandler`、`Instruction`、`transcript`、`COMPACT_PROMPT`、`TurnInput`、`NeedsApproval`。
+- 依赖方向：这七个模块只 import `emerge.models`、`emerge.callbacks`、`emerge.events`、`emerge.exceptions` 以及彼此（用 grep 核对过），符合计划的硬性要求。同样在导入包时加载的 `permissions.py` 也只 import 其中的 `middleware`、`state`、`tool` 和 `emerge.models`。
 
 ## 疑点（待核实）
 
 ### 可能的 bug 和没处理的情况（1–7 都实测过）
 
-1. **本轮压缩折叠了 2 轮或更多之后再取消，回滚不起作用。** `turn_index` 是在压缩之前记下的（`emerge/agent/loop.py:93, 113`），压缩让轮数减少了"折叠的轮数 − 1"（`emerge/agent/context.py:180`）；取消时调用的 `truncate_to_turn_count(turn_index)`（`emerge/agent/loop.py:136, 142`）在 `turn_index ≥ 当前轮数` 时什么都不删，监听者也收不到 `turns_dropped`（`emerge/agent/messages.py:80-82`）。实测有两种结果：模型调用中取消，历史里留下 `turn2: U('cancel me')`；checkpoint 在工具前返回 `False`，历史里留下 `A(calls=['fast'])` 却没有对应的结果，之后每次请求都会带着这个没答复的 tool_call（`emerge/agent/loop.py:184` 的注释说每个 tool call 都需要结果）。只折叠 1 轮时下标不变，回滚正常（实测）。在主 Agent 里，这对应的情形是：某次模型调用前做了压缩，之后用户中断；如果中断时有工具在执行，`TurnControl` 不会取消任务，而是等到下一个边界由 hook 返回 `False`（`emerge/agent/control.py:75-78`、`emerge/agent/agent.py:435-436`）。
+1. **本轮压缩折叠了 2 轮或更多之后再取消，回滚不起作用。** `turn_index` 是在压缩之前记下的（`emerge/agent/loop.py:98, 121`），压缩让轮数减少了"折叠的轮数 − 1"（`emerge/agent/context.py:180`）；取消时调用的 `truncate_to_turn_count(turn_index)`（`emerge/agent/loop.py:145, 151`）在 `turn_index ≥ 当前轮数` 时什么都不删，监听者也收不到 `turns_dropped`（`emerge/agent/messages.py:79-81`）。实测有两种结果：模型调用中取消，历史里留下 `turn2: U('cancel me')`；boundary hook 在工具前返回 `False`，历史里留下 `A(calls=['fast'])` 却没有对应的结果，之后每次请求都会带着这个没答复的 tool_call（`emerge/agent/loop.py:193` 的注释说每个 tool call 都需要结果）。只折叠 1 轮时下标不变，回滚正常（实测）。在主 Agent 里，这对应的情形是：某次模型调用前做了压缩，之后用户中断；如果中断时有工具在执行，`TurnControl` 不会取消任务，而是等到下一个边界由 hook 返回 `False`（`emerge/agent/control.py:75-78`、`emerge/agent/agent.py:494-495`）。
 2. **压缩之后，这次模型调用没完成（被取消或关闭）时，精确计数记下的是一对对不上的值。** `before_model` 已经记下压缩后的消息条数（`emerge/agent/middleware.py:131`），但 `after_model` 没有执行，`_input_tokens` 还是压缩前那次响应的值；它为 0 时会退回用 `result.usage.input_tokens`，而这个值包含摘要调用（`emerge/agent/middleware.py:141`）。实测记下的是 `(5, 50)`，其中 50 是摘要调用的 input。这之后的估算会偏高或偏低，直到下一次调用成功为止。
 3. **压缩之后，同一轮里会重复追加运行信息。** `rebuild_system_prompt` 的注释说压缩去掉了旧的运行信息（`emerge/agent/context.py:50-51`），但当前轮总会被保留（`emerge/agent/context.py:163-170`），本轮刚追加的那条还在。`_last_info` 被清空后，下一次请求又追加了一条相同的。实测当前轮是 `U('q') U('RUN INFO v1') A(calls) T U('RUN INFO v1') A('done')`。前缀没有被破坏，只是多了一条消息。
-4. **在两个工具调用之间发生的非取消类异常，会在历史里留下没有结果的 tool_call。** `_drive` 只处理 `_Cancelled`、`CancelledError` 和 `StopRequested`（`emerge/agent/loop.py:134-148`）。如果中间件的 `wrap_tool_call` 或 boundary hook 在同一回复的两个调用之间抛异常，实测历史为 `A(calls=[fast, fast, fast]) T[c1]`。主 Agent 把这样的轮记为 `error`，会话回到 idle（`emerge/agent/agent.py:415-427`），之后的请求都会带着这两个没答复的调用。主 Agent 里有一个能触发的地方：意图变化之后，`StaleCallGuard.wrap_tool_call` 会检查 `write_file` / `edit_file` 的 `path`，而 `is_graph_file` 遇到 `~不存在的用户/...` 或含 NUL 的路径会抛 `RuntimeError` / `ValueError`（实测，`emerge/agent/agent.py:122`、`emerge/agent/tools/files.py:50-51`）。`ModelError` 不会造成这种不配对，因为它在调模型时抛出，那时所有工具结果都已经写入了。
-5. **没有轮在进行时调用 `close_turn()`，会影响下一轮。** `_closing` 只在 `_drive` 的 `finally` 里清除（`emerge/agent/loop.py:125, 150-151`）。实测下一轮一次模型都没调就以 `closed` 结束。主 Agent 只在本轮 task 还没结束时才调用它（`emerge/agent/agent.py:364-365`），所以目前不会触发。
-6. **`on_turn_start` 中被取消或抛异常时不回滚。** `notify_turn_start` 在内层 `try` 外面（`emerge/agent/loop.py:131`）。实测用户消息留在历史里，`on_turn_end` 也不调用。现有的中间件都没有覆盖 `on_turn_start`，所以目前不会触发。
-7. **仅位置参数，以及以下划线开头的参数，在定义工具时不报错，但这个工具永远调用失败。** `_args_model` 不检查参数的种类和名字（`emerge/agent/tool.py:118-128`）；对仅位置参数，`fn(**kwargs)` 会抛 `TypeError`（`emerge/agent/tool.py:56`）；`_x` 被 Pydantic 当成私有属性，schema 里没有它。
-8. **工具返回的图片路径不存在时，会让历史"中毒"（只实测了读图这一步会报错）。** `ImagePart` 的路径在工具这一层不检查（`emerge/agent/tool.py:173-174`）。下一次组装请求时，provider 读图抛 `ModelError`（`emerge/models/base.py:185-188`）；`retry_stream` 对 `ModelError` 不重试，这一轮失败。这条工具结果已经在历史里了，按代码推断，之后每次请求都会再失败一次，直到它被压缩折叠掉。
+4. **在两个工具调用之间发生的非取消类异常，会在历史里留下没有结果的 tool_call。** `_drive` 只处理 `_Cancelled`、`CancelledError` 和 `StopRequested`（`emerge/agent/loop.py:143-155`）。如果中间件的 `wrap_tool_call` 或 boundary hook 在同一回复的两个调用之间抛异常，实测历史为 `A(calls=[fast, fast, fast]) T[c1]`。主 Agent 把这样的轮记为 `error`，会话回到 idle（`emerge/agent/agent.py:476-486`），之后的请求都会带着这两个没答复的调用。`StaleCallGuard` 现在只比较意图计数，不再检查路径，不会抛异常（`emerge/agent/agent.py:134-138`）；`Approval` 会把 `tool.approval` 抛的异常转成错误结果（`emerge/agent/permissions.py:95-98`），但界面给的 `approver` 抛的异常不接（`emerge/agent/permissions.py:106`），按代码推断这是主 Agent 里能触发的地方（未实测）。`ModelError` 不会造成这种不配对，因为它在调模型时抛出，那时所有工具结果都已经写入了。
+5. **没有轮在进行时调用 `close_turn()`，会影响下一轮。** `_closing` 只在 `_drive` 的 `finally` 里清除（`emerge/agent/loop.py:134, 159-160`）。实测下一轮一次模型都没调就以 `closed` 结束。主 Agent 只在本轮 task 还没结束时才调用它（`emerge/agent/agent.py:425-426`），所以目前不会触发。
+6. **`on_turn_start` 中被取消或抛异常时不回滚。** `notify_turn_start` 在内层 `try` 外面（`emerge/agent/loop.py:140`）。实测用户消息留在历史里，`on_turn_end` 也不调用。现有的中间件都没有覆盖 `on_turn_start`，所以目前不会触发。
+7. **仅位置参数在定义工具时不报错，但这个工具永远调用失败。** `_args_model` 不检查参数的种类（`emerge/agent/tool.py:178-187`）；`fn(**kwargs)` 会抛 `TypeError`（`emerge/agent/tool.py:109`）。以下划线开头的参数现在定义时就由 Pydantic 抛 `NameError`，不再是"定义成功、调用失败"，只是报出来的不是 `ToolError`（实测）。
+8. **工具返回的图片路径不存在时，会让历史"中毒"（只实测了读图这一步会报错）。** `ImagePart` 的路径在工具这一层不检查（`emerge/agent/tool.py:251-252`）。下一次组装请求时，provider 读图抛 `ModelError`（`emerge/models/base.py:186-188`）；`retry_stream` 对 `ModelError` 不重试，这一轮失败。这条工具结果已经在历史里了，按代码推断，之后每次请求都会再失败一次，直到它被压缩折叠掉。
 
 ### 与计划、决策记录不一致的地方
 
-9. skill 正文的注入方式：计划（`phase-03-agent-core.md:54`）和决策记录［阶段 3 补充］（HANDOFF.md:160）都说通过 `context.py` 的运行信息回调追加；代码里是 `use_skill` 工具返回正文（`emerge/agent/tools/catalog.py:48-67`），`skills.py` 只提供 `list` 和 `get`。阶段 8 的记录说明了这一改动（HANDOFF.md:821）。
-10. 计划写 checkpoint hook（代码里现名 boundary hook）"在每次调用模型前和每个工具执行前调用，用来在末尾追加新消息"（`phase-03-agent-core.md:98`）。但如果在同一回复的工具结果之间插入消息，tool_call 和结果就不再相邻了（Anthropic 要求 tool_result 排在 user 消息的最前面，见 `emerge/models/providers/anthropic/messages.py:185-186` 的注释）。循环不检查这一点（`emerge/agent/loop.py:197`），主 Agent 的 hook 自己避开了（`emerge/agent/agent.py:453-455`）。
+9. skill 正文的注入方式：计划（`phase-03-agent-core.md:54`）和决策记录［阶段 3 补充］（HANDOFF.md:160）都说通过 `context.py` 的运行信息回调追加；代码里是 `use_skill` 工具返回正文（`emerge/agent/tools/catalog.py:58-82`），`skills.py` 只提供 `list` 和 `get`。阶段 8 的记录说明了这一改动（HANDOFF.md:821）。
+10. 计划写 checkpoint hook（代码里现名 boundary hook）"在每次调用模型前和每个工具执行前调用，用来在末尾追加新消息"（`phase-03-agent-core.md:98`）。但如果在同一回复的工具结果之间插入消息，tool_call 和结果就不再相邻了（Anthropic 要求 tool_result 排在 user 消息的最前面，见 `emerge/models/providers/anthropic/messages.py:186-187` 的注释）。循环不检查这一点（`emerge/agent/loop.py:197`），主 Agent 的 hook 自己避开了（`emerge/agent/agent.py:496-498`）。
 11. 精确计数的来源：计划写的是在 `on_turn_end` 里用 `TurnResult.usage` 更新（`phase-03-agent-core.md:74`）；代码用的是最后一次响应的 `input_tokens`，`TurnResult.usage` 只在它为 0 时作为后备（`emerge/agent/middleware.py:136, 141`）。决策记录（HANDOFF.md:153）说明了原因。
-12. 决策记录里的方法名和代码对不上：HANDOFF.md:148 写的是 `append` / `truncate` / `replace_prefix`，HANDOFF.md:155 写的是 `regenerate()`；代码里分别是 `append_messages_to_current_turn` / `truncate_to_turn_count` / `replace_oldest_turns_with_summary`（`emerge/agent/messages.py:62, 77, 97`）和 `rebuild_system_prompt()`（`emerge/agent/context.py:49`）。
+12. 决策记录里的方法名和代码对不上：HANDOFF.md:148 写的是 `append` / `truncate` / `replace_prefix`，HANDOFF.md:155 写的是 `regenerate()`；代码里分别是 `append_messages_to_current_turn` / `truncate_to_turn_count` / `replace_oldest_turns_with_summary`（`emerge/agent/messages.py:61, 76, 96`）和 `rebuild_system_prompt()`（`emerge/agent/context.py:49`）。
+13. 工具描述的来源：决策记录［阶段 3］`@tool`（HANDOFF.md:149）写的是"首段作 description"；代码现在取 docstring 去掉参数段后的全部内容，并且要求每个参数都有 `Args` 条目、描述不能为空，否则定义时抛 `ToolError`（`emerge/agent/tool.py:76-78, 184-185, 210-220`）。

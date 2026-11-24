@@ -4,10 +4,10 @@ from typing import TYPE_CHECKING, Any
 from emerge.agent.context import ContextBuilder, Compactor, RequestBuilder, call_model
 from emerge.agent.loop import AgentLoop, FinishReason, TurnResult
 from emerge.agent.messages import History, HistoryListener, Turn
-from emerge.agent.middleware import AgentMiddleware, CompactionMiddleware, MiddlewareChain
+from emerge.agent.middleware import AgentMiddleware, CompactionMiddleware, MiddlewareChain, RecentImages
 from emerge.agent.permissions import PERMISSION_MODES, Approval, ApprovalRequest, Approver, Decision, PermissionMode
-from emerge.agent.skills import Skill, SkillStore
-from emerge.agent.state import RunContext, RunLimits
+from emerge.agent.skills import Skill, SkillStore, make_use_skill_tool
+from emerge.agent.state import TurnContext, TurnLimits
 from emerge.agent.tool import Tool, ToolResult, Toolset, error_result, tool
 
 if TYPE_CHECKING:
@@ -91,9 +91,8 @@ __all__ = [
     "MiddlewareChain",
     "PermissionMode",
     "PromptCacheKey",
+    "RecentImages",
     "RequestBuilder",
-    "RunContext",
-    "RunLimits",
     "Session",
     "Skill",
     "SkillStore",
@@ -102,12 +101,15 @@ __all__ = [
     "ToolResult",
     "Toolset",
     "Turn",
+    "TurnContext",
     "TurnControl",
+    "TurnLimits",
     "TurnResult",
     "call_model",
     "delete_session",
     "error_result",
     "list_sessions",
+    "make_use_skill_tool",
     "split_entries",
     "tool",
 ]

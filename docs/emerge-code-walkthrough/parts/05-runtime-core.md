@@ -90,7 +90,7 @@
 | 项 | 内容 | 位置 |
 |---|---|---|
 | `StopPolicy.stop_timeout` | 发停止后等进程退出的上限，超过就强杀并记 stopped | policies.py:14-20 |
-| 来源 | `StopPolicy.from_config(config.runtime)` → `RuntimeConfig.stop_timeout`，默认 30，须 > 0；`Supervisor(policy=...)` 可覆盖，服务层把自己的 `policy`（默认 None）透传 | policies.py:22-24; `emerge/config.py:121`; supervisor.py:126; service.py:322 |
+| 来源 | `StopPolicy.from_config(config.runtime)` → `RuntimeConfig.stop_timeout`，默认 30，须 > 0；`Supervisor(policy=...)` 可覆盖，服务层把自己的 `policy`（默认 None）透传 | policies.py:22-24; `emerge/config.py:125`; supervisor.py:126; service.py:322 |
 | 用在哪 | `_await_exit` 的等待上限；强杀后的错误文字 | supervisor.py:831, 866 |
 | 不在这里的时间值 | 没收到 EXIT 就断开时等退出码的 1 s 是写死的；`wait_idle` 和 ctx 各等待的 timeout 由调用方给 | supervisor.py:620 |
 
@@ -107,7 +107,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | params | `thaw(spec.params)` | 子进程里用 `cls.Params.model_validate` 校验；`Params` 为 None 时忽略 |
 | description | 主 Agent 写的实例说明 | |
 | inputs | 每个声明的输入 → `{source: "node.port" 或 None, closed, start}`，由 `_input_state(from_now=False)` 算，start 总是 None | 之后的变化走 INPUT 消息 |
-| workspace、session_dir、config | 工作区路径；运行所属对话的文件夹 `<工作区>/sessions/<id>/`（取自 `storage.session_dir`，supervisor.py:789-790）；`WorkspaceConfig.model_dump(mode="json")` | 子进程用 workspace 还原 `config.workspace`，用 session_dir 定产物目录和图片根目录 |
+| workspace、session_dir、config | 工作区路径；运行所属对话的文件夹 `<工作区>/sessions/<id>/`（取自 `storage.session_dir`，supervisor.py:790）；`WorkspaceConfig.model_dump(mode="json")` | 子进程用 workspace 还原 `config.workspace`，用 session_dir 定产物目录和图片根目录 |
 | port_buffer | 每路输入在进程内保留的条数 | = `config.runtime.port_buffer` |
 | paused | 以暂停状态启动 | 默认 False |
 
@@ -122,6 +122,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | forced | 被强杀过 | `kill()` 设 True |
 | exit_report | 子进程 EXIT 的内容 | 没发就是 None |
 | exited | `asyncio.Event`：进程已回收、管道已关 | 只在 `reap()` 末尾设 |
+| pid、exitcode（属性） | 进程号、退出码 | 进程对象不存在时为 None；pid 进 starting 记录，exitcode 进"意外退出"的错误文字 |
 | `start(on_message)` | spawn 上下文建双向 Pipe；在线程里 `process.start()`；关掉父进程手里的子端；建 Channel 并启动 | `process.start()` 失败：关父端，异常抛出 |
 | `send(message)` | 交给 Channel 排队 | Channel 不存在或 `exited` 已设 → 静默丢弃 |
 | `control(op)` | 发 `{"kind": "control", "op": op}` | |
@@ -132,7 +133,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 ### 子进程里的执行顺序
 
 1. `node_process_main`：忽略 SIGINT（终端 Ctrl+C 发给整个进程组，退出由主进程经 bus 决定），`asyncio.run(_serve(...))`（process.py:149-154）。
-2. `_serve`：建 Channel（收到的每条交给 `ctx.receive`）→ 建 `RuntimeNodeContext`（校验 config、创建 `artifacts_dir`）→ `_capture_output` 把输出改到 `node.log` → 启动管道线程（process.py:157-162）。
+2. `_serve`：建 Channel（收到的每条交给 `ctx.receive`）→ 建 `RuntimeNodeContext`（校验 config、创建 `artifacts_dir`）→ `_capture_output` 把日志记录、print、warnings 改成经 bus 发的 `node.log` 事件，fd 1/2 改到 `process.log` → 启动管道线程（process.py:161-166）。
 3. `_run`：`load_node_class` → `ctx.bind(cls)`（记下结局与输出端口）→ `cls(Params.model_validate(params))`（process.py:173-176）。
 4. `await node.setup(ctx)`，然后发 READY（process.py:182-183）。
 5. `value = await node.run(ctx)`，`_classify` 归类（process.py:184-188）。
@@ -154,18 +155,18 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | run() 返回 None | failed，error=`run() returned without an outcome` | failed | stopped | process.py:214-215 |
 | run() 返回其他类型 | failed，error=`run() returned <类型>, not an Outcome` | failed | stopped | process.py:216 |
 | run() 抛 `StopRequested`（ctx 阻塞处抛出，或节点自己抛） | stopped，error=None | stopped（error 沿用之前的） | stopped | process.py:189-190; supervisor.py:872-873 |
-| run() 抛其他异常，含 `SystemExit`、`KeyboardInterrupt`、`CancelledError`、没接住的 `InputClosed` / `WaitTimeout` | failed，error=`<类型>: <信息>`；traceback 写 node.log 并经 bus 进主进程日志 | failed | stopped，error 照记 | process.py:191-194 |
+| run() 抛其他异常，含 `SystemExit`、`KeyboardInterrupt`、`CancelledError`、没接住的 `InputClosed` / `WaitTimeout` | failed，error=`<类型>: <信息>`；traceback 作为 ERROR 日志记录进节点日志，也进主进程日志 | failed | stopped，error 照记 | process.py:195-198 |
 | teardown() 抛异常（含 BaseException） | 不改 result，`logger.exception` | 不变 | 不变 | process.py:196-200 |
 | teardown() 卡住 | EXIT 发不出；没有单独超时 | 一直停在原状态，没有任何计时器 | 到 stop_timeout 强杀，stopped | supervisor.py:829-835 |
 | `ctx.aclose()` 抛异常 | 异常逃出 `_run`，没有 EXIT，退出码 1 | failed，`the node process exited unexpectedly (exit code 1)`，原结局丢失（实验 E6，见疑点） | stopped，`... without reporting how` | process.py:201, 163 |
-| 建 ctx 或打开 node.log 失败 | 没有 EXIT，退出码 1（traceback 打到原来的 stderr） | failed，带退出码 | stopped | process.py:159-162 |
+| 建 ctx 或打开 process.log 失败 | 没有 EXIT，退出码 1（traceback 打到原来的 stderr） | failed，带退出码 | stopped | process.py:163-166 |
 | 进程崩溃、被外部杀死，没有 EXIT | — | failed，`the node process exited unexpectedly (exit code N)`（SIGKILL 为 -9） | stopped，`the process ended after the stop request without reporting how` | supervisor.py:867-869 |
 | 停止超时被强杀 | — | — | stopped，`ended by force <stop_timeout> s after the stop request`；teardown 不跑 | supervisor.py:865-866 |
-| 循环节点：`while await ctx.wait_for_run_permission()` 收到停止后返回结局 | finished | — | stopped，结局只写日志 | context.py:358-363 |
-| 循环节点：`iter_input_messages` 因输入关闭正常结束，之后返回结局 | finished | finished | — | context.py:279, 283-284 |
-| 循环节点：等待时输入关闭，`InputClosed` 没接住 | failed | failed | stopped | context.py:213-214 |
-| 循环节点：等待超时，`WaitTimeout` 没接住 | failed | failed | stopped | context.py:416-418 |
-| 循环节点：循环体只有同步工作加 `wait_for_run_permission()` | 收不到 control（见疑点） | — | 到 stop_timeout 强杀，stopped（实验 E7） | context.py:358-361 |
+| 循环节点：`while await ctx.wait_for_run_permission()` 收到停止后返回结局 | finished | — | stopped，结局只写日志 | context.py:361-366 |
+| 循环节点：`iter_input_messages` 因输入关闭正常结束，之后返回结局 | finished | finished | — | context.py:282, 286-287 |
+| 循环节点：等待时输入关闭，`InputClosed` 没接住 | failed | failed | stopped | context.py:216-217 |
+| 循环节点：等待超时，`WaitTimeout` 没接住 | failed | failed | stopped | context.py:419-421 |
+| 循环节点：循环体只有同步工作加 `wait_for_run_permission()` | 收不到 control（见疑点） | — | 到 stop_timeout 强杀，stopped（实验 E7） | context.py:361-364 |
 
 ### `load_node_class`（process.py:226-249）
 
@@ -182,34 +183,35 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| print、C 层直接写 fd 1/2 | `os.dup2` 到实例目录的 `node.log`（追加、行缓冲），`sys.stdout = sys.stderr = 该文件` | process.py:267-275 |
-| logging | 根 logger 清空原 handler，INFO 及以上写 node.log；WARNING 及以上另经 bus 发 LOG | process.py:276-282, 252-264 |
-| LOG 到了主进程 | 记到 logger `emerge.node.<node_id>`，消息前缀 `[instance_id]`，等级不变；陈旧实例的 LOG 也照转 | bus.py:352-356 |
-| 格式化日志记录出错 | 退回 `record.getMessage()` | process.py:260-263 |
+| logging | 根 logger 清空原 handler，只挂 `_BusLogHandler`：INFO 及以上每条记录（带 traceback）作为 `node.log` 事件经 bus 发出，不写文件 | process.py:256-274, 311-314 |
+| print | `sys.stdout` 换成 `_PrintLog`：每打印一行，记成 logger `print` 的一条 INFO | process.py:277-297, 310 |
+| warnings | `logging.captureWarnings(True)`：成为 logger `py.warnings` 的 WARNING | process.py:315 |
+| C 层直接写 fd 1/2、Python 层写 `sys.stderr` | `os.dup2` 到实例目录的 `process.log`（追加、行缓冲），`sys.stderr` 就是这个文件；logging 自己出错也写在这里 | process.py:300-309 |
+| `node.log` 事件到了主进程 | 进 trace，`NodeLog` 写进节点日志，TUI 节点视图显示；WARNING 及以上 `EventLog` 另记一条主进程日志（`node <instance_id>: <logger>: <消息>`） | emerge/runtime/transcript.py；emerge/application.py:69-95 |
+| 格式化日志记录出错 | 按 logging 的惯例交 `handleError`，写到 `process.log` | process.py:263-268 |
 
 ## 消息总线：`bus.py`
 
 `MessageBus` 在主进程里，由 supervisor 在 `start` / `continue_run` 时创建，并通过 `bus.lifecycle = supervisor` 把 READY / EXIT / 断开交回 supervisor。它是唯一的盖章者：给消息分版本号、盖 `content_time`、写库，然后才推送和发事件。`Channel` 是管道两端共用的收发器，主进程和子进程各有一个。
 
-### 消息种类（`Kind`，bus.py:59-79）
+### 消息种类（`Kind`，bus.py:59-78）
 
 | Kind | 方向 | 内容 | 处理 | 位置 |
 |---|---|---|---|---|
 | ready | 节点→bus | — | 交 `on_node_ready`（陈旧实例也交） | bus.py:360-362 |
 | publish | 节点→bus | req, port, text, data, refs | 盖章、分版本、写库、回 reply（盖好章的 Message）、推送、发 `port.published` | bus.py:382-414 |
 | report | 节点→bus | text | 盖章、发 `node.report`；不回复 | bus.py:416-426 |
-| event | 节点→bus | event（`Event.to_dict()`） | 覆盖 run_id、node_id、instance_id、acts_on_environment；`node.custom` 盖章，其余不盖章原样发 | bus.py:428-444 |
+| event | 节点→bus | event（`Event.to_dict()`） | 覆盖 run_id、node_id、instance_id、acts_on_environment；`node.custom` 盖章，其余不盖章原样发。除了节点代码 `emit_event` 和节点里 agent 的事件，运行时自己还发 `node.log`（日志记录）和 `port.received`（输入收到新消息） | bus.py:436-452 |
 | ask | 节点→bus | req, question | 盖章、`add_ask` 入库、记 `_asks`、发 `node.ask`；答案到了才回 reply | bus.py:446-458 |
 | snapshot | 节点→bus | data | `set_node_snapshot` 覆盖写；不盖章、不发事件 | bus.py:460-462 |
 | fetch | 节点→bus | req, port | 按 bus 当前图找这个输入的来源，读库里来源端口现存的消息，回 `{source, messages}`；不盖章 | bus.py:464-480 |
-| log | 节点→bus | level, name, message | 写主进程日志；不做陈旧检查 | bus.py:352-356 |
 | exit | 节点→bus | result, outcome, reason, error, returned | 交 `on_node_exit`（陈旧实例也交） | bus.py:363-365 |
-| control | bus→节点 | op：pause / resume / stop | ctx 改 `_paused` / `_stop_requested`；别的 op 忽略 | context.py:175-182 |
-| port_message | bus→节点 | port, message | 加进这个输入的缓冲 | context.py:169-170 |
-| input | bus→节点 | port, source, closed, start | 换源或关闭 | context.py:171-172 |
-| reply | bus→节点 | req, ok, result, error, stop | 完成对应的请求；stop=True 时节点抛 `StopRequested` | context.py:165-168, 432-437 |
-| main_agent_message | bus→节点 | message（`MainAgentMessage` 的 JSON） | 追加到队列 | context.py:173-174 |
-| disconnected | 读线程自己投递 | — | 主进程：交 `on_node_disconnected`；子进程：ctx 不认，只唤醒等待者（不处理主进程断开，决策记录［阶段 6］其他实现细节） | bus.py:129-131; context.py:183 |
+| control | bus→节点 | op：pause / resume / stop | ctx 改 `_paused` / `_stop_requested`；别的 op 忽略 | context.py:178-185 |
+| port_message | bus→节点 | port, message | 加进这个输入的缓冲；是新的就发 `port.received` | context.py:175-176, 404-409 |
+| input | bus→节点 | port, source, closed, start | 换源或关闭 | context.py:174-175 |
+| reply | bus→节点 | req, ok, result, error, stop | 完成对应的请求；stop=True 时节点抛 `StopRequested` | context.py:168-171, 435-440 |
+| main_agent_message | bus→节点 | message（`MainAgentMessage` 的 JSON） | 追加到队列 | context.py:176-177 |
+| disconnected | 读线程自己投递 | — | 主进程：交 `on_node_disconnected`；子进程：ctx 不认，只唤醒等待者（不处理主进程断开，决策记录［阶段 6］其他实现细节） | bus.py:129-131; context.py:186 |
 
 辅助函数：`reply(req, result, error, stop)`，ok = error is None（bus.py:82-84）；`input_message(port, source, closed, start=None)`（bus.py:87-90）。
 
@@ -225,20 +227,20 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | 读写线程 | daemon 线程；读线程用 `call_soon_threadsafe` 把消息交给事件循环，事件循环从不阻塞在管道上 | bus.py:108-109, 136 |
 | EOF 的前提 | 子端的所有副本都关闭：父进程在 spawn 后立即关自己手里的那份子端 | process.py:112-115 |
 
-### 分发与陈旧实例过滤（bus.py:342-380）
+### 分发与陈旧实例过滤（bus.py:352-389）
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| 入站顺序 | 读线程 → `post` → `_inbox`；一个分发任务按到达顺序逐条 `await _handle` | bus.py:200-202, 342-346 |
-| `_handle` 抛 `Exception` | 记日志 `bus could not handle ...`，继续下一条 | bus.py:347-348 |
-| log | 写日志后返回 | bus.py:352-356 |
-| ready / exit / disconnected | 交 supervisor，陈旧实例也交：旧实例自己的记录还得结束，由 supervisor 保证不影响下游 | bus.py:358-368 |
-| 其余种类，发送方不是当前实例（`graph.is_current`） | 发 `node.stale`（payload `{kind, port}`）；带 req 的（publish / ask / fetch）回 `reply(stop=True, error="this instance has been replaced and is stopping")`，节点里抛 `StopRequested`；report / event / snapshot 直接丢 | bus.py:369-373 |
-| 处理函数抛异常，消息带 req | 回 `reply(error="<类型>: <信息>")`，节点里抛 `NodeError` | bus.py:375-380 |
-| 处理函数抛异常，消息不带 req | 再抛给分发任务，记日志 | bus.py:378-379 |
-| 未知 kind | `_handlers[kind]` 的 KeyError 在 try 之外 → 只记日志；若带 req，节点等不到回复（ctx 不会发未知种类） | bus.py:374 |
-| 陈旧检查只在开始处理时做一次 | publish 过了检查、正在写库时替换生效：这条照常入库、推送、发事件；它的 content_time 早于新实例的 pending 记录 | bus.py:369, 385-414 |
-| 生命周期回调要拿 supervisor 锁 | supervisor 持锁期间（如 `apply_patch` 里 await `on_commit`、`_launch` 起进程），队头若是 ready/exit/disconnected，整个 bus 的入站处理都在后面排队 | bus.py:360-368; supervisor.py:603, 614, 621 |
+| 入站顺序 | 读线程 → `post` → `_inbox`；一个分发任务按到达顺序逐条 `await _handle` | bus.py:200-202, 352-356 |
+| `_handle` 抛 `Exception` | 记日志 `bus could not handle ...`，继续下一条 | bus.py:357-358 |
+| ready / exit / disconnected | 交 supervisor，陈旧实例也交：旧实例自己的记录还得结束，由 supervisor 保证不影响下游 | bus.py:363-373 |
+| 过程事件（event 里不是 `node.custom` 的：`node.log`、`port.received`、`model.*`、`tool.*`、`agent.message`），发送方不是当前实例 | 照常不盖章转发：它们到不了下游，只进这个旧实例自己的 node.log 和 TUI 的节点转录，所以旧实例的日志能写到它结束为止 | bus.py:374-378 |
+| 其余种类，发送方不是当前实例（`graph.is_current`） | 发 `node.stale`（payload `{kind, port}`）；带 req 的（publish / ask / fetch）回 `reply(stop=True, error="this instance has been replaced and is stopping")`，节点里抛 `StopRequested`；report / `node.custom` / snapshot 直接丢 | bus.py:379-383 |
+| 处理函数抛异常，消息带 req | 回 `reply(error="<类型>: <信息>")`，节点里抛 `NodeError` | bus.py:384-389 |
+| 处理函数抛异常，消息不带 req | 再抛给分发任务，记日志 | bus.py:387-388 |
+| 未知 kind | `_handlers[kind]` 的 KeyError 在 try 之外 → 只记日志；若带 req，节点等不到回复（ctx 不会发未知种类） | bus.py:383 |
+| 陈旧检查只在开始处理时做一次 | publish 过了检查、正在写库时替换生效：这条照常入库、推送、发事件；它的 content_time 早于新实例的 pending 记录 | bus.py:374, 391-423 |
+| 生命周期回调要拿 supervisor 锁 | supervisor 持锁期间（如 `apply_patch` 里 await `on_commit`、`_launch` 起进程），队头若是 ready/exit/disconnected，整个 bus 的入站处理都在后面排队 | bus.py:365-373; supervisor.py:603, 614, 621 |
 
 ### 盖章：`content_time`
 
@@ -248,7 +250,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | 锁 | bus 的 `_timeline`（`asyncio.Lock`）：取号 → 写记录（第二个事务）→ 回复、推送 → 发事件，都在锁内；所以编号按拿到锁的顺序递增，回调收到事件的顺序与编号一致 | bus.py:171 |
 | 为什么是两个事务 | 阶段 5 的 Storage 没有"取号并写入"的合并接口；停在两步之间只会空出一个编号，10-28 用户同意不合并（决策记录［阶段 6］盖章与写存储的事务） | |
 | 盖章的 | 当前实例的 `node.state`、`port.published`、`node.report`、`node.custom`、`node.ask`、`node.answer`、`node.main_agent_message` | |
-| 不盖章的 | 陈旧实例的状态记录与 `node.stale`、非 custom 的节点事件（`model.*`、`tool.*`、`agent.message`）、snapshot、fetch、log | bus.py:246-249, 438-441 |
+| 不盖章的 | 陈旧实例的状态记录与 `node.stale`、非 custom 的节点事件（`model.*`、`tool.*`、`agent.message`、`node.log`、`port.received`）、snapshot、fetch | bus.py:245-257, 446-449 |
 | 处理途中出错（如 Message 校验失败） | 号已取，空出一个编号；节点收到 `NodeError` | bus.py:386-398 |
 | 谁会调用 | 节点来的消息走分发任务；supervisor 的状态记录（`record_state`）、主 Agent 的消息与回答由主进程直接调用，同样拿 `_timeline` | bus.py:233-319 |
 | 会话重开 | 计数器在库里接着编；端口版本号由 `start()` 从 `latest_port_messages` 接着编 | bus.py:180-184 |
@@ -259,12 +261,12 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 |---|---|---|
 | 版本号 | 按逻辑端口 `(node_id, port)` 递增；替换后接着编，订阅方的游标仍然有效 | bus.py:172-174, 387, 400 |
 | Message 字段 | bus 填 source_node、source_instance、source_port、version、timestamp、content_time；节点只给 text、data、refs | bus.py:388-398 |
-| 写库 | `put_port_message`：库里每个端口只留最近 `port_buffer` 条 | bus.py:399; `emerge/storage/base.py:367-372` |
+| 写库 | `put_port_message`：库里每个端口只留最近 `port_buffer` 条 | bus.py:399; `emerge/storage/base.py:366-370` |
 | 先后顺序 | 写库 → 更新版本 → 回 reply（节点的 `await publish` 在这里返回）→ 推送 → 发 `port.published` | bus.py:399-414 |
 | 推送给谁 | 当前图里订阅这个端口的每个输入，目标节点**当前实例**的已 attach 进程；还没进程的不推，它第一次读时从库里补齐 | bus.py:403-406, 220-222 |
 | 被替换节点的旧进程 | 收不到推送（`current_process` 只认当前实例） | bus.py:220-222 |
 | fetch | 按 bus 当前图 `source_of(node, port)`：没有来源 → `{source: None, messages: []}`；有来源 → 来源端口在库里现存的全部消息，版本升序 | bus.py:464-480 |
-| 两处缓冲上限 | 库的上限是打开 storage 时给的值，进程内是 `config.runtime.port_buffer`；supervisor 要求两者相同，代码不核对 | supervisor.py:107-108; context.py:80-82 |
+| 两处缓冲上限 | 库的上限是打开 storage 时给的值，进程内是 `config.runtime.port_buffer`；supervisor 要求两者相同，代码不核对 | supervisor.py:107-108; context.py:83-85 |
 
 ### 主 Agent 消息与提问
 
@@ -280,7 +282,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | answer_ask，提问不在等（已答、已作废、不存在） | `RuntimeControlError("ask ... is not waiting for an answer")`；服务层先用 `has_ask` 找运行 | bus.py:305-306; service.py:253 |
 | 被替换、还在停的旧实例的提问 | 结束前仍可回答（不看是否当前实例），答案送回旧进程 | bus.py:301-319 |
 | 实例结束（会话关闭除外） | `void_asks`：删掉 `_asks` 里这个实例的提问，逐条 `void_ask` 入库；不持锁（并发问题见疑点） | bus.py:321-326; supervisor.py:846 |
-| 停止请求之后节点仍调 `ask_main_agent` | ask 照发：入库、发 `node.ask`；节点随即抛 `StopRequested`，结束时作废（实验 E3） | context.py:339-340 |
+| 停止请求之后节点仍调 `ask_main_agent` | ask 照发：入库、发 `node.ask`；节点随即抛 `StopRequested`，结束时作废（实验 E3） | context.py:342-343 |
 
 ### 引用（Ref）出处核对
 
@@ -288,10 +290,10 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| refs 里有不是 `Ref` 的对象 | `NodeError` | context.py:302-304 |
-| producer 是本节点，producer_instance 是本实例，port 是本节点的某个输出端口 | 放行；不要求等于这次发布的端口 | context.py:305-307 |
-| producer 是本节点，但实例不是本实例（例如替换前旧实例产出的引用），或端口不是输出端口 | `NodeError` | context.py:307-311 |
-| producer 是别的节点 | 原样放行 | context.py:305-306 |
+| refs 里有不是 `Ref` 的对象 | `NodeError` | context.py:305-307 |
+| producer 是本节点，producer_instance 是本实例，port 是本节点的某个输出端口 | 放行；不要求等于这次发布的端口 | context.py:308-310 |
+| producer 是本节点，但实例不是本实例（例如替换前旧实例产出的引用），或端口不是输出端口 | `NodeError` | context.py:310-314 |
+| producer 是别的节点 | 原样放行 | context.py:310 |
 | key 为 `.`、`..` 或含 `/`、`\` | 构造 `Ref` 时就被拒绝 | `emerge/graph/ports.py:90-96` |
 
 ### 输入关闭（`InputClosed` 的来源）
@@ -310,21 +312,21 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | 换线到已结束的来源 | 关闭 | `_input_state` 的 closed = 来源当前记录已终止 | supervisor.py:659 |
 | 换线到本次提交刚加的来源 | 不关闭 | 它还没有记录，按开着处理 | supervisor.py:655-656 |
 | 只断开（来源节点还在） | 不关闭，source=None | 移出 `_orphaned`；之后的等待一直等，直到超时、停止或再接上 | supervisor.py:680-681, 653-654 |
-| 运行结束（`shutdown(closing=False)`） | 没有单独的"运行结束"标记 | 所有进程先收到 stop；被停的来源结束时照常发关闭，但订阅方已被要求停止，阻塞处先抛 `StopRequested` | supervisor.py:428-430; context.py:411-412 |
+| 运行结束（`shutdown(closing=False)`） | 没有单独的"运行结束"标记 | 所有进程先收到 stop；被停的来源结束时照常发关闭，但订阅方已被要求停止，阻塞处先抛 `StopRequested` | supervisor.py:428-430; context.py:414-415 |
 | 会话关闭（`shutdown(closing=True)`） | 不关闭 | `_finish` 直接返回 | supervisor.py:839-840 |
 | 节点启动时来源已结束 | 启动参数 closed=True | | supervisor.py:788, 659 |
 | 节点启动时输入在 `_orphaned` 里（来源曾被删） | 启动参数 closed=True、source=None；节点被替换后新实例也一样 | | supervisor.py:654 |
-| 关闭后再打开 | 不会 | 节点不重启；同一来源的 INPUT 只会带 closed=True | context.py:94 |
+| 关闭后再打开 | 不会 | 节点不重启；同一来源的 INPUT 只会带 closed=True | context.py:97 |
 
 关闭在 ctx 里的表现：
 
 | 调用 | 输入关闭后 | 位置 |
 |---|---|---|
-| `get_latest_input_message` | 照常返回缓冲里最新一条；来源被删时缓冲已清空 → None | context.py:187-188, 90 |
-| `wait_for_input_message` | 没有可交的消息 → `InputClosed` | context.py:213-214 |
-| `wait_for_input_messages`（无 match） | 某一路已关闭且没有比游标新的 → `InputClosed`（报第一个这样的端口） | context.py:246-248 |
-| `wait_for_input_messages`（有 match） | 已关闭各路的取值交集为空 → `InputClosed`；开着的路不参与判断 | context.py:264-267 |
-| `iter_input_messages` | 交完剩余消息后正常结束，不抛异常 | context.py:279, 283-284 |
+| `get_latest_input_message` | 照常返回缓冲里最新一条；来源被删时缓冲已清空 → None | context.py:190-191, 93 |
+| `wait_for_input_message` | 没有可交的消息 → `InputClosed` | context.py:216-217 |
+| `wait_for_input_messages`（无 match） | 某一路已关闭且没有比游标新的 → `InputClosed`（报第一个这样的端口） | context.py:249-251 |
+| `wait_for_input_messages`（有 match） | 已关闭各路的取值交集为空 → `InputClosed`；开着的路不参与判断 | context.py:267-270 |
+| `iter_input_messages` | 交完剩余消息后正常结束，不抛异常 | context.py:282, 286-287 |
 
 ### 换线（rewire）后从哪读
 
@@ -334,38 +336,38 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 |---|---|---|
 | 节点启动 | 每个输入 start=None：从来源现存最早一条读起，后加的节点能读到已发布的消息 | supervisor.py:788, 660 |
 | 运行中换线（apply_patch 里订阅的增、删、改，单项 `rewire`） | INPUT 带 start = 新来源输出端口当时的最新版本（没发过为 0）；版本号是每个端口各自编的，旧游标的数字不能沿用 | supervisor.py:536, 684, 660 |
-| 节点收到不同 source 的 INPUT | 换 source 和 start、清空缓冲、`synced` = (source is None)、游标清空、generation + 1 | context.py:84-93 |
-| 节点收到同一 source 的 INPUT | 只更新 closed，start 不变 | context.py:85, 94 |
-| 正在进行的 `wait_for_input_message` | 发现 generation 变了：`newer_than` 作废、`where` 的已看记录清空，落到 start 之后 | context.py:202-203 |
-| 正在进行的 `iter_input_messages` | 游标已被清空，从 start 之后接着交 | context.py:92, 276 |
-| 正在进行的 `wait_for_input_messages` | 只有这一路的游标和 match 缓存清空 | context.py:237-241 |
-| fetch 在途时换线 | 回复的 source 与发出时、与当前都相同才收下，否则丢弃重发 | context.py:388-395 |
+| 节点收到不同 source 的 INPUT | 换 source 和 start、清空缓冲、`synced` = (source is None)、游标清空、generation + 1 | context.py:87-96 |
+| 节点收到同一 source 的 INPUT | 只更新 closed，start 不变 | context.py:88, 97 |
+| 正在进行的 `wait_for_input_message` | 发现 generation 变了：`newer_than` 作废、`where` 的已看记录清空，落到 start 之后 | context.py:205-206 |
+| 正在进行的 `iter_input_messages` | 游标已被清空，从 start 之后接着交 | context.py:95, 279 |
+| 正在进行的 `wait_for_input_messages` | 只有这一路的游标和 match 缓存清空 | context.py:240-244 |
+| fetch 在途时换线 | 回复的 source 与发出时、与当前都相同才收下，否则丢弃重发 | context.py:391-398 |
 | INPUT 与推送的先后 | supervisor 切图后、任何 await 之前就发 INPUT，按新图推送的消息一定排在 INPUT 后面 | supervisor.py:459-462, 530-536 |
-| 换线后的 `get_latest_input_message` | 返回新来源最新一条（版本可能 ≤ start） | context.py:100-101 |
+| 换线后的 `get_latest_input_message` | 返回新来源最新一条（版本可能 ≤ start） | context.py:103-104 |
 
 ## 节点进程内的 ctx：`context.py`
 
-`RuntimeNodeContext` 是节点 `setup/run/teardown` 收到的 `ctx`，由 `process._serve` 创建。每个调用都变成发给 bus 的一条消息，或在本地缓冲上等待；所有等待都在子进程的事件循环上，任何消息到达都唤醒全部等待者，各自重查条件。
+`RuntimeNodeContext`（context.py:124-152）是节点 `setup/run/teardown` 收到的 `ctx`，实现 `emerge/graph/node.py:55-204` 的 `NodeContext` 协议，由 `process._serve` 创建。每个调用都变成发给 bus 的一条消息，或在本地缓冲上等待；所有等待都在子进程的事件循环上，任何消息到达都唤醒全部等待者，各自重查条件。
 
 ### 内部状态
 
 | 字段 | 含义 | 约束/默认 |
 |---|---|---|
-| `_inputs[port]`（`_Input`） | 每个声明的输入：source、closed、start、messages（版本 → Message）、synced、generation、cursor | 来自 `NodeLaunch.inputs`（context.py:140-142） |
+| `_inputs[port]`（`_Input`） | 每个声明的输入：source、closed、start、messages（版本 → Message）、synced、generation、cursor | 来自 `NodeLaunch.inputs`（context.py:143-145） |
 | `_Input.synced` | 来源端口在库里现存的消息已补进来 | 初值 = (source is None) |
 | `_Input.cursor` | `iter_input_messages` 已交出的最后一个版本；按输入保存，多个迭代器共用 | None 表示从最早现存 |
-| `_Input.add` | 来源不符（`"node.port"` ≠ source）直接丢；超过 port_buffer 删最旧的 | context.py:76-82 |
-| `_Input.after(v)` | 下限 = v 与 start 中较大的（一个为 None 就取另一个）；返回大于下限的版本，升序 | context.py:96-98 |
+| `_Input.add` | 来源不符（`"node.port"` ≠ source）直接丢；超过 port_buffer 删最旧的 | context.py:79-85 |
+| `_Input.after(v)` | 下限 = v 与 start 中较大的（一个为 None 就取另一个）；返回大于下限的版本，升序 | context.py:99-101 |
 | `_main_agent_messages` | deque，按到达顺序 | |
-| `_paused`、`_stop_requested` | 由 control 消息改；`_paused` 初值 = `launch.paused` | context.py:144-145 |
-| `_requests` | req 号 → future | context.py:147-148 |
-| `_signal` | 唤醒全部等待者 | context.py:37-55 |
-| `emitter` | `_BusEmitter`，给模型客户端、agent 循环用；不在 `NodeContext` 协议里 | context.py:104-118 |
-| `session_dir` | 所属对话的文件夹，来自 `launch.session_dir`；产物目录、引用目录、模型客户端的图片根目录都从它算 | context.py:128 |
-| `artifacts_dir` | 构造时就创建 `<对话文件夹>/runs/<run>/nodes/<node>/<instance>/` | context.py:132 |
-| `outcomes` | `bind(cls)` 之后才有值，之前是 () | context.py:151-154 |
+| `_paused`、`_stop_requested` | 由 control 消息改；`_paused` 初值 = `launch.paused` | context.py:147-148 |
+| `_requests` | req 号 → future | context.py:150-151 |
+| `_signal` | 唤醒全部等待者 | context.py:40-58 |
+| `emitter` | `_BusEmitter`，给模型客户端、agent 循环用；`NodeContext` 协议里有它，robot_agent 的 agent 循环就用它发事件 | context.py:107-121 |
+| `session_dir` | 所属对话的文件夹，来自 `launch.session_dir`；产物目录、引用目录、模型客户端的图片根目录都从它算 | context.py:131 |
+| `artifacts_dir` | 构造时就创建 `<对话文件夹>/runs/<run>/nodes/<node>/<instance>/` | context.py:135 |
+| `outcomes` | `bind(cls)` 之后才有值，之前是 () | context.py:137, 154-157 |
 
-### 收到 bus 消息（`receive`，context.py:162-183）
+### 收到 bus 消息（`receive`，context.py:165-186）
 
 | 消息 | 处理 |
 |---|---|
@@ -377,7 +379,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | disconnected 或其他 | 不处理 |
 | 每条消息之后 | `_signal.notify()` 唤醒所有等待者 |
 
-### 等待的通用规则（`_wait`，context.py:398-419）
+### 等待的通用规则（`_wait`，context.py:401-422）
 
 每一轮按顺序：
 
@@ -391,7 +393,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 |---|---|
 | 没给 timeout | 一直等，直到条件满足、停止或输入关闭 |
 | 消息在"查条件"和"开始等"之间到达 | 不会漏：两步之间没有 await，回调只能在开始等之后运行 |
-| 节点自己用 `asyncio.wait_for` 取消了等待 | finally 移除等待者（context.py:54-55） |
+| 节点自己用 `asyncio.wait_for` 取消了等待 | finally 移除等待者（context.py:57-58） |
 | fetch 回复 stop=True（实例已被替换） | `StopRequested` |
 | fetch 回复错误 | `NodeError` |
 | bus 一直不回复 fetch | 一直等；停止也打断不了这次 fetch，回复到了才轮到第 2 步 |
@@ -413,12 +415,12 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | `take_main_agent_messages()` | 取走队列里全部，返回元组 | 空就是 () | 照常 |
 | `wait_for_main_agent_message(timeout)` | 取下一条；与 take 共用队列，每条只交一次 | `WaitTimeout` | 抛 `StopRequested`（队列里有消息也一样） |
 | `set_status_snapshot(data)` | 发 snapshot，库里覆盖写 | 不可序列化 → `NodeError` | 照常 |
-| `ref_dir(ref)` | 算出 `runs/<run>/nodes/<producer>/<producer_instance>/<port>/<key>/` | 只算路径，不创建目录（`emerge/storage/artifacts.py:85-90`） | — |
+| `ref_dir(ref)` | 算出 `runs/<run>/nodes/<producer>/<producer_instance>/<port>/<key>/` | 只算路径，不创建目录（`emerge/storage/artifacts.py:84-90`） | — |
 | `wait_for_run_permission()` | 没暂停：立即返回 True，不让出事件循环；暂停中：在 `_signal` 上等 | 不抛异常 | 返回 False |
 | `get_model_client()` | 第一次调用时用 `ctx.emitter` 建客户端（延迟导入 provider SDK） | | |
 | `aclose()` | 关模型客户端；由 process 在 teardown 之后调用 | 抛错的后果见疑点 | |
 
-### 条件等待：`wait_for_input_message`（context.py:190-217）
+### 条件等待：`wait_for_input_message`（context.py:193-220）
 
 | 情况 | 处理 |
 |---|---|
@@ -429,7 +431,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | 没有满足的，输入已关闭 | `InputClosed` |
 | 等待中换线 | 见"换线后从哪读" |
 
-### 多输入汇合：`wait_for_input_messages`（context.py:219-270）
+### 多输入汇合：`wait_for_input_messages`（context.py:222-273）
 
 | 情况 | 处理 |
 |---|---|
@@ -442,7 +444,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | 没有共同取值，已关闭各路的取值交集为空 | `InputClosed` |
 | 没有共同取值，其余情况 | 继续等：开着的路以后什么值都可能来 |
 
-### `iter_input_messages`（context.py:272-287）
+### `iter_input_messages`（context.py:275-290）
 
 | 情况 | 处理 |
 |---|---|
@@ -457,10 +459,10 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 
 | 阻塞位置 | 收到 control stop 之后 | 位置 |
 |---|---|---|
-| `wait_for_input_message(s)`、`iter_input_messages`、`wait_for_main_agent_message`、`ask_main_agent` | 被唤醒，下一轮第 2 步抛 `StopRequested` | context.py:411-412 |
-| 正在等 fetch 回复（首次读、换线后） | 回复到了才抛；陈旧实例的 fetch 回 stop=True，直接抛 | context.py:390, 435-436 |
-| `wait_for_run_permission`（暂停中） | 返回 False | context.py:358-363 |
-| `publish_output_message` 在等回复 | 不被打断，照常完成 | context.py:312-321 |
+| `wait_for_input_message(s)`、`iter_input_messages`、`wait_for_main_agent_message`、`ask_main_agent` | 被唤醒，下一轮第 2 步抛 `StopRequested` | context.py:414-415 |
+| 正在等 fetch 回复（首次读、换线后） | 回复到了才抛；陈旧实例的 fetch 回 stop=True，直接抛 | context.py:393, 438-439 |
+| `wait_for_run_permission`（暂停中） | 返回 False | context.py:361-366 |
+| `publish_output_message` 在等回复 | 不被打断，照常完成 | context.py:315-324 |
 | 节点自己的 `asyncio.sleep`、外部 I/O | 不被打断；下次调用 ctx 的阻塞方法或 `wait_for_run_permission` 才生效；否则到 stop_timeout 被强杀 | |
 | 节点在事件循环里做同步工作 | `receive` 根本没机会运行，标志不会被设，到 stop_timeout 被强杀（实验 E7） | |
 
@@ -570,9 +572,9 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | `resume(node)` | pending / stopping / 终止 | `RuntimeControlError("... only a paused node can be resumed")` | supervisor.py:354-355 |
 | `pause_all()` | — | `_run_paused=True`；starting / running 的逐个 `_pause`，其余跳过；之后启动的节点都以暂停状态启动 | supervisor.py:360-366 |
 | `resume_all()` | — | `_run_paused=False`；清空 `_start_paused`；paused 的（含单独暂停的）→ `_resume`；`_launch_paused` 里的 → 放行；其余跳过 | supervisor.py:368-376 |
-| 以暂停状态启动 | `_run_paused`，或实例在 `_start_paused` | `NodeLaunch.paused=True`，实例记入 `_launch_paused`；ctx 的 `_paused` 初值为 True，setup 照常做，`wait_for_run_permission` 第一次就停住 | supervisor.py:776-777, 793, 804-805; context.py:144 |
+| 以暂停状态启动 | `_run_paused`，或实例在 `_start_paused` | `NodeLaunch.paused=True`，实例记入 `_launch_paused`；ctx 的 `_paused` 初值为 True，setup 照常做，`wait_for_run_permission` 第一次就停住 | supervisor.py:776-777, 793, 804-805; context.py:147 |
 | 谁进 `_start_paused` | 被替换时旧实例 paused（或以暂停启动、还没 ready）；continue_run 时关闭前是 paused | | supervisor.py:697-698, 305-306 |
-| 运行暂停写库 | — | 不在这里：服务层 `RunHandle.set_paused` 写 `runs.paused` | service.py:232-233 |
+| 运行暂停写库 | — | 不在这里：服务层 `RunHandle.set_paused` 写 `runs.paused` | service.py:233; run.py:110-114 |
 
 ### 发消息、回答提问、查询
 
@@ -709,18 +711,20 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | 事件 | 时机 | 盖章 | payload | 位置 |
 |---|---|---|---|---|
 | `node.state` | 当前实例登记或状态变化 | 是 | state, previous, outcome, reason, error, pid | bus.py:250-267 |
-| `node.stale` | 陈旧实例的状态变化；陈旧实例发来的非生命周期消息 | 否 | `{kind: "state", state}` 或 `{kind: 原种类, port}` | bus.py:246-249, 328-338, 370 |
-| `port.published` | publish 写库并推送之后 | 是 | port, version, text, data, refs | bus.py:407-414 |
+| `node.stale` | 陈旧实例的状态变化；陈旧实例发来的非生命周期消息 | 否 | `{kind: "state", state, outcome, reason, error}` 或 `{kind: 原种类, port}` | bus.py:245-257, 336-346 |
+| `port.published` | publish 写库并推送之后 | 是 | port, version, text, data, refs，`to`（此刻读这个输出的各输入，`节点.端口`） | bus.py:406-422 |
+| `port.received` | 节点进程里一条消息新进了某个输入（推送或补读，同一版本只发一次） | 否 | port（输入名）, source（`节点.端口`）, version, text, data, refs | context.py:404-409 |
+| `node.log` | 节点进程的每条日志记录（logging、print、warnings，INFO 及以上） | 否 | level, logger, message（带 traceback）；timestamp 是记录产生的时刻 | process.py:256-274 |
 | `node.report` | report | 是 | text | bus.py:416-426 |
 | `node.custom` | `emit_event(dict)` 或 `emit_event(Event(node.custom))` | 是 | 节点给的 payload | bus.py:442-444 |
-| `model.*`、`tool.*`、`agent.message` | 节点里的模型客户端、agent 循环经 `ctx.emitter` 发出 | 否 | 节点给的 | bus.py:438-441 |
+| `model.*`、`tool.*`、`agent.message` | 节点里的模型客户端、agent 循环经 `ctx.emitter` 发出 | 否 | 节点给的 | bus.py:446-449 |
 | `node.ask` | 提问入库之后 | 是 | ask_id, question | bus.py:451-458 |
 | `node.answer` | 回答入库之后 | 是 | ask_id, answer | bus.py:310-317 |
 | `node.main_agent_message` | deliver | 是 | seq, timestamp, content_time, text, data, refs | bus.py:292 |
 
 ## 疑点（待核实）
 
-实验脚本在 `/data/yuqingchi/tmp/emerge-code-walkthrough/scratch/runtime/`：`exp_core.py`（E1–E4）、`exp_fork.py`（E5）、`exp_more.py`（E6–E7）、`exp_void_race.py`（E8，假存储，不起进程）。下面的 `HANDOFF.md` 指计划目录里的 `/data/yuqingchi/Code/EMERGE-Policy-2.0-Plan/HANDOFF.md`。
+实验脚本在仓库的 `docs/emerge-code-walkthrough/scratch/runtime/`：`exp_core.py`（E1–E4）、`exp_fork.py`（E5）、`exp_more.py`（E6–E7）、`exp_void_race.py`（E8，假存储，不起进程）。下面的 `HANDOFF.md` 指计划目录里的 `/data/yuqingchi/Code/EMERGE-Policy-2.0-Plan/HANDOFF.md`。
 
 1. **结束运行时，pending 节点会被记成 skipped，与决策记录不符。** HANDOFF.md:447 写 `shutdown(closing=False)` 时"pending 的节点保持 pending"；代码里 `_advance` 只在启动那一轮判断 `_shutting_down`（supervisor.py:759），标 skipped 的一轮照常执行（supervisor.py:754-758）。被停的节点没有结局，等它的 pending 节点随之变成 NEVER。E1：a 运行中、b `after=[a]`，`shutdown()` 后库里 a=stopped、b=skipped，并发了 `node.state`。
 
@@ -728,15 +732,15 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 
 3. **`void_asks` 与 `answer_ask` 并发会抛 KeyError，节点结束的后续处理被跳过。** `void_asks` 不持锁，遍历快照，每条之间 await 存储（bus.py:323-326）；这期间 `answer_ask` 可以 pop 同一实例的另一条提问（bus.py:303-304），轮到它时 `del self._asks[ask_id]` 抛 KeyError。E8 用假存储复现了 `KeyError('a2')`。在 `_finish` 里这会跳过 `_on_current_ended`（supervisor.py:846-848）：它喂的输入不关闭，这次也不推进启动边；随后的 disconnected 看到记录已终止，直接返回（supervisor.py:842-843）。端到端后果是按代码推断的，没有用真实进程复现。
 
-4. **只做同步工作、靠 `wait_for_run_permission()` 检查的循环，收不到暂停和停止。** 没暂停时 `wait_for_run_permission()` 不让出事件循环就返回 True（context.py:359-361）；control 消息要等事件循环运行 `receive` 才会设标志（bus.py:136; context.py:175-183）。E7：`while await ctx.wait_for_run_permission(): time.sleep(0.05)`，stop 后 3 s 被强杀，teardown 没跑。policies.py:16-19 的注释和 HANDOFF.md:442 都说"到达 `wait_for_run_permission()` 就能停"。同理，这种循环里 `take_main_agent_messages()` 也拿不到新消息。
+4. **只做同步工作、靠 `wait_for_run_permission()` 检查的循环，收不到暂停和停止。** 没暂停时 `wait_for_run_permission()` 不让出事件循环就返回 True（context.py:362-364）；control 消息要等事件循环运行 `receive` 才会设标志（bus.py:136; context.py:178-186）。E7：`while await ctx.wait_for_run_permission(): time.sleep(0.05)`，stop 后 3 s 被强杀，teardown 没跑。policies.py:16-19 的注释和 HANDOFF.md:442 都说"到达 `wait_for_run_permission()` 就能停"。同理，这种循环里 `take_main_agent_messages()` 也拿不到新消息。
 
-5. **节点进程 fork 出的子进程拿着管道副本时，`exited` 要等它退出，强杀后的这次等待没有上限。** EOF 要等子端的所有副本都关闭（process.py:112-115 的注释），`exited` 只在收到 disconnected 之后的 `_reap` 里设（supervisor.py:617-624; process.py:138-143）；`_await_exit` 强杀后的 `await process.exited.wait()` 不带超时（supervisor.py:834-835），而 `kill()` 只杀节点进程本身。E5：节点用 fork 起一个睡 6 s 的子进程后返回，记录立即是 finished，空闲却晚了 6 s。stop、shutdown、替换后新实例的启动都会被这样拖住（Linux 上 Python 3.12 的 multiprocessing 默认就是 fork）。
+5. **节点进程 fork 出的子进程拿着管道副本时，`exited` 要等它退出，强杀后的这次等待没有上限。** EOF 要等子端的所有副本都关闭（process.py:112-115 的注释），`exited` 只在收到 disconnected 之后的 `_reap` 里设（supervisor.py:617-624; process.py:138-143）；`_await_exit` 强杀后的 `await process.exited.wait()` 不带超时（supervisor.py:834-835），而 `kill()` 只杀节点进程本身。E5：节点用 fork 起一个睡 6 s 的子进程后返回，记录立即是 finished，空闲却晚了 6 s。stop、shutdown、替换后新实例的启动都会被这样拖住（本项目环境 Python 3.11 在 Linux 上的 multiprocessing 默认就是 fork）。
 
 6. **`ctx.aclose()` 抛错会丢掉结束报告。** 它在内层 try 之外（process.py:195-201），异常逃出 `_run`，EXIT 不发（process.py:163-164），主进程按"没报告就退出"记 failed（supervisor.py:868-869）。E6：run() 返回已声明的结局，记录却是 failed `the node process exited unexpectedly (exit code 1)`。
 
-7. **经 `ctx.emitter` 能发任何类型的事件，包括 `node.state`。** 类型核对只在 `emit_event` 里（context.py:327-331）；`_BusEmitter.emit_nowait` 不核对（context.py:113-114），bus 对非 custom 类型原样转发（bus.py:438-441）。E4：节点发出的 `node.state`（payload 由节点定、content_time=None）到了主进程回调。HANDOFF.md:467 只约束了 `emit_event`。
+7. **经 `ctx.emitter` 能发任何类型的事件，包括 `node.state`。** 类型核对只在 `emit_event` 里（context.py:330-334）；`_BusEmitter.emit_nowait` 不核对（context.py:116-117），bus 对非 custom 类型原样转发（bus.py:438-441）。E4：节点发出的 `node.state`（payload 由节点定、content_time=None）到了主进程回调。HANDOFF.md:467 只约束了 `emit_event`。
 
-8. **停止请求之后调用 `ask_main_agent()` 仍会产生一条提问。** 先 `_submit` 发出 ask，进 `_wait` 才检查停止（context.py:339-340）。E3：主 Agent 收到 `node.ask`，随后库里这条变为 void。
+8. **停止请求之后调用 `ask_main_agent()` 仍会产生一条提问。** 先 `_submit` 发出 ask，进 `_wait` 才检查停止（context.py:342-343）。E3：主 Agent 收到 `node.ask`，随后库里这条变为 void。
 
 9. **排队的主 Agent 消息先发事件、后写库。** `deliver_main_agent_message` 在 `queue_node_message` 之前就 `_emit`（bus.py:292, 295-296），与 HANDOFF.md:426"写完才推送和发事件"不一致；写库失败时主 Agent 已看到这条消息，seq 也已占用（bus.py:290）。
 

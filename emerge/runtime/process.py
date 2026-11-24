@@ -5,6 +5,10 @@ a JSON-ready `NodeLaunch`, imports the node class again from the registry's loca
 the bus over one pipe. It runs setup, run and teardown, reports how run() ended, and exits. How that
 report becomes a lifecycle state is the supervisor's decision, because only the main process knows
 whether a stop had been requested.
+
+What the node logs, prints and warns goes to the bus as `node.log` events, from which the main process
+writes the node's log (runtime/transcript.py); what the process writes to stdout and stderr around
+Python's streams (native libraries, the interpreter when it crashes) goes to its process.log.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib
+import io
 import logging
 import multiprocessing
 import os
@@ -24,16 +29,15 @@ from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any
 
+from emerge.events import Event, EventType
 from emerge.exceptions import NodeError, StopRequested
 from emerge.graph.node import Node, Outcome
 from emerge.graph.registry import NodeRegistry
 from emerge.runtime.bus import Channel, Kind
 from emerge.runtime.context import RuntimeNodeContext
+from emerge.storage.artifacts import process_output_file
 
 logger = logging.getLogger(__name__)
-
-# Inside the instance's artifacts directory: its prints, its log records, and its tracebacks.
-LOG_FILE = "node.log"
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +162,7 @@ async def _serve(conn: Connection, launch: NodeLaunch) -> None:
     loop = asyncio.get_running_loop()
     channel = Channel(conn, loop, lambda message: ctx.receive(message), name=launch.instance_id)
     ctx = RuntimeNodeContext(launch, channel.send)
-    _capture_output(ctx.artifacts_dir / LOG_FILE, channel)
+    _capture_output(process_output_file(ctx.session_dir, ctx.run_id, ctx.node_id, ctx.instance_id), channel.send)
     channel.start()
     report = await _run(launch, ctx, channel.send)
     channel.send({"kind": Kind.EXIT, **report})
@@ -189,7 +193,7 @@ async def _run(launch: NodeLaunch, ctx: RuntimeNodeContext, send: Callable[[dict
     except StopRequested:
         result = "stopped"
     except BaseException as e:
-        # Logged with its traceback: into node.log, and through the bus into the main process's log.
+        # Logged with its traceback, which the state change does not carry: the node's log keeps it.
         error = f"{type(e).__name__}: {e}"
         logger.exception("%s raised", launch.instance_id)
     finally:
@@ -250,33 +254,62 @@ def load_node_class(node_type: str, locator: dict[str, Any]) -> type[Node]:
 
 
 class _BusLogHandler(logging.Handler):
-    """Warnings and errors also reach the main process's logging, tagged with the instance."""
+    """Sends every log record to the bus as a `node.log` event, its message with the traceback it carries."""
 
-    def __init__(self, channel: Channel) -> None:
-        super().__init__(logging.WARNING)
-        self._channel = channel
+    def __init__(self, send: Callable[[dict[str, Any]], None]) -> None:
+        super().__init__()
+        self._send = send
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             message = self.format(record)
-        except Exception:
-            message = record.getMessage()
-        self._channel.send({"kind": Kind.LOG, "level": record.levelno, "name": record.name, "message": message})
+        except Exception:  # as logging's own handlers do: a record that cannot be formatted must not break the node
+            self.handleError(record)
+            return
+        event = Event(
+            type=EventType.NODE_LOG,
+            timestamp=record.created,
+            payload={"level": record.levelname, "logger": record.name, "message": message},
+        )
+        self._send({"kind": Kind.EVENT, "event": event.to_dict()})
 
 
-def _capture_output(path: Path, channel: Channel) -> None:
-    """Send the node's prints, log records and tracebacks to its log file instead of the terminal."""
+class _PrintLog(io.TextIOBase):
+    """The node process's `sys.stdout`: every line printed becomes a log record of the logger `print`."""
+
+    def __init__(self) -> None:
+        self._logger = logging.getLogger("print")
+        # What was printed after the last line break.
+        self._rest = ""
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        *lines, self._rest = (self._rest + text).split("\n")
+        for line in lines:
+            self._logger.info(line)
+        return len(text)
+
+    def flush(self) -> None:
+        if self._rest:
+            self._logger.info(self._rest)
+            self._rest = ""
+
+
+def _capture_output(path: Path, send: Callable[[dict[str, Any]], None]) -> None:
+    """Send the node's log records, prints and warnings to the bus, and what gets past them to `path`."""
     stream = path.open("a", encoding="utf-8", buffering=1)
     sys.stdout.flush()
     sys.stderr.flush()
-    # The descriptors too: native libraries and the interpreter itself write to them directly.
+    # The descriptors: native libraries and the interpreter itself write to them directly.
     os.dup2(stream.fileno(), 1)
     os.dup2(stream.fileno(), 2)
-    sys.stdout = sys.stderr = stream
-    handler = logging.StreamHandler(stream)
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    # stderr stays a plain file: logging reports its own failures there.
+    sys.stderr = stream
+    sys.stdout = _PrintLog()
     root = logging.getLogger()
     root.handlers.clear()
-    root.addHandler(handler)
-    root.addHandler(_BusLogHandler(channel))
+    root.addHandler(_BusLogHandler(send))
     root.setLevel(logging.INFO)
+    logging.captureWarnings(True)

@@ -14,13 +14,13 @@ def style(light: bool = False) -> Style:
         c = {
             "bg": "#fff8ee", "panel": "#f4e7d4", "text": "#30261d", "muted": "#806f60",
             "soft": "#68594b", "line": "#d9c5ac", "accent": "#d96b18", "brand": "#9a4300",
-            "good": "#2f8a3e", "bad": "#c8372d", "warn": "#a8730a", "info": "#2f6fc4",
+            "good": "#2f8a3e", "bad": "#c8372d", "warn": "#a8730a", "info": "#2f6fc4", "sent": "#7a3fb0",
         }
     else:
         c = {
             "bg": "#110f0d", "panel": "#1d1813", "text": "#f3e8da", "muted": "#9d8b78",
             "soft": "#c8b8a6", "line": "#4d3e31", "accent": "#ff9d3d", "brand": "#ffd09a",
-            "good": "#77d68a", "bad": "#ff6b5f", "warn": "#ffc266", "info": "#70a7ff",
+            "good": "#77d68a", "bad": "#ff6b5f", "warn": "#ffc266", "info": "#70a7ff", "sent": "#d8a7ff",
         }
     return Style.from_dict(
         {
@@ -46,6 +46,15 @@ def style(light: bool = False) -> Style:
             "diff.remove": c["bad"],
             "notice": c["info"],
             "fork": "#d8a7ff",
+            # in a node's transcript: what reached it, what it sent, its log records, its own events
+            "received": f"{c['info']} bold",
+            "received.body": c["info"],
+            "sent": f"{c['sent']} bold",
+            "sent.body": c["sent"],
+            "log": c["muted"],
+            "log.warning": c["warn"],
+            "log.error": c["bad"],
+            "event": c["soft"],
             "system": c["muted"],
             "system.session": f"{c['accent']} bold",
             "system.robot": f"{c['info']} bold",

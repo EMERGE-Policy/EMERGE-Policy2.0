@@ -38,7 +38,9 @@
     "compact_threshold": 0.8,
     "max_retries": 3,
     "limits": {},
-    "permission_mode": "ask"
+    "permission_mode": "ask",
+    "max_images": 20,
+    "keep_images": 5
   },
   "runtime": {
     "stop_timeout": 30,

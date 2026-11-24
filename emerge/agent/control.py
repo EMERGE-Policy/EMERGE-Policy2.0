@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from emerge.agent.middleware import AgentMiddleware, ModelHandler, ToolHandler
-from emerge.agent.state import RunContext
+from emerge.agent.state import TurnContext
 from emerge.agent.tool import ToolResult
 from emerge.exceptions import RuntimeControlError
 from emerge.models.types import ModelRequest, ModelResponse, ToolCall
@@ -79,14 +79,14 @@ class TurnControl(AgentMiddleware):
         await asyncio.wait({task})
         return True
 
-    async def wrap_model_call(self, ctx: RunContext, request: ModelRequest, handler: ModelHandler) -> ModelResponse:
+    async def wrap_model_call(self, ctx: TurnContext, request: ModelRequest, handler: ModelHandler) -> ModelResponse:
         self._phase = "model"
         try:
             return await handler(ctx, request)
         finally:
             self._phase = None
 
-    async def wrap_tool_call(self, ctx: RunContext, call: ToolCall, handler: ToolHandler) -> ToolResult:
+    async def wrap_tool_call(self, ctx: TurnContext, call: ToolCall, handler: ToolHandler) -> ToolResult:
         self._phase = "tool"
         try:
             return await handler(ctx, call)

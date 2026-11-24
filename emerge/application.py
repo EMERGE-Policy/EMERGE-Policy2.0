@@ -1,6 +1,6 @@
 """The application: everything one workspace needs, put together in order and taken apart in reverse.
 
-A workspace is its settings (`config.json`, AGENTS.md, USER.md, skills/) and one folder per
+A workspace is its settings (`config.json`, AGENTS.md, USER.md) and one folder per
 conversation, `sessions/<session_id>/`, holding everything that conversation has. The application
 holds what the whole workspace shares and, at any time, one open conversation built on its folder.
 
@@ -16,8 +16,9 @@ holds what the whole workspace shares and, at any time, one open conversation bu
 Opening a conversation builds, on its folder:
 
 - its store (`.emerge/state.db`);
-- its node registry: the modules `config.nodes` lists, then the nodes generated in the conversation
-  (`code/`, every version, oldest first, so the newest is current and older ones stay loadable);
+- its node registry: the node types emerge comes with (emerge/nodes/), the modules `config.nodes` lists,
+  then the nodes generated in the conversation (`code/`, every version, oldest first, so the newest is
+  current and older ones stay loadable);
 - its `RuntimeService`, whose feedback goes to the main agent, and its `MainAgent`;
 - its `Session`. Opening an old one carries it on: the conversation comes back from storage and runs
   left open carry on, without asking.
@@ -45,6 +46,7 @@ from emerge.graph.node import Node
 from emerge.graph.registry import NodeLocator, NodeRegistry
 from emerge.models.base import ModelProvider
 from emerge.models.factory import create_client
+from emerge.nodes import NODE_TYPES
 from emerge.runtime import RUN_IDLE, RuntimeService
 from emerge.storage import (
     Storage,
@@ -65,16 +67,28 @@ class StartupError(EmergeError):
 
 
 class EventLog(CallbackHandler):
-    """Logs what an operator would look for afterwards: failures, nodes ending, runs ending."""
+    """Logs what an operator would look for afterwards: failures, the nodes' warnings and errors, nodes
+    ending, runs ending."""
 
     event_types = frozenset(
-        {EventType.NODE_STATE, EventType.MODEL_FINISHED, EventType.RUN_FINISHED, EventType.GRAPH_PATCHED, RUN_IDLE}
+        {
+            EventType.NODE_STATE,
+            EventType.NODE_LOG,
+            EventType.MODEL_FINISHED,
+            EventType.RUN_FINISHED,
+            EventType.GRAPH_PATCHED,
+            RUN_IDLE,
+        }
     )
 
     async def on_event(self, event: Event) -> None:
         payload = event.payload
         if event.type == EventType.MODEL_FINISHED and payload.get("error"):
             events_logger.warning("model call failed: %s", payload["error"])
+        elif event.type == EventType.NODE_LOG:
+            level = logging.getLevelNamesMapping().get(payload["level"], logging.INFO)
+            if level >= logging.WARNING:
+                events_logger.log(level, "node %s: %s: %s", event.instance_id, payload["logger"], payload["message"])
         elif event.type == EventType.NODE_STATE and payload.get("state") in ("finished", "failed", "stopped", "skipped"):
             level = logging.WARNING if payload.get("state") == "failed" else logging.INFO
             detail = payload.get("outcome") or payload.get("error") or ""
@@ -257,8 +271,11 @@ class Application:
 
 
 def load_registry(config: WorkspaceConfig, session_dir: Path) -> NodeRegistry:
-    """The configured node modules, then the nodes generated in the conversation in `session_dir`."""
+    """The node types emerge comes with, the configured node modules, then the nodes generated in the
+    conversation in `session_dir`."""
     registry = NodeRegistry()
+    for cls in NODE_TYPES:
+        registry.register(cls, NodeLocator(origin="module", module=cls.__module__))
     try:
         registry.load_modules(config.nodes)
         for name in config.nodes:

@@ -15,19 +15,20 @@ import re
 from pathlib import Path
 from typing import Any
 
-from emerge.agent.state import RunContext
+from emerge.agent.state import TurnContext
 from emerge.agent.tool import Tool, tool
-from emerge.agent.tools import ToolContext
+from emerge.agent.tools import MainAgentDeps
 from emerge.exceptions import GraphValidationError, RegistryError, ToolError
 from emerge.graph.registry import NodeRegistry
 from emerge.graph.spec import loads_graph_spec
 from emerge.graph.visualization import to_text
 from emerge.runtime.mutations import GraphCommitResult, NodeFate
 from emerge.storage.artifacts import code_path, list_generated_versions, write_generated_code
+from emerge.tools_library.files import relative_path
 
 _TYPE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 # When a node a commit adds would start, as the user approving the commit reads it.
-_STARTS = {
+_WHEN_NODE_STARTS = {
     NodeFate.STARTED: "starts now",
     NodeFate.WAITING: "starts once its start condition holds",
     NodeFate.AFTER_OLD_INSTANCE: "starts once its old instance has stopped",
@@ -35,7 +36,7 @@ _STARTS = {
 }
 
 
-async def _acting_nodes(ctx: RunContext[ToolContext], arguments: dict[str, Any]) -> str | None:
+async def _commit_approval_text(ctx: TurnContext[MainAgentDeps], arguments: dict[str, Any]) -> str | None:
     """The nodes a commit would let act on the environment, for the user to approve; None when there are none.
 
     Those it adds and those it runs again as new instances: once committed they start by themselves, now or
@@ -46,12 +47,12 @@ async def _acting_nodes(ctx: RunContext[ToolContext], arguments: dict[str, Any])
         return None
     deps = ctx.deps
     try:
-        run_id = deps.open_run_id()
+        run_id = deps.run_id_to_change()
     except ToolError:
         return None
-    text = _read(deps.runtime.graph_file_status(run_id).path)
+    text = _read_text_or_empty(deps.runtime.graph_file_status(run_id).path)
     result = await deps.runtime.commit_graph_file(run_id, replace=tuple(arguments["replace"] or ()), dry_run=True)
-    if result.error is not None or not result.changed or _undescribed(result, text):
+    if result.error is not None or not result.changed or _nodes_missing_description(result, text):
         return None
     nodes = loads_graph_spec(text).nodes
     lines = []
@@ -59,13 +60,13 @@ async def _acting_nodes(ctx: RunContext[ToolContext], arguments: dict[str, Any])
         node = nodes.get(node_id)
         entry = deps.registry.find_entry(node.type, node.code) if node is not None else None
         if entry is not None and entry.acts_on_environment:
-            starts = _STARTS.get(result.fates.get(node_id), "")
+            starts = _WHEN_NODE_STARTS.get(result.fates.get(node_id), "")
             lines.append(f"- {node_id} ({node.type}): {node.description}" + (f"; {starts}" if starts else ""))
     return "Committing lets these nodes act on the environment:\n" + "\n".join(lines) if lines else None
 
 
-@tool(needs_approval=_acting_nodes)
-async def commit_graph(ctx: RunContext[ToolContext], dry_run: bool = False, replace: list[str] | None = None) -> str:
+@tool(needs_approval=_commit_approval_text)
+async def commit_graph(ctx: TurnContext[MainAgentDeps], dry_run: bool = False, replace: list[str] | None = None) -> str:
     """Commit the current run's graph file, runs/<run_id>/graph.json, so the run follows it.
 
     The graph file is your draft of the whole graph; nothing runs from it until it is committed. To
@@ -79,16 +80,27 @@ async def commit_graph(ctx: RunContext[ToolContext], dry_run: bool = False, repl
           "format": "emerge.graph-spec/v1",
           "graph_version": 3,
           "nodes": {
-            "observe": {"type": "scene_observer", "description": "find the cup and the tray",
-                        "params": {"targets": ["cup", "tray"]}},
-            "pick": {"type": "arm_pick", "description": "pick the cup with the left body",
-                     "params": {"body": "left"},
-                     "inputs": {"target": "observe.cup"},
-                     "start_when": {"any_of": [{"all_of": {"observe": "success"}}]}},
-            "report_failure": {"type": "notifier", "description": "tell the operator the cup was not found",
-                               "start_when": {"any_of": [{"all_of": {"observe": "not_found"}}]}}
+            "open_box": {
+              "type": "robot_agent",
+              "description": "open the box with the right body",
+              "params": {"task": "Use body right, arm right_arm. Take the lid off the box. Done when it is open."}
+            },
+            "put_cup": {
+              "type": "robot_agent",
+              "description": "put the cup into the open box with the left body",
+              "params": {"task": "Use body left, arm left_arm. The box is open: put the cup into it."},
+              "start_when": {"any_of": [{"all_of": {"open_box": "success"}}]}
+            },
+            "look_at_box": {
+              "type": "robot_agent",
+              "description": "see where the lid and the box are after the lid did not come off",
+              "params": {"task": "Use body right. Do not move. Say where the box and its lid are now."},
+              "start_when": {"any_of": [{"all_of": {"open_box": "failure"}}]}
+            }
           }
         }
+
+    put_cup waits for the right body to open the box; look_at_box runs instead when it could not.
 
     - type: a registered node type; params as its parameter schema says (describe_node_type).
     - description: one line saying what this instance does. Every node you add, and every node you
@@ -126,11 +138,11 @@ async def commit_graph(ctx: RunContext[ToolContext], dry_run: bool = False, repl
     """
     deps = ctx.deps
     runtime = deps.runtime
-    run_id = deps.open_run_id()
+    run_id = deps.run_id_to_change()
     replaced = tuple(replace or ())
     path = runtime.graph_file_status(run_id).path
-    text = _read(path)
-    key = (runtime.graph(run_id).version, _digest(text), replaced)
+    text = _read_text_or_empty(path)
+    key = (runtime.graph(run_id).version, _sha256_hex(text), replaced)
     refused = deps.refused_commits
     if not dry_run and refused.get(run_id) == key:
         return (
@@ -139,7 +151,7 @@ async def commit_graph(ctx: RunContext[ToolContext], dry_run: bool = False, repl
             "a new node, reset_graph)."
         )
     result = await runtime.commit_graph_file(run_id, replace=replaced, dry_run=True)
-    missing = [] if result.error else _undescribed(result, text)
+    missing = [] if result.error else _nodes_missing_description(result, text)
     if missing:
         if not dry_run:
             refused[run_id] = key
@@ -163,7 +175,7 @@ async def commit_graph(ctx: RunContext[ToolContext], dry_run: bool = False, repl
 
 
 @tool
-async def reset_graph(ctx: RunContext[ToolContext]) -> str:
+async def reset_graph(ctx: TurnContext[MainAgentDeps]) -> str:
     """Drop every uncommitted edit: the current run's graph file is written again from the running
     graph.
 
@@ -171,14 +183,14 @@ async def reset_graph(ctx: RunContext[ToolContext]) -> str:
     throw a draft away; then read the file again and redo the edit.
     """
     deps = ctx.deps
-    run_id = deps.open_run_id()
+    run_id = deps.run_id_to_change()
     status = await deps.runtime.reset_graph_file(run_id)
     deps.refused_commits.pop(run_id, None)
-    return f"{deps.relative(status.path)} now holds graph version {status.current_version}, with no uncommitted edits."
+    return f"{relative_path(deps.session_dir, status.path)} now holds graph version {status.current_version}, with no uncommitted edits."
 
 
 @tool
-async def show_graph(ctx: RunContext[ToolContext]) -> str:
+async def show_graph(ctx: TurnContext[MainAgentDeps]) -> str:
     """The current run's graph as it runs: every node with its type, instance, state or outcome and
     description, its inputs and outputs, its start conditions and the instances it replaced; which
     nodes act on the environment; and whether the graph file holds uncommitted edits.
@@ -187,7 +199,7 @@ async def show_graph(ctx: RunContext[ToolContext]) -> str:
     rewiring an input or changing a node, to see what reads from it and what it reaches.
     """
     deps = ctx.deps
-    run_id = deps.held_run_id()
+    run_id = deps.run_id_to_inspect()
     report = await deps.runtime.status(run_id)
     states = {node.node_id: node.state for node in report.nodes}
     outcomes = {node.node_id: node.outcome for node in report.nodes if node.outcome is not None}
@@ -198,14 +210,14 @@ async def show_graph(ctx: RunContext[ToolContext]) -> str:
     status = report.graph_file
     if status.has_changes:
         stale = " written from an older version; reset_graph before editing again," if status.stale else ""
-        lines.append(f"graph file {deps.relative(status.path)}: uncommitted edits,{stale} commit_graph to apply them")
+        lines.append(f"graph file {relative_path(deps.session_dir, status.path)}: uncommitted edits,{stale} commit_graph to apply them")
     else:
-        lines.append(f"graph file {deps.relative(status.path)}: same as the running graph")
+        lines.append(f"graph file {relative_path(deps.session_dir, status.path)}: same as the running graph")
     return "\n".join(lines)
 
 
 @tool
-def register_node_code(ctx: RunContext[ToolContext], name: str, source: str) -> str:
+def register_node_code(ctx: TurnContext[MainAgentDeps], name: str, source: str) -> str:
     """Save Python code for a new node type, or a new version of one you generated, and register it so
     graphs can use it.
 
@@ -222,7 +234,7 @@ def register_node_code(ctx: RunContext[ToolContext], name: str, source: str) -> 
     deps = ctx.deps
     if not _TYPE_NAME.match(name):
         raise ToolError(f"type name {name!r} must start with a letter and hold only letters, digits and underscores")
-    version = _next_version(deps, name)
+    version = _next_code_version(deps, name)
     path = write_generated_code(deps.session_dir, name, version, source)
     try:
         # A trial registration first, in a registry of its own, so a file declaring other names
@@ -242,7 +254,7 @@ def register_node_code(ctx: RunContext[ToolContext], name: str, source: str) -> 
         [f"in {port.name} ({port.type_tag})" for port in entry.inputs] + [f"out {port.name} ({port.type_tag})" for port in entry.outputs]
     )
     return (
-        f"registered {name} version {version} from {deps.relative(path)}: "
+        f"registered {name} version {version} from {relative_path(deps.session_dir, path)}: "
         f"outcomes {', '.join(entry.outcomes)}; {ports or 'no ports'}; "
         f"{'acts on the environment' if entry.acts_on_environment else 'does not act on the environment'}. In graph.json write \"type\": \"{name}\" "
         f"(and \"code\": \"{version}\" to move an existing node onto this version)."
@@ -252,7 +264,7 @@ def register_node_code(ctx: RunContext[ToolContext], name: str, source: str) -> 
 TOOLS: list[Tool] = [commit_graph, reset_graph, show_graph, register_node_code]
 
 
-def _undescribed(result: GraphCommitResult, text: str) -> list[str]:
+def _nodes_missing_description(result: GraphCommitResult, text: str) -> list[str]:
     """New nodes and nodes getting a new instance whose description in the file is empty."""
     ids = [*result.diff.nodes.added, *(record.node for record in result.diff.nodes.replaced)]
     if not ids:
@@ -264,7 +276,7 @@ def _undescribed(result: GraphCommitResult, text: str) -> list[str]:
     return [node_id for node_id in ids if node_id in nodes and not nodes[node_id].description.strip()]
 
 
-def _next_version(deps: ToolContext, name: str) -> str:
+def _next_code_version(deps: MainAgentDeps, name: str) -> str:
     """One above every version written or registered under `name`, so no version names two codes."""
     known = (*list_generated_versions(deps.session_dir, name), *deps.registry.versions(name))
     numbers = [int(v) for v in known if v.isdigit()]
@@ -274,12 +286,12 @@ def _next_version(deps: ToolContext, name: str) -> str:
     return version
 
 
-def _read(path: str) -> str:
+def _read_text_or_empty(path: str) -> str:
     try:
         return Path(path).read_text(encoding="utf-8")
     except OSError:
         return ""
 
 
-def _digest(text: str) -> str:
+def _sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()

@@ -63,8 +63,8 @@ class HeadlessOutput(CallbackHandler):
 
     async def on_event(self, event: Event) -> None:
         kind, payload = event.type, event.payload
-        if kind == EventType.AGENT_MESSAGE and payload.get("role") == "assistant":
-            self.write({"type": "assistant", "text": payload.get("text", "")})
+        if kind == EventType.AGENT_MESSAGE and payload.get("role") == "assistant" and payload.get("text"):
+            self.write({"type": "assistant", "text": payload["text"]})
         elif kind == EventType.TOOL_STARTED:
             self.write({"type": "tool_call", "tool": payload.get("tool"), "arguments": payload.get("arguments")})
         elif kind == EventType.TOOL_FINISHED:

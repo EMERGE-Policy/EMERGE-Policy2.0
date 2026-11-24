@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from emerge.exceptions import GraphValidationError
 from emerge.graph.edge import Subscription
 from emerge.graph.graph import Graph
+from emerge.graph.node import MAIN_AGENT_ID
 
 if TYPE_CHECKING:
     from emerge.graph.ports import Port
@@ -34,6 +35,8 @@ class IssueCode(StrEnum):
     START_DUPLICATE_SOURCE = "START_DUPLICATE_SOURCE"
     START_CYCLE = "START_CYCLE"
     DUPLICATE_ID = "DUPLICATE_ID"
+    # A node taking the id the main agent goes by (graph/node.py MAIN_AGENT_ID).
+    RESERVED_ID = "RESERVED_ID"
     DUPLICATE_INSTANCE = "DUPLICATE_INSTANCE"
     # A replacement left a kept subscription with mismatched type tags; raised by patch.apply.
     REPLACEMENT_PORT_MISMATCH = "REPLACEMENT_PORT_MISMATCH"
@@ -100,6 +103,7 @@ def validate(graph: Graph, catalog: Catalog) -> ValidationResult:
     types = {node.id: _lookup(catalog, node.type, node.code) for node in graph.nodes}
 
     issues += _duplicate_ids(graph)
+    issues += _reserved_ids(graph)
     issues += _duplicate_instances(graph)
     for node in graph.nodes:
         entry = types[node.id]
@@ -134,6 +138,14 @@ def _duplicate_ids(graph: Graph) -> list[Issue]:
             issues.append(Issue(code=IssueCode.DUPLICATE_ID, message=f"node id {node.id!r} is used more than once", node=node.id))
         seen.add(node.id)
     return issues
+
+
+def _reserved_ids(graph: Graph) -> list[Issue]:
+    return [
+        Issue(code=IssueCode.RESERVED_ID, message=f"node id {node.id!r} is the main agent's; choose another", node=node.id)
+        for node in graph.nodes
+        if node.id == MAIN_AGENT_ID
+    ]
 
 
 def _duplicate_instances(graph: Graph) -> list[Issue]:

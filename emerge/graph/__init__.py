@@ -1,7 +1,7 @@
 from emerge.graph.builder import GraphBuilder, build_graph
 from emerge.graph.edge import ANY_OUTCOME, StartEdge, StartSource, Subscription, parse_endpoint, start_edges_from_after
 from emerge.graph.graph import Affected, Graph, NodeSpec, Replacement, StartStatus, make_instance_id, start_status
-from emerge.graph.node import Node, NodeContext, Outcome
+from emerge.graph.node import MAIN_AGENT_ID, Node, NodeContext, Outcome
 from emerge.graph.patch import (
     REPLACEABLE_STATES,
     TERMINAL_STATES,
@@ -41,6 +41,7 @@ from emerge.graph.visualization import to_mermaid, to_text
 __all__ = [
     "ANY_OUTCOME",
     "GRAPH_SPEC_FORMAT",
+    "MAIN_AGENT_ID",
     "REPLACEABLE_STATES",
     "SCHEMA_VERSION",
     "TERMINAL_STATES",

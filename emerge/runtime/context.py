@@ -1,7 +1,8 @@
 """`NodeContext` inside a node process: every call becomes a message to or from the bus.
 
 The context keeps, per input, the messages its source port still holds: filled from Storage the
-first time the input is read, then by the bus's pushes, and cut to the same limit as the port. All
+first time the input is read, then by the bus's pushes, and cut to the same limit as the port. Each
+message new to an input goes out as a `port.received` event, so the node's log shows what reached it. All
 waiting happens on this process's event loop; one signal wakes every waiter whenever anything
 arrives, and each waiter re-checks its own condition. A stop request wins over everything that is
 waiting: it raises StopRequested at the next check.
@@ -76,13 +77,15 @@ class _Input:
         # Last version handed out by iter_input_messages; None means "from the oldest kept".
         self.cursor: int | None = None
 
-    def add(self, message: Message, limit: int) -> None:
-        if f"{message.source_node}.{message.source_port}" != self.source:
-            return
+    def add(self, message: Message, limit: int) -> bool:
+        """Keep a message of the source; True if it is new to this input."""
+        if f"{message.source_node}.{message.source_port}" != self.source or message.version in self.messages:
+            return False
         self.messages[message.version] = message
         if len(self.messages) > limit:
             for version in sorted(self.messages)[:-limit]:
                 del self.messages[version]
+        return True
 
     def update(self, source: str | None, closed: bool, start: int | None) -> None:
         if source != self.source:
@@ -170,7 +173,7 @@ class RuntimeNodeContext:
             if future is not None and not future.done():
                 future.set_result(message)
         elif kind == Kind.PORT_MESSAGE:
-            self._inputs[message["port"]].add(Message.model_validate(message["message"]), self._port_buffer)
+            self._keep(message["port"], Message.model_validate(message["message"]))
         elif kind == Kind.INPUT:
             self._inputs[message["port"]].update(message["source"], message["closed"], message.get("start"))
         elif kind == Kind.MAIN_AGENT_MESSAGE:
@@ -394,9 +397,16 @@ class RuntimeNodeContext:
             # Rewired while the fetch was out: what came back belongs to the old source.
             if inp.source == source == result["source"]:
                 for data in result["messages"]:
-                    inp.add(Message.model_validate(data), self._port_buffer)
+                    self._keep(port, Message.model_validate(data))
                 inp.synced = True
         return inp
+
+    def _keep(self, port: str, message: Message) -> None:
+        """Keep a message that reached an input, pushed or caught up; one new to it goes out as `port.received`."""
+        if self._inputs[port].add(message, self._port_buffer):
+            payload = {"port": port, "source": f"{message.source_node}.{message.source_port}"}
+            payload |= message.model_dump(mode="json", include={"version", "text", "data", "refs"})
+            self._send({"kind": Kind.EVENT, "event": Event(type=EventType.PORT_RECEIVED, payload=payload).to_dict()})
 
     async def _wait(
         self,
