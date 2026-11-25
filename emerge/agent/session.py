@@ -1,8 +1,8 @@
 """A conversation with the main agent: written down as it happens, closed and opened again later.
 
 A conversation keeps everything it has in its own folder, `sessions/<session_id>/` (see
-storage/artifacts.py): its database, its memory, its generated code and its runs. Listing and
-deleting conversations works on those folders.
+storage/artifacts.py): its database, the main agent's task memory, its generated code and its runs.
+Listing and deleting conversations works on those folders.
 
 This serves one case: the user leaves in the middle and later opens the same session to go on. A
 run paused before leaving is the same case. Everything needed is stored when it happens:
@@ -13,7 +13,8 @@ run paused before leaving is the same case. Everything needed is stored when it 
   never written;
 - each user message as soon as it arrives (`pending_inputs`), removed once it is in the
   conversation;
-- the system text the session sends, replaced only when compaction rebuilds it.
+- the preamble the session sends (the system text, then the global memory), replaced only when
+  compaction rebuilds it.
 
 `Session.close()`: the main agent finishes as `AgentLoop.close_turn()` describes (a reply still
 streaming is dropped, a running tool finishes, calls not run get `loop.NOT_EXECUTED_CLOSED`),
@@ -21,9 +22,9 @@ node questions being answered on the side are cancelled, every run of the sessio
 closed (`RuntimeService.close_run`), and the queued writes are written. The session stays
 `turn_open` if a turn was in progress, `idle` otherwise.
 
-`Session.open()`: the conversation is read back turn by turn and the stored system text is used as
-it is: the workspace files may have changed meanwhile, and rebuilding it would change the prefix
-the Anthropic thinking blocks were signed against (a 400). Each run left `closed` is carried on
+`Session.open()`: the conversation is read back turn by turn and the stored preamble is used as it
+is: the workspace files may have changed meanwhile, and rebuilding it would change the prefix the
+Anthropic thinking blocks were signed against (a 400). Each run left `closed` is carried on
 (`RuntimeService.resume_run`) and its report goes to the main agent: appended to the unfinished
 turn, which then continues, or, if the session was idle, with the next runtime info. Queued user
 messages are handed over as if they had just arrived.
@@ -80,8 +81,8 @@ class Session:
         # The run graph and execution tools act on; one at a time (Storage.create_run sets it).
         self.current_run_id = record.current_run_id
         self.agent: MainAgent | None = None
-        # Evaluated when a compaction is written, after the system text was rebuilt.
-        self.system_source: Callable[[], str] | None = None
+        # Evaluated when a compaction is written, after the preamble was rebuilt.
+        self.preamble_source: Callable[[], Sequence[Message]] | None = None
         self.closed = False
         self._writes: asyncio.Queue[Write] = asyncio.Queue()
         self._writer: asyncio.Task[None] | None = None
@@ -151,9 +152,9 @@ class Session:
 
     def compacted(self, summary: Message, kept: Sequence[tuple[int, Message]]) -> None:
         self._queue(partial(self.storage.compact_messages, summary, list(kept)))
-        if self.system_source is not None:
-            source = self.system_source
-            self._queue(lambda: self.storage.set_system_snapshot(source()))
+        if self.preamble_source is not None:
+            source = self.preamble_source
+            self._queue(lambda: self.storage.set_preamble(source()))
 
     # -- other writes -----------------------------------------------------------------
 
@@ -186,8 +187,8 @@ class Session:
         self.metadata["permissions"] = {"mode": mode, "allowed": sorted(allowed)}
         self._queue(partial(self.storage.update_session, metadata=dict(self.metadata)))
 
-    def save_system(self, system: str) -> None:
-        self._queue(partial(self.storage.set_system_snapshot, system))
+    def save_preamble(self, preamble: Sequence[Message]) -> None:
+        self._queue(partial(self.storage.set_preamble, preamble))
 
     async def flush(self) -> None:
         """Wait until every queued write is in the database."""

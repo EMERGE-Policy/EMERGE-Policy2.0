@@ -1,15 +1,17 @@
-"""System prompt assembly, runtime-info injection, and the compaction that rewrites the prefix.
+"""The preamble every request starts with, runtime-info injection, and the compaction that rewrites the
+history.
 
-Everything here exists to keep the request prefix stable: the system text and the tool list are
-built once and reused, history is only appended to, and compaction is the single operation that
-changes what came before. What a request sends of the history changes in one other place:
-`RecentImages` (agent/middleware.py) takes older images out, in batches so the prefix holds between them.
+Everything here exists to keep the request prefix stable: the preamble (the system text, then the global
+memory) and the tool list are built once and reused, history is only appended to, and compaction is the
+single operation that changes what came before. What a request sends of the history changes in one other
+place: `RecentImages` (agent/middleware.py) takes older images out, in batches so the prefix holds between them.
 """
 
 import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from emerge.agent.memory import TaskMemory
 from emerge.agent.messages import History, Turn
 from emerge.agent.state import TurnContext
 from emerge.exceptions import ModelError
@@ -20,38 +22,42 @@ from emerge.models.usage import estimate_tokens
 Instruction = str | Callable[[], str]
 
 COMPACT_PROMPT = Path(__file__).resolve().parent / "prompts" / "compact.md"
+SUMMARY_PREFIX = "[Earlier conversation, compacted]\n\n"
 
 
 class ContextBuilder:
-    """Combines ordered instruction fragments into the system text.
+    """Builds the preamble every request starts with: the system text, combined from ordered instruction
+    fragments, then the message of the global memory (agent/memory.py), when there is one.
 
-    The result is cached: it is built on first use and rebuilt only after compaction, when files
-    such as MEMORY.md may have changed. `system` starts from a text built earlier instead, e.g. the
-    one a reopened conversation was sent with, which stays in use until the next compaction.
+    The preamble is cached: it is built on first use and rebuilt only after compaction, when files such as
+    AGENTS.md or the global memory may have changed. `preamble` starts from one built earlier instead, e.g.
+    the one a reopened conversation was sent with, which stays in use until the next compaction.
     """
 
     def __init__(
         self,
         instructions: Sequence[Instruction] = (),
         *,
+        global_memory: Callable[[], Message | None],
         runtime_info: Callable[[], str] | None = None,
-        system: str | None = None,
+        preamble: Sequence[Message] | None = None,
     ) -> None:
         self.instructions = list(instructions)
+        self.global_memory = global_memory
         self.runtime_info = runtime_info
-        self._system: str | None = system
+        self._preamble: tuple[Message, ...] | None = tuple(preamble) if preamble is not None else None
         self._last_info: str | None = None
 
-    def get_system_prompt(self) -> str:
-        if self._system is None:
-            self._system = self._build()
-        return self._system
+    def get_preamble(self) -> tuple[Message, ...]:
+        if self._preamble is None:
+            self._preamble = self._build()
+        return self._preamble
 
-    def rebuild_system_prompt(self) -> str:
+    def rebuild_preamble(self) -> tuple[Message, ...]:
         # Compaction dropped the old runtime-info messages, so the next request appends the current one again.
         self._last_info = None
-        self._system = self._build()
-        return self._system
+        self._preamble = self._build()
+        return self._preamble
 
     def append_runtime_info(self, history: History) -> bool:
         """Append the runtime info as a message when it changed since the last append.
@@ -68,20 +74,25 @@ class ContextBuilder:
         history.append_messages_to_current_turn(Message.user(text))
         return True
 
-    def _build(self) -> str:
+    def _build(self) -> tuple[Message, ...]:
         parts: list[str] = []
         for item in self.instructions:
             text = (item() if callable(item) else item).strip()
             if text:
                 parts.append(text)
-        return "\n\n".join(parts)
+        system = "\n\n".join(parts)
+        messages = [Message.system(system)] if system else []
+        memory = self.global_memory()
+        if memory is not None:
+            messages.append(memory)
+        return tuple(messages)
 
 
 class RequestBuilder:
-    """Builds the model request from the cached system text, history and fixed tool list.
+    """Builds the model request from the cached preamble, the history and the fixed tool list.
 
-    Prefix stability depends on this being the only place a request is assembled: the system text
-    and tool specs are the same objects on every call, and the messages grow only at the end.
+    Prefix stability depends on this being the only place a request is assembled: the preamble and
+    tool specs are the same objects on every call, and the messages grow only at the end.
     """
 
     def __init__(self, context: ContextBuilder, history: History, tools: Sequence[ToolSpec] = ()) -> None:
@@ -90,24 +101,28 @@ class RequestBuilder:
         self.tools = list(tools)
 
     def build(self) -> ModelRequest:
-        messages: list[Message] = []
-        system = self.context.get_system_prompt()
-        if system:
-            messages.append(Message.system(system))
-        messages.extend(self.history.flatten_messages())
-        return ModelRequest(messages=messages, tools=list(self.tools))
+        preamble = self.context.get_preamble()
+        return ModelRequest(
+            messages=[*preamble, *self.history.flatten_messages()],
+            tools=list(self.tools),
+            preamble_messages=len(preamble),
+        )
 
     def rebuild(self, request: ModelRequest) -> ModelRequest:
         """Refresh messages and tools after compaction changed the history, keeping per-request overrides."""
         fresh = self.build()
-        return request.model_copy(update={"messages": fresh.messages, "tools": fresh.tools})
+        return request.model_copy(
+            update={"messages": fresh.messages, "tools": fresh.tools, "preamble_messages": fresh.preamble_messages}
+        )
 
 
 class Compactor:
     """Replaces older turns with one summary so the request fits the context budget.
 
-    Kept turns stay whole; Anthropic thinking blocks are removed from them because a thinking
-    block's signature no longer matches once the text before it has been rewritten.
+    The summary is followed by the agent's whole task memory, word for word with its images, so what the
+    agent kept survives every compaction as it was (agent/memory.py). Kept turns stay whole; Anthropic
+    thinking blocks are removed from them because a thinking block's signature no longer matches once the
+    text before it has been rewritten.
     """
 
     def __init__(
@@ -115,6 +130,7 @@ class Compactor:
         client: ModelClient,
         context: ContextBuilder,
         *,
+        task_memory: TaskMemory,
         max_context_tokens: int,
         compact_threshold: float = 0.8,
         keep_ratio: float = 0.5,
@@ -123,6 +139,7 @@ class Compactor:
     ) -> None:
         self.client = client
         self.context = context
+        self.task_memory = task_memory
         self.max_context_tokens = max_context_tokens
         self.compact_threshold = compact_threshold
         self.keep_ratio = keep_ratio
@@ -182,10 +199,11 @@ class Compactor:
         summary = await self._summarize(turns[:index], ctx)
         if not summary:
             return False
-        history.compact(index, summary)
-        # The prefix was rewritten, so the exact count and the cached system text are both stale.
+        memory = self.task_memory
+        history.compact(index, Message.user(f"{SUMMARY_PREFIX}{summary}\n\n{memory.render()}", memory.images()))
+        # The prefix was rewritten, so the exact count and the cached preamble are both stale.
         self.forget_usage()
-        self.context.rebuild_system_prompt()
+        self.context.rebuild_preamble()
         return True
 
     async def _summarize(self, turns: list[Turn], ctx: TurnContext | None) -> str:

@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Any
 
 from emerge.agent.context import ContextBuilder, Compactor, RequestBuilder, call_model
 from emerge.agent.loop import AgentLoop, FinishReason, TurnResult
+from emerge.agent.memory import MemoryKind, TaskMemory, load_global_memory
 from emerge.agent.messages import History, HistoryListener, Turn
 from emerge.agent.middleware import AgentMiddleware, CompactionMiddleware, MiddlewareChain, RecentImages
 from emerge.agent.permissions import PERMISSION_MODES, Approval, ApprovalRequest, Approver, Decision, PermissionMode
@@ -24,7 +25,6 @@ if TYPE_CHECKING:
     )
     from emerge.agent.control import ControlAction, Controller, ControlResult, TurnControl
     from emerge.agent.inbox import Inbox, InboxItem, InboxKind
-    from emerge.agent.memory import MemoryImage, MemoryResult, MemoryStore, split_entries
     from emerge.agent.session import Session, delete_session, list_sessions
 
 # The main agent pulls in the runtime, storage and graph packages. The modules above are shared with
@@ -43,7 +43,6 @@ _MAIN_AGENT = {
     ),
     "emerge.agent.control": ("ControlAction", "ControlResult", "Controller", "TurnControl"),
     "emerge.agent.inbox": ("Inbox", "InboxItem", "InboxKind"),
-    "emerge.agent.memory": ("MemoryImage", "MemoryResult", "MemoryStore", "split_entries"),
     "emerge.agent.session": ("Session", "delete_session", "list_sessions"),
 }
 _LAZY = {name: module for module, names in _MAIN_AGENT.items() for name in names}
@@ -85,9 +84,7 @@ __all__ = [
     "InboxItem",
     "InboxKind",
     "MainAgent",
-    "MemoryImage",
-    "MemoryResult",
-    "MemoryStore",
+    "MemoryKind",
     "MiddlewareChain",
     "PermissionMode",
     "PromptCacheKey",
@@ -97,6 +94,7 @@ __all__ = [
     "Skill",
     "SkillStore",
     "StaleCallGuard",
+    "TaskMemory",
     "Tool",
     "ToolResult",
     "Toolset",
@@ -109,7 +107,7 @@ __all__ = [
     "delete_session",
     "error_result",
     "list_sessions",
+    "load_global_memory",
     "make_use_skill_tool",
-    "split_entries",
     "tool",
 ]

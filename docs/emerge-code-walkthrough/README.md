@@ -1,6 +1,6 @@
 # EMERGE-Policy 2.0 代码讲解（阶段 0–8）
 
-代码：`/data/yuqingchi/Code/EMERGE-Policy2.0/`。位置一律相对仓库根（`emerge/...:行号`），行号按 2026-11-21 的代码。阶段 9（application、cli、tui）没有单独成篇，见第 4 节。2026-11-04 改成"一个对话一个文件夹"（1.4）：04 整篇、07 的会话与记忆与工具、本文涉及的地方按改后的代码重写，其余引用的行号随改动平移过。
+代码：`/data/yuqingchi/Code/EMERGE-Policy2.0/`。位置一律相对仓库根（`emerge/...:行号`），行号按 2026-11-21 的代码。阶段 9（application、cli、tui）没有单独成篇，见第 4 节。2026-11-04 改成"一个对话一个文件夹"（1.4）：04 整篇、07 的会话与记忆与工具、本文涉及的地方按改后的代码重写，其余引用的行号随改动平移过。2026-11-25 记忆改成全局 memory 和单任务 memory（`emerge/agent/memory.py`）：02、04、07 和本文里讲记忆、system 快照、压缩、清图的地方按改后的代码重写，这些地方的行号以当时的代码为准。
 
 ## 怎么读
 
@@ -10,10 +10,10 @@
 | [parts/01-foundation-models.md](parts/01-foundation-models.md) | 配置、异常、事件、callbacks、模型层（三种 API 模式对照、流式与降级、断线判断、重试） | 0–2 |
 | [parts/02-agent-core.md](parts/02-agent-core.md) | Agent 通用模块：消息历史、`@tool`、middleware、预算、上下文与压缩、循环、skills | 3 |
 | [parts/03-graph.md](parts/03-graph.md) | 图：节点与 ctx 协议、端口、启动边与 `start_status`、注册、校验错误码、patch、替换、序列化、图文件（含示例文件 50 多种编辑的实测） | 4 |
-| [parts/04-storage.md](parts/04-storage.md) | SQLite 表、接口、事务与取号、记忆检索、删除会话、产物路径 | 5 |
+| [parts/04-storage.md](parts/04-storage.md) | SQLite 表、接口、事务与取号、删除会话、产物路径 | 5 |
 | [parts/05-runtime-core.md](parts/05-runtime-core.md) | 生命周期状态机、节点进程、消息总线与盖章、节点内 ctx、supervisor | 6 |
 | [parts/06-runtime-service.md](parts/06-runtime-service.md) | RuntimeService、运行状态、改图提交、关闭与接着跑、反馈、stream | 7 |
-| [parts/07-main-agent.md](parts/07-main-agent.md) | 主 Agent：一轮的流程、inbox、过期校验、控制通道、节点提问分叉、会话、记忆、31 个工具 | 8 |
+| [parts/07-main-agent.md](parts/07-main-agent.md) | 主 Agent：一轮的流程、inbox、过期校验、控制通道、节点提问分叉、会话、memory、32 个工具 | 8 |
 
 建议顺序：本文 → 03 → 05 → 06 → 07；01、02、04 按需查。各部分末尾有"疑点"一节，本文第 3 节只收我对照代码核实过的。
 
@@ -59,9 +59,9 @@
 | `graph` | exceptions、events、config；`models` 只在 `TYPE_CHECKING` 下 | 图层不依赖执行 |
 | `storage` | graph、models、exceptions | |
 | `runtime` | graph、storage、callbacks、events、config、models、exceptions | |
-| `agent` 通用模块（messages、tool、middleware、state、context、loop、skills、permissions） | models、callbacks、events、exceptions | 不依赖 runtime、storage、graph，也不依赖 inbox、control、session，Agent 节点可单独复用 |
-| `tools_library`（共享工具库：robot、files、images、compute） | agent 通用模块、robot、exceptions | 任何 agent 都能用的工具；不依赖 runtime、storage、graph，节点进程能直接加载 |
-| `agent` 主 Agent（agent、session、inbox、control、memory、tools） | 以上全部 | `agent/__init__.py` 延迟导入这些名字，导入通用模块时不会拖进 runtime |
+| `agent` 通用模块（messages、tool、middleware、state、context、loop、skills、permissions、memory） | models、callbacks、events、exceptions | 不依赖 runtime、storage、graph，也不依赖 inbox、control、session，Agent 节点可单独复用 |
+| `tools_library`（共享工具库：robot、files、images、compute、memory） | agent 通用模块、robot、exceptions | 任何 agent 都能用的工具；不依赖 runtime、storage、graph，节点进程能直接加载 |
+| `agent` 主 Agent（agent、session、inbox、control、tools） | 以上全部 | `agent/__init__.py` 延迟导入这些名字，导入通用模块时不会拖进 runtime |
 | `nodes`（emerge 自带的节点类型：`robot_agent`） | graph（`Node`、`NodeContext`）、agent 通用模块、tools_library、robot、exceptions | 不依赖 runtime、storage：节点在自己的进程里只经 `NodeContext` 和运行时打交道；每个对话的注册表都先装上它们 |
 
 ### 1.3 设计规则落在代码哪里
@@ -79,7 +79,7 @@
 | 替换出的新实例从头跑，不接旧实例的工作 | 新实例 id 为 `<id>@v<图版本>`；旧实例成为陈旧实例，它发来的消息被丢弃，带请求的消息回"已停止" | `emerge/runtime/bus.py:369-373` |
 | 用户发了新消息后，旧轮次决定的调用要重新判断 | 用户消息和成功的控制命令让意图计数 +1；`StaleCallGuard` 拦下意图已变的工具调用，所有工具一视同仁 | `emerge/agent/agent.py:113-138` |
 | 暂停、停止不经过模型 | `Controller` 直接调 `RuntimeService`，事后在 inbox 留一条记录给模型看 | `emerge/agent/control.py:103-125` |
-| 请求前缀稳定 | system 快照存在库里，打开会话时原样使用；工具列表在 `attach` 时固定；运行信息作为 user 消息追加，不改 system；只有压缩会重建 system | `emerge/agent/agent.py:332-360,394-395`；`emerge/agent/context.py:24-102` |
+| 请求前缀稳定 | 固定开头（preamble：system 文本，后面跟全局 memory）的快照存在库里，打开会话时原样使用；工具列表在 `attach` 时固定；运行信息作为 user 消息追加，单任务 memory 的增删改也只在末尾追加，都不改固定开头；只有压缩会重建固定开头 | `emerge/agent/agent.py` 的 `attach`；`emerge/agent/context.py` 的 `ContextBuilder`、`RequestBuilder`；`emerge/agent/memory.py` |
 | 存储只为"退出后打开接着跑"服务 | 关闭时 `shutdown(closing=True)` 不写任何状态；打开时已结束的保留、正在跑的换新实例重跑、`pending` 照常等、没回答的提问作废 | `emerge/runtime/checkpoint.py:111-177`；`supervisor.py:212-324` |
 | `acts_on_environment` 只是标记 | 只进事件和报告，以及 `ask` 权限模式下一次提交要不要先问用户（提交会新增或重跑这种节点时问）；状态规则、重开时是否重跑都和其他节点相同 | `emerge/runtime/supervisor.py:850-852`；`emerge/agent/tools/graph.py:39-65` |
 | 作用于真实世界的调用由用户把关 | 工具用 `needs_approval` 声明（`send_action`、`commit_graph`）；`Approval` 中间件在 `ask` 模式下先问用户（这次允许 / 这个对话里这个工具都允许 / 拒绝），没有界面可问时拒绝；`full` 模式不问。模式和已允许的工具随对话保存 | `emerge/agent/permissions.py:59-113`；`emerge/agent/agent.py:363-371` |
@@ -87,17 +87,19 @@
 
 ### 1.4 工作区与对话文件夹（2026-11-04）
 
-一个对话的全部东西放在它自己的文件夹里，工作区只放所有对话共用的设置：
+一个对话的全部东西放在它自己的文件夹里，工作区只放所有对话共用的设置和全局 memory：
 
 ```text
 <工作区>/
   config.json  AGENTS.md  USER.md               设置
+  memory/MEMORY.md                               全局 memory：用户预制，所有 Agent 共用（2026-11-25）
   sessions/<session_id>/                         一个对话
-    .emerge/state.db                             它的库：会话、消息、运行、节点状态、端口消息、提问、记忆索引
+    .emerge/state.db                             它的库：会话（含固定开头）、消息、运行、节点状态、端口消息、提问
     trace.jsonl                                  它在运行之外的事件
-    memory/MEMORY.md、memory/asset/              它的记忆（只有这一份）
+    global_memory/                               全局 memory 的图的副本，Agent 发请求时读这里
+    task_memory/                                 主 Agent 的单任务 memory：memory.json 和留下的图
     code/<节点名>/v<版本>.py                     它生成的节点代码
-    runs/<run_id>/                               trace.jsonl、graph.json、nodes/<节点>/<实例>/（node.log、process.log、各端口的引用内容）
+    runs/<run_id>/                               trace.jsonl、graph.json、nodes/<节点>/<实例>/（node.log、process.log、节点 Agent 的 task_memory/、各端口的引用内容）
     robot/                                       机器人层的文件夹：模拟器写，节点和机器人工具读写（docs/robot-interface.md）
 ```
 
@@ -106,7 +108,7 @@
 | 应用 | 每打开一个对话，就在它的文件夹上依次建存储、注册表（`emerge/nodes` 的预制类型 + `config.nodes` 的模块 + 这个对话 `code/` 下的全部版本）、`RuntimeService`、`MainAgent`，再 `Session.create/open`；切换或退出时按相反顺序拆掉。要切到的对话读不出来时，先报错，当前对话不动 | `emerge/application.py:169-256` |
 | 存储 | 一个库只装一个对话，接口不带会话 id；列出对话是只读地扫 `sessions/` 下的文件夹，删除对话是删整个文件夹（04「列出与删除对话」） | `emerge/storage/sqlite.py`；`emerge/agent/session.py:234-253` |
 | Runtime | 运行目录、trace、节点产物都在对话文件夹下；节点进程拿到的 `ctx.session_dir` 就是它 | `emerge/runtime/service.py:122`；`emerge/runtime/context.py:131` |
-| 主 Agent | 文件工具以对话文件夹为根，碰不到工作区的设置和别的对话；记忆、生成代码都写进对话文件夹；模型请求里的相对图片路径也按它读 | `emerge/tools_library/files.py:25-36`；`emerge/agent/agent.py:237` |
+| 主 Agent | 文件工具以对话文件夹为根，碰不到工作区的设置和别的对话；单任务 memory、生成代码都写进对话文件夹；模型请求里的相对图片路径也按它读 | `emerge/tools_library/files.py:25-36`；`emerge/agent/agent.py:237` |
 
 ## 2. 跨模块流程
 
@@ -171,7 +173,7 @@ History 每变一次，`Session` 把对应的写库排进一个后台队列，�
 |---|---|---|
 | 1 | 节点 `ask_main_agent(question)` → bus 盖章、`add_ask` 入库、发 `node.ask`；节点阻塞，等 reply | `runtime/bus.py:446-458` |
 | 2 | FeedbackHandler 立即推 `ask`；`on_feedback` 为它开一个独立 task，不打断当前轮 | `agent/agent.py:303-306` |
-| 3 | `fork_request`：用与主请求相同的 system、工具定义和历史（去掉还没拿到全部结果的最后一条回复），末尾加上问题，`tool_choice="none"` | `agent/agent.py:522-527,547-556,660-667` |
+| 3 | `fork_request`：用与主请求相同的固定开头（system 文本和全局 memory）、工具定义和历史（去掉还没拿到全部结果的最后一条回复），末尾加上问题，`tool_choice="none"` | `agent/agent.py:522-527,547-556,660-667` |
 | 4 | 模型回答 → `runtime.answer` → bus 盖章、写库、回复节点。模型出错时，回一句"按你自己的判断继续" | `agent/agent.py:528-538`；`runtime/bus.py:301-319` |
 | 5 | 问答记录作为 qa 项进 inbox（不计意图），主 Agent 之后能看到自己答过什么 | `agent/agent.py:539-544` |
 
@@ -193,7 +195,7 @@ History 每变一次，`Session` 把对应的写库排进一个后台队列，�
 | 时机 | 主 Agent 层 | 运行层 |
 |---|---|---|
 | 关闭 `Session.close` | `detach`：正在输出的回复取消、不写；正在执行的工具做完，结果照写；同一回复里还没执行的调用补 `not executed: the session closed before this call ran`；分叉被取消；会话保持 `turn_open` | `close_run` → `shutdown(closing=True)`：进程都停下（超时强杀），但不写任何状态、不触发启动边、不关闭输入；运行记 `closed`，`runs.paused` 保留 |
-| 打开 `Session.open` | 从 `messages` 表重建 History；照用存下的 system 快照；`turn_open` 的会话在同一轮里接着做，末尾追加"会话重新打开"和恢复报告；`pending_inputs` 放回 inbox | 每个 `closed` 的运行 `resume_run`：已结束的节点保留；`starting`/`running`/`paused` 的用一个 `replace_node` patch 换成新实例重跑（作用于环境的节点也重跑）；`stopping` 的记 `stopped`；`pending` 的照常等；没回答的提问全部作废；时间线编号和端口版本号接着往下编 |
+| 打开 `Session.open` | 从 `messages` 表重建 History；照用存下的固定开头；`turn_open` 的会话在同一轮里接着做，末尾追加"会话重新打开"和恢复报告；`pending_inputs` 放回 inbox | 每个 `closed` 的运行 `resume_run`：已结束的节点保留；`starting`/`running`/`paused` 的用一个 `replace_node` patch 换成新实例重跑（作用于环境的节点也重跑）；`stopping` 的记 `stopped`；`pending` 的照常等；没回答的提问全部作废；时间线编号和端口版本号接着往下编 |
 
 位置：`emerge/agent/session.py:95-137`；`emerge/agent/agent.py:398-443`；`emerge/agent/loop.py:127-136`；`emerge/runtime/checkpoint.py:111-177`；`emerge/runtime/supervisor.py:212-324`。各状态的处理见 06「关闭时节点状态 → 打开后」。
 
@@ -207,9 +209,9 @@ History 每变一次，`Session` 把对应的写库排进一个后台队列，�
 |---|---|---|---|---|
 | A1 | `wait_for_run_permission()` 没暂停时直接返回 `True`，不让出事件循环；而暂停、停止指令要等事件循环运行 `receive` 才生效 | 循环体只做同步工作（比如阻塞的 IK 调用、`time.sleep`）、只靠这个调用当检查点的节点，永远收不到暂停和停止：`stop_timeout` 后被强杀，teardown 不跑。在开头加 `await asyncio.sleep(0)` 即可 | `emerge/runtime/context.py:361-366`；`emerge/runtime/bus.py:136` | 代码 + 实验 |
 | A2 | 重试只按 HTTP 状态码判断。Anthropic 在流中途用 `event: error` 发来的错误（如 `overloaded_error`），SDK 按原响应的 200 构造异常 | Claude 负载高时常见的过载错误不重试，一次失败就报 `ModelError` | `emerge/models/retry.py:59-65` | 代码 + 实验 |
-| A3 | 图片在消息里只存路径，每次构造请求时才读文件 | 历史里引用过的图片一旦被删或移走，之后每次请求都失败，直到压缩把那一轮去掉。记忆刷新会删掉 MEMORY.md 不再引用的图片（`read_file` 读过的记忆图片就在历史里）；节点覆盖或删除自己的产物也会触发 | `emerge/models/base.py:180-190`；`emerge/agent/memory.py:148-152` | 代码 + 实验 |
+| A3 | 图片在消息里只存路径，每次构造请求时才读文件 | 历史里引用过的图片一旦被删或移走，之后每次请求都失败，直到压缩把那一轮去掉。节点覆盖或删除自己的产物会触发。memory 不会：全局 memory 的图按内容复制进对话，单任务 memory 删条目时图片文件留着（2026-11-25） | `emerge/models/base.py:180-190` | 代码 + 实验 |
 | A4 | 一轮开始时记下的 `turn_index` 是绝对下标；同一轮里压缩把 ≥2 轮并成 1 轮后，轮数变少 | 这时中断或取消，`truncate_to_turn_count(turn_index)` 什么都不删：被取消的半轮留在 History 和库里，可能留下没有结果的 tool_call，之后每次请求都带着它 | `emerge/agent/loop.py:98,121,145,151`；`emerge/agent/messages.py:76-81` | 代码 + 实验 |
-| A5 | 记忆检索切词的正则 `[CJK]+\|[^\s]+` 会把紧跟在字母、数字、标点后面的汉字并进同一个词，而索引里汉字是逐字分开的 | "UR5机械臂"、"v2发布"、"偏好，颜色"查不到；查询里有单独的符号（"偏好。"）时整个查询落空 | `emerge/storage/sqlite.py:69,1034-1045` | 代码 + 实验 |
+| A5 | 已不存在：2026-11-25 记忆改成全局 memory 和单任务 memory，记忆检索和它的切词一起去掉了 | — | — | — |
 | A6 | 控制通道的 `else` 分支接住 interrupt、pause、resume 以外的任何字符串，按 stop 执行；`ControlAction` 只是类型注解 | TUI 只传四个固定的字符串（`tui/app.py:464-467`），不会出错；别的调用方传一个拼错的命令（如 `"Pause"`）会停掉整个运行。要在入口校验 | `emerge/agent/control.py:113-121` | 代码 + 实验 |
 | A7 | 打开会话时，`load_pinned_code` 只在"注册表里已有来自文件的当前实现"时才把它还原 | 全新进程里生成类型都还没注册，加载的固定版本就成了当前实现：只固定 v1 时，即使 v2 存在，目录也显示 v1，之后不写 `code` 的新节点会固定到 v1。应用打开对话时先用 `load_registry` 把对话文件夹 `code/` 下各类型的全部版本按顺序注册（最新的成为当前实现），再打开会话，所以经应用打开时不会发生（`emerge/application.py:259-275`） | `emerge/runtime/checkpoint.py:180-193`；`emerge/graph/registry.py:203` | 代码 + 实验 |
 

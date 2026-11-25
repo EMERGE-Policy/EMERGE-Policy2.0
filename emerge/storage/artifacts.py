@@ -4,16 +4,19 @@ A workspace holds the settings every conversation shares, and one folder per con
 everything that conversation has. The layout is the contract other packages rely on:
 
     config.json, AGENTS.md, USER.md                 the settings, shared by every conversation
+    memory/MEMORY.md                                 the global memory, given to every agent (agent/memory.py)
     sessions/<session_id>/                           one conversation, all of it:
         .emerge/state.db                                 its database
         trace.jsonl                                      its events outside any run
-        memory/MEMORY.md, memory/asset/                  its memory
+        global_memory/                                   the global memory's images, as its agents were given them
+        task_memory/                                     the main agent's task memory (agent/memory.py)
         code/<node_name>/v<version>.py                   node code generated in it
         runs/<run_id>/                                   a run's root, with trace.jsonl
         runs/<run_id>/graph.json                         the main agent's draft of the graph
         runs/<run_id>/nodes/<node_id>/<instance_id>/     one node instance's artifacts, with
             node.log                                         its log (runtime/transcript.py)
             process.log                                      what its process wrote to stdout and stderr itself
+            task_memory/                                     its agent's task memory, when it has an agent
         runs/<run_id>/nodes/<node_id>/<instance_id>/<port>/<key>/   what one `Ref` points at
         images/<node_id>/                                images an agent made (tools_library/images.py)
 
@@ -25,7 +28,6 @@ stops at the key directory.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -106,19 +108,6 @@ def ref_dir(session_dir: Path, run_id: str, ref: Ref) -> Path:
     return node_dir(session_dir, run_id, ref.producer, ref.producer_instance) / ref.port / ref.key
 
 
-def memory_dir(session_dir: Path) -> Path:
-    """Where the conversation's memory keeps its file and images."""
-    return session_dir / "memory"
-
-
-def memory_file(session_dir: Path) -> Path:
-    return memory_dir(session_dir) / "MEMORY.md"
-
-
-def memory_asset_dir(session_dir: Path) -> Path:
-    return memory_dir(session_dir) / "asset"
-
-
 def code_dir(session_dir: Path) -> Path:
     return session_dir / "code"
 
@@ -137,27 +126,6 @@ def ensure_node_dir(session_dir: Path, run_id: str, node_id: str, instance_id: s
     directory = node_dir(session_dir, run_id, node_id, instance_id)
     directory.mkdir(parents=True, exist_ok=True)
     return directory
-
-
-# -- memory images ----------------------------------------------------------
-
-
-def copy_memory_asset(session_dir: Path, source: Path | str) -> str:
-    """Copy an image into the memory's asset folder and return its path relative to the conversation.
-
-    The file is named by the hash of its content, so copying the same image twice leaves one file.
-    Copying rather than pointing at the original: a node may overwrite the file it produced, and
-    the memory would silently start showing something else.
-    """
-    src = Path(source)
-    data = src.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    directory = memory_asset_dir(session_dir)
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / f"{digest}{src.suffix.lower()}"
-    if not target.exists():
-        target.write_bytes(data)
-    return target.relative_to(session_dir).as_posix()
 
 
 # -- generated code ---------------------------------------------------------

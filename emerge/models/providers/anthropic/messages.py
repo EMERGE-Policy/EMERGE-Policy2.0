@@ -175,7 +175,9 @@ class AnthropicMessagesProvider(ModelProvider):
         if any(key in extra for key in ("tools", "system", "messages")):
             # Raw content overrides may use other SDK shapes and their own breakpoint policy.
             return params | extra
-        return _cache_breakpoints(params | extra)
+        # The preamble past the system text opens the first user message, one block per part.
+        preamble = request.messages[: request.preamble_messages]
+        return _cache_breakpoints(params | extra, sum(len(m.content) for m in preamble if m.role != "system"))
 
     def _messages(self, request: ModelRequest) -> tuple[str, list[dict[str, Any]]]:
         system: list[str] = []
@@ -259,14 +261,18 @@ class AnthropicMessagesProvider(ModelProvider):
         )
 
 
-def _cache_breakpoints(params: dict[str, Any]) -> dict[str, Any]:
+def _cache_breakpoints(params: dict[str, Any], preamble_blocks: int) -> dict[str, Any]:
     """Keep stable prefixes reusable independently of the automatic end-of-history breakpoint.
 
-    Anthropic writes only at breakpoints and looks back at most 20 blocks from each one. A changed
-    tool_choice (node questions) or image presence invalidates messages, but not tools/system;
-    compaction can change system while tools stay reusable. The user message before the latest
-    assistant is the previous model request's end, even after a large batch of tool results/notices.
-    Three explicit points plus the automatic one fit the API's four-point limit.
+    Anthropic writes only at breakpoints and looks back at most 20 blocks from each one. The stable
+    prefixes end at the tools, at the system text, and at the end of the preamble when it goes past the
+    system text: the global memory, whose `preamble_blocks` blocks open the first user message. The two
+    longest get a point; the one of the preamble lets every agent with the same tools and preamble, in any
+    conversation, reuse it. A changed tool_choice (node questions) or image presence invalidates messages,
+    but not tools/system; compaction can change system while tools stay reusable, which is lost only when
+    there is a global memory. The user message before the latest assistant is the previous model request's
+    end, even after a large batch of tool results/notices. Three explicit points plus the automatic one fit
+    the API's four-point limit.
 
     A caller supplying explicit breakpoints or raw body overrides owns that policy. Never mutate
     native items in history: their contents must replay verbatim on subsequent requests.
@@ -283,12 +289,17 @@ def _cache_breakpoints(params: dict[str, Any]) -> dict[str, Any]:
         return params
 
     params = deepcopy(params)
+    stable: list[dict[str, Any]] = []
     if tools:
-        params["tools"][-1]["cache_control"] = dict(control)
+        stable.append(params["tools"][-1])
     if system:
         if isinstance(system, str):
             params["system"] = [{"type": "text", "text": system}]
-        params["system"][-1]["cache_control"] = dict(control)
+        stable.append(params["system"][-1])
+    if preamble_blocks:
+        stable.append(params["messages"][0]["content"][preamble_blocks - 1])
+    for block in stable[-2:]:
+        block["cache_control"] = dict(control)
     seen_assistant = False
     for message in reversed(params["messages"]):
         if message["role"] == "assistant":

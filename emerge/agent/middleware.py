@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING
 
 from emerge.agent.context import Compactor, ContextBuilder, RequestBuilder
+from emerge.agent.memory import TaskMemory
 from emerge.agent.messages import History, strip_thinking
 from emerge.agent.state import TurnContext
 from emerge.agent.tool import ToolResult
@@ -107,6 +108,10 @@ class RecentImages(AgentMiddleware):
     nothing of it. The history keeps every image; only what is sent changes, as in Anthropic's computer-use
     demo, which takes its older screenshots out in chunks.
 
+    The preamble (the system text and the global memory, agent/context.py) is left as it is: it must stay
+    the same in every request, so its images neither count toward `limit` nor are ever taken out. Every other
+    image counts, those a task memory keeps included.
+
     Anthropic thinking blocks after the first image taken out are dropped, as compaction drops them: a
     thinking block's signature no longer matches once the text before it has changed. A request an agent
     builds outside its loop on the same history (the main agent's side requests) goes through `apply` too,
@@ -122,14 +127,15 @@ class RecentImages(AgentMiddleware):
 
     def apply(self, request: ModelRequest) -> ModelRequest:
         """`request` as it is sent: with all but its most recent images as lines naming their files."""
-        count = sum(len(message.images) for message in request.messages)
+        start = request.preamble_messages
+        count = sum(len(message.images) for message in request.messages[start:])
         if count < self.limit:
             return request
         batch = self.limit - self.keep
         hidden = (count - self.keep) // batch * batch
         changed = False
-        messages: list[Message] = []
-        for message in request.messages:
+        messages: list[Message] = request.messages[:start]
+        for message in request.messages[start:]:
             if changed:
                 message = strip_thinking(message)
             if hidden and message.images:
@@ -150,8 +156,8 @@ class CompactionMiddleware(AgentMiddleware):
     """Compacts the history in `before_model` and records exact usage after every response.
 
     This is the only middleware allowed to change the history before its end: it replaces older turns
-    with a summary, drops their images and strips thinking blocks from the turns that stay.
-    `RecentImages` changes only what a request sends of it.
+    with a summary followed by the task memory (`Compactor`), drops the images of those turns and strips
+    thinking blocks from the turns that stay. `RecentImages` changes only what a request sends of it.
     """
 
     def __init__(
@@ -161,6 +167,7 @@ class CompactionMiddleware(AgentMiddleware):
         history: History,
         builder: RequestBuilder,
         *,
+        task_memory: TaskMemory,
         max_context_tokens: int,
         compact_threshold: float = 0.8,
         keep_ratio: float = 0.5,
@@ -170,6 +177,7 @@ class CompactionMiddleware(AgentMiddleware):
         self.compactor = Compactor(
             client,
             context,
+            task_memory=task_memory,
             max_context_tokens=max_context_tokens,
             compact_threshold=compact_threshold,
             keep_ratio=keep_ratio,

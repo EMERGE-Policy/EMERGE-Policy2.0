@@ -4,11 +4,10 @@
     files       editing the conversation's files
     graph       committing the graph file, looking at the graph, generated node code
     execution   the current run: starting it, looking at it, pausing, stopping, messaging nodes
-    memory      the conversation's memory
 
-They are the main agent's because they work on what only it has (the runtime, the node types, the
-conversation's memory) or speak of its work alone (the graph file, node code). It also takes the library's
-tools, which any agent may take (emerge/tools_library/): agent.py gives it all of them, in one order. Each
+They are the main agent's because they work on what only it has (the runtime, the node types) or speak
+of its work alone (the graph file, node code). It also takes the library's tools, which any agent may
+take (emerge/tools_library/), its task memory's among them: agent.py gives it all of them, in one order. Each
 module lists its tools in `TOOLS`. A tool's first parameter is the turn's context, `ctx: TurnContext[MainAgentDeps]`,
 handed to it at every call: it reaches what it works on through `ctx.deps`, and the model never sees it
 (agent/tool.py).
@@ -33,7 +32,6 @@ from emerge.graph.node import MAIN_AGENT_ID
 from emerge.runtime.run import ENDED_STATUSES
 
 if TYPE_CHECKING:
-    from emerge.agent.memory import MemoryStore
     from emerge.agent.session import Session
     from emerge.graph.registry import NodeRegistry
     from emerge.runtime.service import RuntimeService
@@ -52,7 +50,6 @@ class MainAgentDeps:
     runtime: RuntimeService
     registry: NodeRegistry
     session: Session
-    memory: MemoryStore
     # Per run, the commit refused last, as (graph version, digest of the file, replace): the same file is not
     # sent again unchanged.
     refused_commits: dict[str, tuple[int, str, tuple[str, ...]]] = field(default_factory=dict)

@@ -15,8 +15,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from emerge.models.types import Message, NativeItem
 
-SUMMARY_PREFIX = "[Earlier conversation, compacted]\n\n"
-
 _THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
 
 
@@ -92,8 +90,9 @@ class History:
         if self._listener is not None and count < stop:
             self._listener.turns_dropped(count, stop)
 
-    def compact(self, count: int, summary: str) -> None:
-        """Replace the first `count` turns with one summary turn and strip thinking from every turn.
+    def compact(self, count: int, summary: Message) -> None:
+        """Replace the first `count` turns with one summary turn, `summary` its only message, and strip thinking
+        from every turn.
 
         The listener hears it once, with the result: the kept turns as they are sent from now on.
         """
@@ -105,12 +104,11 @@ class History:
 
     # The two steps of `compact`. Neither tells the listener: it hears the finished compaction.
 
-    def replace_oldest_turns_with_summary(self, count: int, summary: str) -> None:
+    def replace_oldest_turns_with_summary(self, count: int, summary: Message) -> None:
         """Replace the first `count` turns with one summary turn. Compaction only."""
         if not 0 < count <= len(self.turns):
             raise ValueError(f"cannot replace {count} of {len(self.turns)} turns")
-        text = SUMMARY_PREFIX + summary.strip()
-        self.turns = [Turn(messages=[Message.user(text)], summary=True), *self.turns[count:]]
+        self.turns = [Turn(messages=[summary], summary=True), *self.turns[count:]]
 
     def strip_thinking(self) -> None:
         """Drop Anthropic thinking blocks from every turn; run after compaction changed the prefix."""

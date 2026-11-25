@@ -134,6 +134,10 @@ class Usage(_Model):
 
 class ModelRequest(_Model):
     messages: list[Message]
+    # How many of the messages, from the first, are the agent's preamble (its system text, then the global memory):
+    # the same in every request until compaction rebuilds it (agent/context.py). A provider that caches only at
+    # breakpoints it is given puts one at its end, so agents with the same preamble share its cache.
+    preamble_messages: int = 0
     tools: list[ToolSpec] = []
     # Extra native items appended verbatim after the converted messages.
     native_items: list[NativeItem] = []

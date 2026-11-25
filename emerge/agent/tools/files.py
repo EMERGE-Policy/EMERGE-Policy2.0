@@ -1,10 +1,9 @@
 """Editing the conversation's files the way a coding agent does.
 
 The main agent draws and changes the graph by editing `runs/<run_id>/graph.json` with these tools
-and then committing it; generated node code and MEMORY.md can be edited the same way. Editing a
-file changes nothing by itself: the graph file waits for `commit_graph`, code for
-`register_node_code`, and memory is re-indexed the next time it is searched. Reading is the
-library's `read_file`, and paths follow its rules (emerge/tools_library/files.py).
+and then committing it; generated node code can be edited the same way. Editing a file changes
+nothing by itself: the graph file waits for `commit_graph`, code for `register_node_code`. Reading
+is the library's `read_file`, and paths follow its rules (emerge/tools_library/files.py).
 """
 
 from __future__ import annotations
@@ -92,6 +91,4 @@ def _how_edit_takes_effect(target: Path, root: Path) -> str:
         return "The graph file is a draft: nothing changes in the run until commit_graph."
     if parts[:1] == ("code",):
         return "Code takes effect only once registered with register_node_code."
-    if target.name == "MEMORY.md":
-        return "Memory searches see it right away; the system prompt picks it up after the next compaction."
     return "Writing a file has no effect on the run by itself."

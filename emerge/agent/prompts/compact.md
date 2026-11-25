@@ -16,6 +16,7 @@ Rules:
 - Preserve exact names, paths, numbers, and error text; paraphrase everything else.
 - Drop small talk, repeated explanations and superseded plans.
 - Images cannot be kept; note what an image showed if it mattered.
+- The task memory (what the `[Task memory]` parts show) is kept on its own and follows your summary word for word: do not repeat it.
 - If something is uncertain, say so explicitly instead of guessing.
 
 Conversation to summarize:

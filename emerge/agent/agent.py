@@ -5,20 +5,24 @@ stays resident while its session is open: it sleeps until something reaches its 
 as one turn, and sleeps again. It never blocks in a tool waiting for nodes; what happens in the run
 reaches it as notifications (see inbox.py).
 
-- System text, built when the session starts and rebuilt only after compaction: prompts/system.md,
-  graph.md, the workspace's AGENTS.md and USER.md, then prompts/memory.md followed by the
-  conversation's MEMORY.md. Edits to those files take effect at the next compaction or in a new
+- Preamble, built when the session starts and rebuilt only after compaction: the system text
+  (prompts/system.md, graph.md, the workspace's AGENTS.md and USER.md), then the workspace's global
+  memory (agent/memory.py). Edits to those files take effect at the next compaction or in a new
   session. What each tool does is not in it: every tool's definition says that itself (agent/tool.py).
-- Everything the agent reads and writes for the conversation (files, memory, runs) is inside the
-  conversation's folder, `storage.session_dir`; only the settings come from the workspace.
+- Its task memory is the conversation's, in `task_memory/`: it changes it with the memory tools
+  (tools_library/memory.py), and compaction keeps it word for word after the summary.
+- Everything the agent reads and writes for the conversation (files, task memory, runs) is inside the
+  conversation's folder, `storage.session_dir`; only the settings and the global memory come from the
+  workspace.
 - Runtime info: the current run's summary and whether its graph file holds uncommitted edits,
   appended to the conversation whenever it changed (never put into the system text).
 - Middleware, outermost first: `TurnControl` (so a turn can be interrupted), `StaleCallGuard` (a call
   the model decided on before the user's latest message or command does not run: the model decides
   again, having read it), `Approval` (the permission modes of agent/permissions.py: in `ask`, a call
   that needs approval waits for the user), `PromptCacheKey`, compaction, and `RecentImages` (a request
-  carries only its most recent images, `config.agent.max_images` and `keep_images`; innermost, so it
-  works on the request compaction rebuilt). The side requests go through `RecentImages` too.
+  carries only its most recent images, `config.agent.max_images` and `keep_images`, besides the preamble's;
+  innermost, so it works on the request compaction rebuilt). The side requests go through `RecentImages`
+  too.
 - Tools are its own, the plain functions of agent/tools/, and those it takes from the library
   (emerge/tools_library/); each is handed the turn's `TurnContext`, whose `deps` is this conversation's
   `MainAgentDeps`. The interface asks the user through `approver`; without one, a call that needs
@@ -46,7 +50,7 @@ from emerge.agent.context import ContextBuilder, Instruction, RequestBuilder, ca
 from emerge.agent.control import ControlAction, Controller, ControlResult, TurnControl
 from emerge.agent.inbox import Inbox, InboxItem, to_messages
 from emerge.agent.loop import AgentLoop, TurnResult
-from emerge.agent.memory import MemoryStore
+from emerge.agent.memory import TaskMemory, load_global_memory
 from emerge.agent.messages import History
 from emerge.agent.middleware import (
     AgentMiddleware,
@@ -59,7 +63,7 @@ from emerge.agent.middleware import (
 from emerge.agent.permissions import Approval, Approver, PermissionMode
 from emerge.agent.state import TurnContext, TurnLimits
 from emerge.agent.tool import Tool, ToolResult, Toolset, error_result
-from emerge.agent.tools import MainAgentDeps, catalog, execution, files, graph, memory
+from emerge.agent.tools import MainAgentDeps, catalog, execution, files, graph
 from emerge.callbacks import CallbackView, EventEmitter
 from emerge.config import WorkspaceConfig
 from emerge.events import Event
@@ -78,6 +82,7 @@ from emerge.tools_library import compute as library_compute
 from emerge.tools_library import files as library_files
 from emerge.tools_library import images as library_images
 from emerge.tools_library import robot as library_robot
+from emerge.tools_library.memory import make_task_memory_tools
 
 if TYPE_CHECKING:
     from emerge.agent.session import Session
@@ -236,7 +241,7 @@ class MainAgent:
         be set later, as the interface attaches.
         """
         self.config = config
-        # The conversation's folder, where its files, memory and runs live.
+        # The conversation's folder, where its files, task memory and runs live.
         self.session_dir = storage.session_dir
         self.storage = storage
         self.runtime = runtime
@@ -336,18 +341,17 @@ class MainAgent:
         session.agent = self
         self.inbox = Inbox(session.record.intent_count)
         self.usage = session.record.usage
-        self.memory = MemoryStore(self.storage, self.session_dir)
-        await self.memory.refresh()
+        # The main agent's folder is the conversation's.
+        task_memory = TaskMemory(self.session_dir, agent_dir=self.session_dir)
         self.context = ContextBuilder(
-            self._instructions(), runtime_info=self._runtime_info, system=session.record.system
+            self._instructions(),
+            global_memory=lambda: load_global_memory(self.config.memory_md, self.session_dir),
+            runtime_info=self._runtime_info,
+            preamble=session.record.preamble,
         )
         # What the tools work on: the deps of every turn's context.
         self.deps = MainAgentDeps(
-            session_dir=self.session_dir,
-            runtime=self.runtime,
-            registry=self.registry,
-            session=session,
-            memory=self.memory,
+            session_dir=self.session_dir, runtime=self.runtime, registry=self.registry, session=session
         )
         # Its own tools and the library's it takes, in the order the model is shown them.
         self.tools = Toolset(
@@ -360,7 +364,7 @@ class MainAgent:
                 *files.TOOLS,
                 *graph.TOOLS,
                 *execution.TOOLS,
-                *memory.TOOLS,
+                *make_task_memory_tools(task_memory),
                 *self.extra_tools,
             ]
         )
@@ -382,6 +386,7 @@ class MainAgent:
             self.context,
             self.history,
             self.builder,
+            task_memory=task_memory,
             max_context_tokens=self.config.agent.max_context_tokens,
             compact_threshold=self.config.agent.compact_threshold,
         )
@@ -400,10 +405,10 @@ class MainAgent:
             callbacks=self.events,
             stream=self.stream,
         )
-        session.system_source = self.context.get_system_prompt
+        session.preamble_source = self.context.get_preamble
         self.history.set_listener(session)
-        if session.record.system is None:
-            session.save_system(self.context.get_system_prompt())
+        if session.record.preamble is None:
+            session.save_preamble(self.context.get_preamble())
         self._status = "sleeping"
 
     async def start(
@@ -585,13 +590,7 @@ class MainAgent:
             lambda: _prompt("graph.md"),
             lambda: _contents(config.agents_md, "AGENTS.md", "workspace instructions from the user"),
             lambda: _contents(config.user_md, "USER.md", "about the user"),
-            self._memory_text,
         ]
-
-    def _memory_text(self) -> str:
-        path = self.memory.path.relative_to(self.session_dir).as_posix()
-        text = self.memory.read().strip()
-        return f"{_prompt('memory.md')}\n\nContents of {path}:\n\n{text or '(empty)'}"
 
     def _runtime_info(self) -> str:
         info = self._run_info()

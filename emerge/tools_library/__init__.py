@@ -4,9 +4,11 @@
     files     finding, searching and reading the conversation's files
     images    cropping, zooming, annotating and putting side by side the conversation's images
     compute   computing with the numbers, vectors and matrices an agent gives, frames included
+    memory    the agent's task memory: adding to it, editing it, deleting from it
 
 A tool belongs here when it needs nothing of the agent calling it but `LibraryDeps` (the conversation's
-folder, the run the agent acts in, the node it is) and what it says holds for any agent: its docstring and
+folder, the run the agent acts in, the node it is), or, as the memory tools, what the agent hands the
+function that makes them (its own task memory), and what it says holds for any agent: its docstring and
 errors never name a tool only one agent has. What holds for one agent alone, that there is no run yet say,
 that agent's deps or tools say. Any other tool is one agent's own and lives with it: the main agent's are in
 emerge/agent/tools/, the robot agent's in emerge/nodes/robot_agent/tools/. Each agent takes the library tools

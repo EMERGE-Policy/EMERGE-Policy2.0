@@ -6,9 +6,10 @@
 |---|---|
 | `messages.py` | 按轮组织的对话历史 `History` / `Turn`、监听者协议 `HistoryListener`、去掉 thinking |
 | `tool.py` | `@tool` → `Tool`（参数模型、JSON schema、`invoke`），`Toolset`，`ToolResult`，`error_result` |
-| `middleware.py` | 中间件基类 `AgentMiddleware`、洋葱链 `MiddlewareChain`、`CompactionMiddleware` |
+| `middleware.py` | 中间件基类 `AgentMiddleware`、洋葱链 `MiddlewareChain`、`CompactionMiddleware`、`RecentImages` |
 | `state.py` | 每轮预算 `TurnLimits`、每轮上下文 `TurnContext` |
-| `context.py` | system 组装与缓存、运行信息追加、请求组装 `RequestBuilder`、压缩 `Compactor`、`call_model`、`transcript` |
+| `context.py` | 固定开头（system 文本，后面跟全局 memory）的组装与缓存、运行信息追加、请求组装 `RequestBuilder`、压缩 `Compactor`（摘要后接单任务 memory）、`call_model`、`transcript` |
+| `memory.py` | 全局 memory（`load_global_memory`）、单任务 memory（`TaskMemory`）；见下文"memory.py" |
 | `loop.py` | `AgentLoop`：一轮内的模型/工具循环，以及取消、关闭、续跑和事件 |
 | `skills.py`、`prompts/compact.md` | 读取 agent 自带的 skill；压缩摘要用的提示词 |
 
@@ -34,9 +35,9 @@
 | `native_items()` | 汇总所有消息上的原生 item | 目前没有调用方。原生 item 跟着产生它的 assistant 消息送回，`ModelRequest.native_items` 保持为空 |
 | `truncate_to_turn_count(count)` | 只保留前 `count` 轮 | 用于回滚没完成的轮 |
 | `awaiting_tool_results()` | 最后一轮里最后一条回复的工具调用是否还没都得到结果 | 主 Agent 和 robot_agent 在边界上往历史里插消息之前都先查它：provider 只接受紧跟在调用后面的工具结果 |
-| `compact(count, summary)` | 前 `count` 轮换成一个摘要轮，然后对所有轮去 thinking | 只用于压缩 |
+| `compact(count, summary)` | 前 `count` 轮换成一个摘要轮，`summary`（一条消息）是它唯一的消息，然后对所有轮去 thinking | 只用于压缩；摘要消息由 `Compactor` 拼好 |
 | `replace_oldest_turns_with_summary(count, summary)`、`strip_thinking()` | `compact` 拆开的两步 | 单独调用时不通知监听者 |
-| `SUMMARY_PREFIX` | `"[Earlier conversation, compacted]\n\n"` | 摘要轮里只有一条 user 消息 `SUMMARY_PREFIX + summary.strip()`，永远是第 0 轮 |
+| `SUMMARY_PREFIX`（在 context.py） | `"[Earlier conversation, compacted]\n\n"` | 摘要轮里只有一条 user 消息：`SUMMARY_PREFIX + 摘要 + 空行 + 单任务 memory 全文`，带着单任务 memory 的图，永远是第 0 轮 |
 
 ### 监听者 `HistoryListener`
 
@@ -281,28 +282,29 @@
 
 ## context.py
 
-这个文件负责让请求前缀保持稳定：`ContextBuilder` 组装并缓存 system，并负责追加运行信息；`RequestBuilder` 是唯一组装请求的地方；`Compactor`（见下一节）是唯一会改写前缀的操作。`AgentLoop` 每次调用模型前都用到它们，主 Agent 处理节点提问的旁路请求也用 `RequestBuilder.build()`（`emerge/agent/agent.py:553`）。
+这个文件负责让请求前缀保持稳定：`ContextBuilder` 组装并缓存固定开头（preamble：system 文本，后面跟全局 memory 那条 user 消息），并负责追加运行信息；`RequestBuilder` 是唯一组装请求的地方；`Compactor`（见下一节）是唯一会改写前缀的操作。`AgentLoop` 每次调用模型前都用到它们，主 Agent 处理节点提问的旁路请求也用 `RequestBuilder.build()`（`emerge/agent/agent.py:553`）。
 
 ### `ContextBuilder`
 
 | 字段/方法 | 含义 | 约束/默认 |
 |---|---|---|
 | `instructions` | 按顺序排列的指令片段，每段是 `str` 或返回 `str` 的回调 | 拷贝成 list |
+| `global_memory` | 回调，返回全局 memory 那条消息，没有时返回 `None`（主 Agent 和 robot_agent 都传 `load_global_memory(工作区的 memory/MEMORY.md, 对话文件夹)`） | 必填 |
 | `runtime_info` | 运行信息回调 | 默认 `None` |
-| `system`（构造参数） | 直接作为缓存的 system 文本，不再组装 | 默认 `None`。主 Agent 传入会话记录里存的 system（`emerge/agent/agent.py:332-334`） |
-| `get_system_prompt()` | 缓存为 `None` 时组装一次，之后一直返回缓存 | |
-| `rebuild_system_prompt()` | 清空"上次追加的运行信息"，然后重新组装：所有片段回调都会重新求值，比如重读 `MEMORY.md` | 只有 `Compactor.compact` 调用它（`emerge/agent/context.py:183`） |
+| `preamble`（构造参数） | 直接作为缓存的固定开头，不再组装 | 默认 `None`。主 Agent 传入会话记录里存的固定开头 |
+| `get_preamble()` | 缓存为 `None` 时组装一次，之后一直返回缓存；交出消息的元组 | |
+| `rebuild_preamble()` | 清空"上次追加的运行信息"，然后重新组装：所有片段回调和 `global_memory` 都会重新求值，比如重读 AGENTS.md 和全局 memory | 只有 `Compactor.compact` 调用它 |
 | `append_runtime_info(history)` | 见下面的运行信息表 | 返回这次是否追加了 |
 
-### system 组装
+### 固定开头的组装
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| 怎么组装 | 按顺序求值（回调就调用一次），每段 `strip()`，空段跳过，段之间用 `"\n\n"` 连接（实测：`"  A  "`、`""`、`" B "` 得到 `"A\n\nB"`） | `emerge/agent/context.py:70-76` |
-| 第二次及以后的请求 | 直接用缓存，片段回调不再被调用（实测只调了一次） | `emerge/agent/context.py:44-47` |
-| 构造时给了 `system`（包括空串 `""`） | 直接使用，不组装，直到压缩后重建；给的是 `""` 时请求里没有 system 消息（实测） | `emerge/agent/context.py:41, 45, 94-95` |
-| 组装出来是空串 | 请求里没有 system 消息 | `emerge/agent/context.py:94-95` |
-| 某个片段回调抛异常 | 异常传给调用方。如果发生在第一次请求，这一轮失败；如果发生在压缩时，历史已经压缩了但 system 没更新，这一轮也失败 | `emerge/agent/context.py:52, 73, 180-183` |
+| system 文本怎么组装 | 按顺序求值（回调就调用一次），每段 `strip()`，空段跳过，段之间用 `"\n\n"` 连接（实测：`"  A  "`、`""`、`" B "` 得到 `"A\n\nB"`） | `ContextBuilder._build` |
+| 固定开头是什么 | `system` 消息（system 文本非空时才有），后面跟 `global_memory()` 交出的消息（不是 `None` 时才有） | 同上 |
+| 第二次及以后的请求 | 直接用缓存，片段回调和 `global_memory` 不再被调用 | `get_preamble` |
+| 构造时给了 `preamble` | 直接使用，不组装，直到压缩后重建 | `__init__`、`get_preamble` |
+| 某个片段回调抛异常 | 异常传给调用方。如果发生在第一次请求，这一轮失败；如果发生在压缩时，历史已经压缩了但固定开头没更新，这一轮也失败 | `_build`、`Compactor.compact` |
 
 ### 运行信息
 
@@ -324,16 +326,16 @@
 | 字段/方法 | 含义 | 约束/默认 |
 |---|---|---|
 | `tools` | 构造时拷贝的 `ToolSpec` 列表 | 之后不再变化（见 tool.py 的 `Toolset` 表） |
-| `build()` | 消息 = `[Message.system(system)]`（system 非空时才有）+ `history.flatten_messages()`；`tools` 每次是新列表，但里面是同一批 `ToolSpec` 对象 | `native_items` 留空，原生 item 跟着 assistant 消息送回 |
-| `rebuild(request)` | 重新 `build()` 一次，只替换 `messages` 和 `tools`，`tool_choice`、`temperature`、`cache_key`、`extra` 等保持不变（实测） | 压缩后由 `CompactionMiddleware.before_model` 调用 |
+| `build()` | 消息 = 固定开头 + `history.flatten_messages()`；`preamble_messages` 记下固定开头有几条，Anthropic provider 据此把缓存断点打在它末尾；`tools` 每次是新列表，但里面是同一批 `ToolSpec` 对象 | `native_items` 留空，原生 item 跟着 assistant 消息送回 |
+| `rebuild(request)` | 重新 `build()` 一次，只替换 `messages`、`tools` 和 `preamble_messages`，`tool_choice`、`temperature`、`cache_key`、`extra` 等保持不变（实测） | 压缩后由 `CompactionMiddleware.before_model` 调用 |
 
 ### 前缀稳定靠什么
 
 | 前缀部分 | 怎么保持不变 | 唯一的例外 |
 |---|---|---|
-| system | 缓存起来，只在压缩后重建 | 压缩 |
+| 固定开头（system 文本、全局 memory） | 缓存起来，只在压缩后重建；主 Agent 还把它存进库，重开对话原样用 | 压缩 |
 | 工具列表 | 在 `RequestBuilder` 构造时固定，顺序就是注册顺序 | 无 |
-| 消息 | 两次压缩之间 History 只在末尾追加；会变化的内容（运行信息）作为新消息追加，不放进 system | 压缩（折叠旧轮、去 thinking）；取消回滚只删除末尾的轮 |
+| 消息 | 两次压缩之间 History 只在末尾追加；会变化的内容（运行信息、单任务 memory 的增删改）作为新消息或工具结果追加，不放进固定开头 | 压缩（折叠旧轮、去 thinking）；取消回滚只删除末尾的轮 |
 | 调用方追加的消息 | boundary hook 用 `append_messages_to_current_turn` 追加到末尾；循环不检查它追加在什么位置 | — |
 
 ### `call_model(client, request, *, stream=True)`
@@ -347,7 +349,7 @@
 
 ## 压缩：`Compactor`（context.py）、`CompactionMiddleware`（middleware.py）、prompts/compact.md
 
-`Compactor` 把较早的若干轮交给模型写成摘要，再用一个摘要轮替换它们；`CompactionMiddleware` 在每次调用模型前判断要不要压缩，并维护精确的 token 计数。主 Agent 从配置读 `max_context_tokens` 和 `compact_threshold`，`keep_ratio` 用默认值 0.5（`emerge/agent/agent.py:372-379`）。
+`Compactor` 把较早的若干轮交给模型写成摘要，再用一个摘要轮替换它们，摘要后面原样接着这个 agent 的单任务 memory 全文和图（构造参数 `task_memory`）；`CompactionMiddleware` 在每次调用模型前判断要不要压缩，并维护精确的 token 计数。主 Agent 从配置读 `max_context_tokens` 和 `compact_threshold`，`keep_ratio` 用默认值 0.5（`emerge/agent/agent.py:372-379`）。
 
 ### 参数
 
@@ -364,7 +366,7 @@
 
 | 方法 | 做什么 | 位置 |
 |---|---|---|
-| `__init__` | 建一个 `Compactor(client, context, max_context_tokens, compact_threshold, keep_ratio)`，保存 `history` 和 `builder`；`_sent_messages` 和 `_input_tokens` 初始为 0 | `emerge/agent/middleware.py:105-126` |
+| `__init__` | 建一个 `Compactor(client, context, task_memory, max_context_tokens, compact_threshold, keep_ratio)`，保存 `history` 和 `builder`；`_sent_messages` 和 `_input_tokens` 初始为 0 | `emerge/agent/middleware.py:105-126` |
 | `before_model` | 估算超出预算，并且 `compact()` 返回 `True` 时，用 `builder.rebuild(request)` 重建请求；记下 `_sent_messages`；不管压没压缩都返回 request | `emerge/agent/middleware.py:128-133` |
 | `after_model` | 记下 `_input_tokens`，返回 `None` | `emerge/agent/middleware.py:135-137` |
 | `on_turn_end` | 调 `record_usage(...)`，见下 | `emerge/agent/middleware.py:139-141` |
@@ -380,6 +382,7 @@
 | 规则 | 请求里的图数 `count` 小于 `limit` 时原样发；否则最旧的 `(count - keep) // (limit - keep) * (limit - keep)` 张换成一行 `\n[earlier image, not sent again: <路径>]`。`limit=20, keep=5` 时：图数 1～19 全发；到 20 张时最旧的 15 张换掉，剩 5 张；再涨到 34 张都只换那 15 张；到 35 张时换掉 30 张，又剩 5 张 | `emerge/agent/middleware.py:123-146` |
 | 为什么分批 | 换掉哪些只由图数决定，总是最旧的那批，所以两次清理之间每次请求的开头都和上一次一样，缓存照常命中。一张一张地换，每次请求开头都会变；实测（2026-11-22，当时配置的 OpenAI 兼容中转、gpt-6-astra）这种情况下这次请求一个 token 都不命中缓存，连前面没改的部分也不命中 | 同上 |
 | 思考块 | 第一张被换掉的图之后的消息，去掉 Anthropic 的 thinking 块（`strip_thinking`），理由同压缩：前面的文字变了，签名就对不上 | 同上；`emerge/agent/messages.py:123-139` |
+| 固定开头里的图 | 请求的前 `preamble_messages` 条（system 和全局 memory）原样发出，里面的图不算进 `count`，也从不换，所以全局 memory 的图每次都在、开头不变。之后的图都算，单任务 memory 的图（`add_memory` 的结果里、压缩后摘要后面的）也一样，旧了换成一行路径（验收脚本实测） | `RecentImages.apply` |
 | `apply(request)` | 同步版本，`before_model` 就是调它。主 Agent 的旁路请求（回答节点提问的 `fork_request`）不经过中间件链，也调它，所以旁路请求的开头和主对话一致 | `emerge/agent/middleware.py:123`；`emerge/agent/agent.py:572` |
 | 配置 | `config.agent.max_images`（默认 20）、`config.agent.keep_images`（默认 5，必须小于 `max_images`）；主 Agent 和 robot_agent 读同一份 | `emerge/config.py:122-134` |
 
@@ -403,8 +406,8 @@
 4. 如果要折叠的只有第 0 轮，而它本身已经是摘要轮：不压缩（守卫，`emerge/agent/context.py:173-176`）。
 5. 把要折叠的轮转成文字记录，请模型写摘要；这次调用的用量计入 `TurnContext.usage`（`emerge/agent/context.py:186-192`）。
 6. 摘要 strip 后为空：不压缩（`emerge/agent/context.py:178-179`）。
-7. 调 `history.compact(index, summary)`：折叠的轮换成一个摘要轮，所有轮去掉 Anthropic thinking，监听者收到一次 `compacted`（`emerge/agent/messages.py:83-92`）。
-8. 清空精确计数，重建 system（`emerge/agent/context.py:182-183`）。
+7. 拼出摘要消息：`SUMMARY_PREFIX + 摘要 + 空行 + task_memory.render()`，图是 `task_memory.images()`；调 `history.compact(index, 摘要消息)`：折叠的轮换成一个摘要轮，所有轮去掉 Anthropic thinking，监听者收到一次 `compacted`。
+8. 清空精确计数，重建固定开头（`rebuild_preamble`）。
 9. 回到 `before_model`，执行 `builder.rebuild(request)`，这一次调用就发出新的前缀（`emerge/agent/middleware.py:129-130`）。
 
 ### 情况表
@@ -425,10 +428,11 @@
 | 被折叠的轮里的图片 | 不保留，在文字记录里写成 `[image: 路径]` | `emerge/agent/context.py:215, 226` |
 | 保留下来的轮里的图片 | 原样保留 | `emerge/agent/messages.py:103-108` |
 | 保留下来的轮里的 Anthropic `thinking` / `redacted_thinking` | 删除，其他原生 item 保留（实测）。原因：thinking 的签名覆盖它之前的前缀，前缀改写后再送回会被拒（决策记录［阶段 3］压缩保留，HANDOFF.md:154） | `emerge/agent/messages.py:103-126` |
-| 新的 system | 所有片段重新求值，会话中改过的 `MEMORY.md` 等这时才生效（实测：压缩后发出的是新 system） | `emerge/agent/context.py:183` |
+| 新的固定开头 | 所有片段和全局 memory 重新求值，会话中改过的 AGENTS.md、全局 memory 等这时才生效 | `Compactor.compact` |
+| 单任务 memory | 不交给写摘要的模型去复述（`compact.md` 要它别重复），由 `Compactor` 原样接在摘要后面，图也带着；压缩前后它的内容一字不差（验收脚本实测） | `Compactor.compact` |
 | 摘要调用的用量 | 计入 `TurnContext.usage`（实测 150 = 主调用 100 + 摘要 50），因此也计入 `max_input_tokens` / `max_output_tokens_total`；但不计入 `_input_tokens` | `emerge/agent/context.py:190-191` |
 | 直接调 `Compactor.compact(history)`，不传 `ctx` | 摘要调用的用量不记到任何 `TurnContext`（`ModelClient` 自己的 `model.usage` 事件照发） | `emerge/agent/context.py:190` |
-| 监听者收到通知的时机 | `compacted` 在 `rebuild_system_prompt()` 之前发出。主 Agent 的 `Session` 用延迟求值的回调取 system，真正写库时拿到的已经是重建后的文本 | `emerge/agent/context.py:180-183`、`emerge/agent/session.py:152-156` |
+| 监听者收到通知的时机 | `compacted` 在 `rebuild_preamble()` 之前发出。主 Agent 的 `Session` 用延迟求值的回调取固定开头，真正写库时拿到的已经是重建后的 | `Compactor.compact`、`Session.compacted` |
 | `compact_threshold = 0` | budget 为 0，每次调模型都会尝试压缩（仍受"只有 1 轮"和守卫的限制） | `emerge/agent/context.py:135` |
 
 ### 摘要请求与文字记录
@@ -642,6 +646,51 @@ skill 跟着 agent 的代码走，放在它旁边的 `skills/` 文件夹里，�
 
 交接点：skill 渐进披露，正文不放进 system，也不放进运行信息。agent 启动时 `make_use_skill_tool(store)`（`emerge/agent/skills.py`）做出 `use_skill` 工具，工具描述里列出 `store.list()` 返回的名字和描述；调用时用 `store.get(name)` 返回 `"Skill <name>:\n\n<body>"`，名字不存在时抛 `ToolError`，变成错误结果。工具闭包住 store，不取 `ctx.deps`，所以哪个 agent 都能用。一个 skill 都没有时它返回 `None`，不注册这个工具。
 
+## memory.py
+
+两种 memory，主 Agent 和节点 Agent 用同一套（模块 docstring 写全了规矩）：
+
+| | 全局 memory | 单任务 memory |
+|---|---|---|
+| 内容 | 用户预制的操作经验：工作区 `memory/MEMORY.md`，图用 `![说明](图.png)` 引用，路径相对 `memory/` | Agent 过程中总结的经验（`experience`）和对任务的记忆（`task`） |
+| 谁写 | 只有用户 | 只有它的 agent，用三个工具 |
+| 在哪 | 工作区，所有对话、所有 agent 一份 | agent 自己的文件夹下的 `task_memory/memory.json`：主 Agent 在对话文件夹，节点 Agent 在实例文件夹 |
+| 怎么进上下文 | 固定开头里，紧跟 system 的一条 user 消息 | 工具结果追加在末尾；压缩时接在摘要后面 |
+
+### `load_global_memory(path, session_dir)`
+
+| 情况 | 处理 |
+|---|---|
+| 文件不存在，或 strip 后为空 | 返回 `None`，固定开头里就没有这条消息 |
+| 消息的样子 | 第一块是固定的标题（`_GLOBAL_MEMORY_HEADER`："[Global memory] …"），之后按原文顺序交替：图之前的文字（图的说明接在后面）、图本身 |
+| 图 | 按内容（sha256）复制进对话文件夹的 `global_memory/`，消息里写副本相对对话文件夹的路径。模型层每次发请求都重读图片文件，复制是为了用户中途改图时，正在跑的 agent 发的还是原来那张；同一张图只存一份。先写临时名再改名，几个节点 Agent 同时启动、同时复制也读不到半截文件 |
+| 引用的图不存在 | 打一条 warning，那段 `![…](…)` 原样留在文字里 |
+| 只有空白的文字块 | 去掉（Anthropic 拒收空白文本块） |
+
+### `TaskMemory(session_dir, agent_dir)`
+
+放在 `agent_dir` 下的 `task_memory/` 里：主 Agent 传对话文件夹，节点 Agent 传实例文件夹。
+
+| 方法 | 做什么 |
+|---|---|
+| `add(kind, text, images)` | 加一条；`images` 是 `(文件, 说明)`，各自按内容复制进 `folder`；交出副本路径 |
+| `edit(number, text)` | 换掉一条的文字，图不变 |
+| `delete(number)` | 删一条；图片文件留着，历史里的工具结果可能还引用它 |
+| `render()` | 整份内容：`[Task memory]`，然后 `Experience:`、`Task:` 两节，编号连续（经验在前），每张图一行 `image <路径>: <说明>`；某节为空写 `none` |
+| `images()` | 所有条目的图片路径，顺序同 `render` |
+
+- 文件就是全部状态：每次调用都读 `memory.json`，改了就整个写回。编号按 `render` 的顺序，删掉一条后后面的往前挪。
+- 编号不存在时抛 `ToolError("no entry 9; the last entry is 2")`，空的时候是 `the task memory is empty`。
+
+### 三个工具（`emerge/tools_library/memory.py`）
+
+`make_task_memory_tools(task_memory)` 做出 `add_memory(kind, text, images)`、`edit_memory(number, text)`、`delete_memory(number)`，闭包住这个 agent 的 `TaskMemory`，和 `make_use_skill_tool` 一个做法。每个都返回整份最新内容（`render()`），`add_memory` 带图时，结果里附上这几张副本；它们和别的图一样由 `RecentImages` 计数，旧了换成一行路径，memory 全文里仍写着每张图的路径和说明。报错：内容为空、图片出了对话文件夹（同 `read_file` 的路径规则）、不是图片、文件不存在、`kind` 不对、编号不存在。
+
+### 为什么不破坏缓存
+
+- 全局 memory 在固定开头里，agent 活着期间一字不变；Anthropic 的断点打在它的最后一块（见模型层 `_cache_breakpoints`），同一种 agent 在不同对话、不同实例之间共用这段缓存。
+- 单任务 memory 从不放在开头：写入只在对话末尾多一条工具调用和结果，前面的请求是后面的前缀（验收脚本按 OpenAI chat、OpenAI responses、Anthropic 三种格式转出来比过）。压缩本来就要改写固定开头之后的部分，这时把它接在摘要后面，不额外断缓存。
+
 ## `emerge/agent/__init__.py` 的导出
 
 | 来源 | 从 `emerge.agent` 导出的名字 |
@@ -649,7 +698,8 @@ skill 跟着 agent 的代码走，放在它旁边的 `skills/` 文件夹里，�
 | `context.py` | `ContextBuilder`、`Compactor`、`RequestBuilder`、`call_model` |
 | `loop.py` | `AgentLoop`、`FinishReason`、`TurnResult` |
 | `messages.py` | `History`、`HistoryListener`、`Turn` |
-| `middleware.py` | `AgentMiddleware`、`CompactionMiddleware`、`MiddlewareChain` |
+| `memory.py` | `MemoryKind`、`TaskMemory`、`load_global_memory` |
+| `middleware.py` | `AgentMiddleware`、`CompactionMiddleware`、`MiddlewareChain`、`RecentImages` |
 | `permissions.py` | `PERMISSION_MODES`、`Approval`、`ApprovalRequest`、`Approver`、`Decision`、`PermissionMode` |
 | `skills.py` | `Skill`、`SkillStore`、`make_use_skill_tool` |
 | `state.py` | `TurnContext`、`TurnLimits` |
@@ -657,7 +707,7 @@ skill 跟着 agent 的代码走，放在它旁边的 `skills/` 文件夹里，�
 
 - 上面这些在 `import emerge.agent` 时立即导入。主 Agent 的名字（`MainAgent`、`Session`、`Inbox` 等）通过模块级 `__getattr__` 在第一次访问时才导入，导入后存进模块全局，之后不再经过 `__getattr__`（`emerge/agent/__init__.py:30-58`）。实测 `import emerge.agent` 之后，`emerge.runtime`、`emerge.storage`、`emerge.graph`、`emerge.agent.agent` 都没有被加载；访问不认识的名字抛 `AttributeError`。
 - 没有从包导出、要从子模块导入的名字：`SUMMARY_PREFIX`、`strip_thinking`、`NOT_EXECUTED_CLOSED`、`BoundaryHook`、`ModelHandler`、`ToolHandler`、`Instruction`、`transcript`、`COMPACT_PROMPT`、`TurnInput`、`NeedsApproval`。
-- 依赖方向：这七个模块只 import `emerge.models`、`emerge.callbacks`、`emerge.events`、`emerge.exceptions` 以及彼此（用 grep 核对过），符合计划的硬性要求。同样在导入包时加载的 `permissions.py` 也只 import 其中的 `middleware`、`state`、`tool` 和 `emerge.models`。
+- 依赖方向：这八个模块（加上 2026-11-25 的 `memory.py`）只 import `emerge.models`、`emerge.callbacks`、`emerge.events`、`emerge.exceptions` 以及彼此（用 grep 核对过），符合计划的硬性要求。同样在导入包时加载的 `permissions.py` 也只 import 其中的 `middleware`、`state`、`tool` 和 `emerge.models`。
 
 ## 疑点（待核实）
 
@@ -665,7 +715,7 @@ skill 跟着 agent 的代码走，放在它旁边的 `skills/` 文件夹里，�
 
 1. **本轮压缩折叠了 2 轮或更多之后再取消，回滚不起作用。** `turn_index` 是在压缩之前记下的（`emerge/agent/loop.py:98, 121`），压缩让轮数减少了"折叠的轮数 − 1"（`emerge/agent/context.py:180`）；取消时调用的 `truncate_to_turn_count(turn_index)`（`emerge/agent/loop.py:145, 151`）在 `turn_index ≥ 当前轮数` 时什么都不删，监听者也收不到 `turns_dropped`（`emerge/agent/messages.py:79-81`）。实测有两种结果：模型调用中取消，历史里留下 `turn2: U('cancel me')`；boundary hook 在工具前返回 `False`，历史里留下 `A(calls=['fast'])` 却没有对应的结果，之后每次请求都会带着这个没答复的 tool_call（`emerge/agent/loop.py:193` 的注释说每个 tool call 都需要结果）。只折叠 1 轮时下标不变，回滚正常（实测）。在主 Agent 里，这对应的情形是：某次模型调用前做了压缩，之后用户中断；如果中断时有工具在执行，`TurnControl` 不会取消任务，而是等到下一个边界由 hook 返回 `False`（`emerge/agent/control.py:75-78`、`emerge/agent/agent.py:494-495`）。
 2. **压缩之后，这次模型调用没完成（被取消或关闭）时，精确计数记下的是一对对不上的值。** `before_model` 已经记下压缩后的消息条数（`emerge/agent/middleware.py:131`），但 `after_model` 没有执行，`_input_tokens` 还是压缩前那次响应的值；它为 0 时会退回用 `result.usage.input_tokens`，而这个值包含摘要调用（`emerge/agent/middleware.py:141`）。实测记下的是 `(5, 50)`，其中 50 是摘要调用的 input。这之后的估算会偏高或偏低，直到下一次调用成功为止。
-3. **压缩之后，同一轮里会重复追加运行信息。** `rebuild_system_prompt` 的注释说压缩去掉了旧的运行信息（`emerge/agent/context.py:50-51`），但当前轮总会被保留（`emerge/agent/context.py:163-170`），本轮刚追加的那条还在。`_last_info` 被清空后，下一次请求又追加了一条相同的。实测当前轮是 `U('q') U('RUN INFO v1') A(calls) T U('RUN INFO v1') A('done')`。前缀没有被破坏，只是多了一条消息。
+3. **压缩之后，同一轮里会重复追加运行信息。** `rebuild_preamble` 的注释说压缩去掉了旧的运行信息，但当前轮总会被保留（`emerge/agent/context.py:163-170`），本轮刚追加的那条还在。`_last_info` 被清空后，下一次请求又追加了一条相同的。实测当前轮是 `U('q') U('RUN INFO v1') A(calls) T U('RUN INFO v1') A('done')`。前缀没有被破坏，只是多了一条消息。
 4. **在两个工具调用之间发生的非取消类异常，会在历史里留下没有结果的 tool_call。** `_drive` 只处理 `_Cancelled`、`CancelledError` 和 `StopRequested`（`emerge/agent/loop.py:143-155`）。如果中间件的 `wrap_tool_call` 或 boundary hook 在同一回复的两个调用之间抛异常，实测历史为 `A(calls=[fast, fast, fast]) T[c1]`。主 Agent 把这样的轮记为 `error`，会话回到 idle（`emerge/agent/agent.py:476-486`），之后的请求都会带着这两个没答复的调用。`StaleCallGuard` 现在只比较意图计数，不再检查路径，不会抛异常（`emerge/agent/agent.py:134-138`）；`Approval` 会把 `tool.approval` 抛的异常转成错误结果（`emerge/agent/permissions.py:95-98`），但界面给的 `approver` 抛的异常不接（`emerge/agent/permissions.py:106`），按代码推断这是主 Agent 里能触发的地方（未实测）。`ModelError` 不会造成这种不配对，因为它在调模型时抛出，那时所有工具结果都已经写入了。
 5. **没有轮在进行时调用 `close_turn()`，会影响下一轮。** `_closing` 只在 `_drive` 的 `finally` 里清除（`emerge/agent/loop.py:134, 159-160`）。实测下一轮一次模型都没调就以 `closed` 结束。主 Agent 只在本轮 task 还没结束时才调用它（`emerge/agent/agent.py:425-426`），所以目前不会触发。
 6. **`on_turn_start` 中被取消或抛异常时不回滚。** `notify_turn_start` 在内层 `try` 外面（`emerge/agent/loop.py:140`）。实测用户消息留在历史里，`on_turn_end` 也不调用。现有的中间件都没有覆盖 `on_turn_start`，所以目前不会触发。
@@ -677,5 +727,5 @@ skill 跟着 agent 的代码走，放在它旁边的 `skills/` 文件夹里，�
 9. skill 正文的注入方式：计划（`phase-03-agent-core.md:54`）和决策记录［阶段 3 补充］（HANDOFF.md:160）都说通过 `context.py` 的运行信息回调追加；代码里是 `use_skill` 工具返回正文（`emerge/agent/tools/catalog.py:58-82`），`skills.py` 只提供 `list` 和 `get`。阶段 8 的记录说明了这一改动（HANDOFF.md:821）。
 10. 计划写 checkpoint hook（代码里现名 boundary hook）"在每次调用模型前和每个工具执行前调用，用来在末尾追加新消息"（`phase-03-agent-core.md:98`）。但如果在同一回复的工具结果之间插入消息，tool_call 和结果就不再相邻了（Anthropic 要求 tool_result 排在 user 消息的最前面，见 `emerge/models/providers/anthropic/messages.py:186-187` 的注释）。循环不检查这一点（`emerge/agent/loop.py:197`），主 Agent 的 hook 自己避开了（`emerge/agent/agent.py:496-498`）。
 11. 精确计数的来源：计划写的是在 `on_turn_end` 里用 `TurnResult.usage` 更新（`phase-03-agent-core.md:74`）；代码用的是最后一次响应的 `input_tokens`，`TurnResult.usage` 只在它为 0 时作为后备（`emerge/agent/middleware.py:136, 141`）。决策记录（HANDOFF.md:153）说明了原因。
-12. 决策记录里的方法名和代码对不上：HANDOFF.md:148 写的是 `append` / `truncate` / `replace_prefix`，HANDOFF.md:155 写的是 `regenerate()`；代码里分别是 `append_messages_to_current_turn` / `truncate_to_turn_count` / `replace_oldest_turns_with_summary`（`emerge/agent/messages.py:61, 76, 96`）和 `rebuild_system_prompt()`（`emerge/agent/context.py:49`）。
+12. 决策记录里的方法名和代码对不上：HANDOFF.md:148 写的是 `append` / `truncate` / `replace_prefix`，HANDOFF.md:155 写的是 `regenerate()`；代码里分别是 `append_messages_to_current_turn` / `truncate_to_turn_count` / `replace_oldest_turns_with_summary`（`emerge/agent/messages.py:61, 76, 96`）和 `rebuild_preamble()`（`emerge/agent/context.py`，2026-11-25 前叫 `rebuild_system_prompt()`）。
 13. 工具描述的来源：决策记录［阶段 3］`@tool`（HANDOFF.md:149）写的是"首段作 description"；代码现在取 docstring 去掉参数段后的全部内容，并且要求每个参数都有 `Args` 条目、描述不能为空，否则定义时抛 `ToolError`（`emerge/agent/tool.py:76-78, 184-185, 210-220`）。

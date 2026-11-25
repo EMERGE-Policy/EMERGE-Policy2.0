@@ -7,13 +7,14 @@
 - **一个对话一个文件夹** `<工作区>/sessions/<session_id>/`：
   - `.emerge/state.db`：对话的库。
   - `trace.jsonl`：事件记录。
-  - `memory/`：记忆。
+  - `global_memory/`：全局 memory 里的图，按内容复制进来，Agent 发请求时读的是这里的副本。
+  - `task_memory/`：主 Agent 的单任务 memory（`memory.json` 和它留的图）。
   - `code/<节点名>/v<版本>.py`：生成的节点代码。
-  - `runs/<run_id>/`：每次运行的 `graph.json`、trace 和节点产物；`nodes/<节点>/<实例>/` 下有这个实例的 `node.log`（它的日志）和 `process.log`（它的进程绕过日志、直接写到 stdout/stderr 的东西）。
+  - `runs/<run_id>/`：每次运行的 `graph.json`、trace 和节点产物；`nodes/<节点>/<实例>/` 下有这个实例的 `node.log`（它的日志）、`process.log`（它的进程绕过日志、直接写到 stdout/stderr 的东西），节点里有 Agent 时还有它的 `task_memory/`。
   - `robot/`：机器人文件。
   - `images/<node_id>/`：agent 用 `image_process` 做出的图片，按做它的节点分开，从不覆盖。
 
-  工作区顶层只放所有对话共用的设置：`config.json`、`AGENTS.md`、`USER.md`。
+  工作区顶层只放所有对话共用的东西：设置 `config.json`、`AGENTS.md`、`USER.md`，和全局 memory `memory/MEMORY.md`。
 - **节点之间不直接通信。** 所有消息都经主进程的 bus 盖章、写库，再推给订阅方。全图只有一条时间线，只由 bus 盖章。
 - **改图只有一个入口。** 主 Agent 编辑 `runs/<run_id>/graph.json`，再调 `commit_graph`。patch 接口只留给程序调用，节点的 ctx 没有改图接口。
 - **每个节点实例最多启动一次**，没有自动重启。要重做，由主 Agent 替换成新实例或新加节点。新实例的 id 是 `<id>@v<图版本>`，从头跑；旧实例发来的消息一律丢弃，只有它进程自己的过程事件（日志记录、agent 的每一步）照转，写进它自己的 `node.log`。
@@ -30,7 +31,7 @@
   - `pending` 的照常等。
   - 没回答的提问作废。
 - **用户发新消息或控制命令，意图计数加一。** 旧轮次里决定、但还没执行的工具调用由 `StaleCallGuard` 拦下。暂停和停止不经过模型。
-- **请求前缀要稳定。** system 快照存在库里；工具列表在 `attach` 时固定；运行信息作为 user 消息追加，不改 system。只有压缩会重建 system。
+- **请求前缀要稳定。** 每次请求的开头是固定开头（preamble）：system 文本，后面跟全局 memory 那条消息（`emerge/agent/context.py` 的 `ContextBuilder`）。主 Agent 把固定开头存在库里，重开对话原样用；工具列表在 `attach` 时固定；运行信息作为 user 消息追加，不改固定开头。只有压缩会重建固定开头。Anthropic 的缓存断点打在固定开头末尾，同一种 Agent 在不同对话、不同实例之间共用这段缓存。
 - **主 Agent 的身份**是 `MAIN_AGENT_ID = "main_agent"`（`emerge/graph/node.py`）。节点不能用这个 id，校验错误码是 `RESERVED_ID`。
 
 ## 工具
@@ -41,7 +42,7 @@
   - 缺说明或缺参数说明的工具，`emerge/agent/tool.py` 在定义时就拒绝。
 - **系统提示**（`emerge/agent/prompts/`）只写角色、通用原则、领域概念和策略，不写某个工具怎么用。某个工具的使用规则写进它自己的 docstring。主 Agent 需要的新信息，优先做成自带说明的工具，不在提示词里解释文件格式。
 - **工具放哪，看签名里的 `TurnContext[X]`。**
-  - `TurnContext[LibraryDeps]`：共享工具，放 `emerge/tools_library/`。`LibraryDeps` 只有 `session_dir`、`run_id`、`node_id` 三样。说明和报错里不提某个 agent 私有的工具。
+  - `TurnContext[LibraryDeps]`：共享工具，放 `emerge/tools_library/`。`LibraryDeps` 只有 `session_dir`、`run_id`、`node_id` 三样。说明和报错里不提某个 agent 私有的工具。单任务 memory 的工具也在这里（`tools_library/memory.py`），但它们作用在各 agent 自己的 memory 上，所以不是模块级函数，而是 agent 启动时用 `make_task_memory_tools(它的 TaskMemory)` 生成，和 `make_use_skill_tool` 一个做法。
   - `TurnContext[MainAgentDeps]`：主 Agent 私有，放 `emerge/agent/tools/`。
   - `TurnContext[RobotAgentDeps]`：robot_agent 节点的 agent 私有，放 `emerge/nodes/robot_agent/tools/`。以后别的节点 Agent 也一样，私有工具跟着它放。
   - 每个 agent 自己挑要哪些 library 工具。不要问"某个 agent 要不要去掉某个 library 工具"这类问题。
@@ -62,8 +63,25 @@
 - **结局由模型自己报。** 它调 `finish(outcome, reason)` 记下结局，提示词和 `finish` 的返回让它随后收尾；对不对交给图里后面的校验节点。没调 `finish` 就收尾，记为 failed。
 - **和主 Agent 双向通信。** 它能 `ask_main_agent`（等回答）、`report_to_main_agent`（不等）；主 Agent 用 `send_to_node` 发来的消息，在工具结果回齐后的边界上进它的对话。
 - **停止要快。** 一停就取消正在进行的模型调用或工具调用，不等下一个边界：模型思考可能超过停止时限，进程被强杀就放不了臂。不管怎么结束，teardown 都放掉它占着的臂。
-- **请求里的图分批清。** 和主 Agent 用同一个 `RecentImages`（`emerge/agent/middleware.py`）、同一份配置 `agent.max_images` / `keep_images`（默认 20 / 5）：攒到 20 张时最旧的换成一行写着路径的文字，只留最近 5 张；历史本身不动。分批是为了两次清理之间请求开头不变、缓存能命中。
+- **请求里的图分批清。** 和主 Agent 用同一个 `RecentImages`（`emerge/agent/middleware.py`）、同一份配置 `agent.max_images` / `keep_images`（默认 20 / 5）：攒到 20 张时最旧的换成一行写着路径的文字，只留最近 5 张；历史本身不动。分批是为了两次清理之间请求开头不变、缓存能命中。固定开头里的图（全局 memory 的）不计数、不清；单任务 memory 的图和别的图一样计数，旧了一样换成一行路径。
+- **Memory 和主 Agent 一样。** 固定开头是 `prompts/system.md` 加全局 memory；单任务 memory 在实例文件夹的 `task_memory/`，实例从头跑，它也从空开始。节点 Agent 没有压缩。
 - **事件经 `ctx.emitter` 走 bus。** TUI 主对话只显示主 Agent 自己的事件和节点的开始、结束；`/view <节点>` 看节点的转录，和主对话一样详细，内容同它的 `node.log`。
+
+## Memory
+
+两种，代码在 `emerge/agent/memory.py`（通用模块，主 Agent 和节点 Agent 用同一套）：
+
+| | 全局 memory | 单任务 memory |
+|---|---|---|
+| 是什么 | 用户预制的操作经验，文字加图（`![说明](图.png)`，路径相对 `memory/`） | Agent 过程中自己总结的经验（`experience`）和对任务的记忆（`task`） |
+| 在哪 | 工作区 `memory/MEMORY.md`，所有对话、所有 Agent 共用一份 | 每个 Agent 自己的文件夹下的 `task_memory/memory.json`：主 Agent 在对话文件夹，节点 Agent 在实例文件夹 |
+| 谁写 | 只有用户；Agent 只读 | 只有它的 Agent，用 `add_memory` / `edit_memory` / `delete_memory` |
+| 进上下文 | Agent 启动时读一次，做成紧跟 system 的一条 user 消息，和 system 一起是固定开头；不进历史，压缩不碰它；图按内容复制进对话的 `global_memory/` | 不放在开头。每次增删改的工具结果都是整份最新内容，追加在对话末尾；压缩时整份原样接在摘要后面（带图） |
+
+两条规矩：
+
+- **不破坏缓存。** 全局 memory 在固定开头里，一字不变；单任务 memory 只往末尾追加，压缩时才挪到摘要后面，而压缩本来就要改写那一段。不要把会变的东西放进固定开头。
+- **memory 里的图不删。** 单任务 memory 删条目时图片文件留着：历史里的工具结果可能还引用它，删了之后请求就读不到图。
 
 ## 机器人层
 

@@ -4,15 +4,18 @@ It is assembled from the agent modules, as the main agent is, in the node's own 
 task in one turn: it looks at the current frame, acts, checks how the action went and looks again, until it
 calls finish.
 
-- System text: prompts/system.md. The task is the turn's first message, headed `[Task from the main agent]`, as
-  what the main agent sends later is headed `[Message from the main agent]`.
-- Tools: the library's robot tools, its own (tools/), and `use_skill` over its skills (skills/,
-  agent/skills.py). Every call gets `RobotAgentDeps`: the node's context, and the
-  outcome finish records.
-- History: in memory. An instance runs once, and one that replaces it starts over. No limits of its own:
-  a node that goes on too long is the main agent's to stop.
+- Preamble: prompts/system.md, then the workspace's global memory (agent/memory.py), the same for every
+  instance. The task is the turn's first message, headed `[Task from the main agent]`, as what the main
+  agent sends later is headed `[Message from the main agent]`.
+- Tools: the library's robot tools, `use_skill` over its skills (skills/, agent/skills.py), the library's
+  memory tools over its task memory, and its own (tools/). Every call gets `RobotAgentDeps`: the node's
+  context, and the outcome finish records.
+- Task memory: in the instance's folder, `task_memory/`. It starts empty, as the instance starts over.
+- History: held by the process alone. An instance runs once, and one that replaces it starts over. No limits
+  of its own: a node that goes on too long is the main agent's to stop.
 - Its requests carry only its most recent images, as the main agent's do: `RecentImages` with the
-  workspace's `agent.max_images` and `keep_images`; the older ones go as lines naming their files.
+  workspace's `agent.max_images` and `keep_images`; the older ones go as lines naming their files. Those of
+  the preamble, the global memory's, are sent with every request.
 - Events go out through the node's emitter, so its replies, with their thinking, and its tool calls
   reach the trace, the node's log and the interface under the node.
 - Between calls it holds while the node is paused, and takes in what the main agent sent the node. A stop
@@ -28,6 +31,7 @@ from pathlib import Path
 
 from emerge.agent.context import ContextBuilder, RequestBuilder
 from emerge.agent.loop import AgentLoop
+from emerge.agent.memory import TaskMemory, load_global_memory
 from emerge.agent.messages import History
 from emerge.agent.middleware import MiddlewareChain, RecentImages
 from emerge.agent.skills import SkillStore, make_use_skill_tool
@@ -38,6 +42,7 @@ from emerge.graph.node import NodeContext, Outcome
 from emerge.models.types import Message
 from emerge.nodes.robot_agent.tools import RobotAgentDeps, finish, main_agent
 from emerge.tools_library import robot as library_robot
+from emerge.tools_library.memory import make_task_memory_tools
 
 SYSTEM_PROMPT = Path(__file__).resolve().parent / "prompts" / "system.md"
 SKILLS_DIR = Path(__file__).resolve().parent / "skills"
@@ -59,11 +64,15 @@ class RobotAgent:
             [
                 *library_robot.TOOLS,
                 *([use_skill] if use_skill is not None else []),
+                *make_task_memory_tools(TaskMemory(node.session_dir, agent_dir=node.artifacts_dir)),
                 *main_agent.TOOLS,
                 *finish.TOOLS,
             ]
         )
-        context = ContextBuilder([SYSTEM_PROMPT.read_text(encoding="utf-8")])
+        context = ContextBuilder(
+            [SYSTEM_PROMPT.read_text(encoding="utf-8")],
+            global_memory=lambda: load_global_memory(node.config.memory_md, node.session_dir),
+        )
         self.loop = AgentLoop(
             node.get_model_client(),
             tools,

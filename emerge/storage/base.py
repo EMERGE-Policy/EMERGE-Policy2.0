@@ -1,20 +1,17 @@
 """The storage interface: what is saved, and the shapes it comes back in.
 
 One storage is one conversation's database, kept in the conversation's own folder
-(`sessions/<session_id>/.emerge/state.db`): the session, its messages, its runs and their state,
-and the index of its memory. Nothing in it belongs to another conversation.
+(`sessions/<session_id>/.emerge/state.db`): the session, its messages, its runs and their state.
+Nothing in it belongs to another conversation.
 
 Storage decides where things go and how they are read back; when a write happens belongs to the
 runtime and the main agent. Everything here is a coroutine, because the one implementation talks to
 SQLite through aiosqlite and the callers are already async.
 
-Two rules the interface is built around:
-
-- The conversation is append-only. A row is written when one message is complete and never
-  rewritten. Compaction appends a summary and the turns it kept, and marks the rows before them; a
-  turn cancelled inside the session marks its rows discarded. Neither deletes anything.
-- Memory content is a file (`MEMORY.md` plus `asset/`). The database holds a search index of it,
-  not a copy.
+The rule the interface is built around: the conversation is append-only. A row is written when
+one message is complete and never rewritten. Compaction appends a summary and the turns it kept,
+and marks the rows before them; a turn cancelled inside the session marks its rows discarded.
+Neither deletes anything.
 """
 
 from __future__ import annotations
@@ -47,10 +44,11 @@ class SessionRecord(_Model):
     id: str
     title: str = ""
     status: SessionStatus = "idle"
-    # The system text generated when the session started, replaced when compaction rewrites the
-    # prefix. Reopening reuses it as it is: the workspace may have changed while it was closed, and
-    # regenerating would break the prefix that native items (Anthropic thinking) were signed against.
-    system: str | None = None
+    # The preamble the session sends (the system text, then the global memory: agent/context.py), built
+    # when it started and replaced when compaction rewrites the prefix. Reopening reuses it as it is: the
+    # workspace may have changed while it was closed, and building it again would break the prefix that
+    # native items (Anthropic thinking) were signed against.
+    preamble: tuple[Message, ...] | None = None
     current_run_id: str | None = None
     intent_count: int = Field(default=0, ge=0)
     usage: Usage = Usage()
@@ -74,22 +72,6 @@ class PendingInput(_Model):
     seq: int = Field(ge=1)
     message: Message
     received_at: float
-
-
-class MemoryHit(_Model):
-    position: int = Field(ge=0)
-    text: str
-
-
-class MemoryAsset(_Model):
-    """An image copied into the memory's `asset/`, registered by its path in the conversation folder."""
-
-    path: str
-    digest: str
-    description: str = ""
-    # Where the image came from: a node artifact, a reference, a pasted path.
-    source: str = ""
-    added_at: float
 
 
 class RunRecord(_Model):
@@ -177,7 +159,7 @@ class SessionSummary(_Model):
 
 
 class Storage(ABC):
-    """One conversation: its session record, its messages, its memory index, and its runs.
+    """One conversation: its session record, its messages, and its runs.
 
     Nothing here enforces order: the callers know which write belongs to which moment.
     """
@@ -193,7 +175,6 @@ class Storage(ABC):
         session_id: str,
         *,
         title: str = "",
-        system: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> SessionRecord:
         """Write the session record of a new storage. A storage holds one; a second is refused."""
@@ -220,8 +201,8 @@ class Storage(ABC):
         """
 
     @abstractmethod
-    async def set_system_snapshot(self, system: str) -> SessionRecord:
-        """Replace the system text the session sends; called on compaction, not on reopen."""
+    async def set_preamble(self, preamble: Sequence[Message]) -> SessionRecord:
+        """Replace the preamble the session sends: when it starts, and on compaction, not on reopen."""
 
     # -- conversation -------------------------------------------------------
 
@@ -263,43 +244,6 @@ class Storage(ABC):
     @abstractmethod
     async def remove_pending_input(self, seq: int) -> None:
         """Delete one queued message, by the `seq` it was given; called once it reached the agent."""
-
-    # -- memory index -------------------------------------------------------
-
-    @abstractmethod
-    async def replace_memory_entries(self, entries: Sequence[str], file_digest: str) -> None:
-        """Replace the index with `entries`, in file order, and record the digest indexed.
-
-        One transaction: a reader sees either the old entries or the new ones.
-        """
-
-    @abstractmethod
-    async def search_memory(self, query: str, *, limit: int = 20) -> tuple[MemoryHit, ...]:
-        """Full-text hits, best first.
-
-        Chinese is indexed character by character, so a query of any length finds a substring;
-        Latin words are matched whole, case-insensitively.
-        """
-
-    @abstractmethod
-    async def memory_file_digest(self) -> str | None:
-        """Digest of the `MEMORY.md` content the index was last built from, None if never indexed."""
-
-    @abstractmethod
-    async def add_memory_asset(
-        self,
-        path: str,
-        digest: str,
-        *,
-        description: str = "",
-        source: str = "",
-    ) -> MemoryAsset: ...
-
-    @abstractmethod
-    async def memory_assets(self) -> tuple[MemoryAsset, ...]: ...
-
-    @abstractmethod
-    async def remove_memory_assets(self, paths: Sequence[str]) -> int: ...
 
     # -- runs ---------------------------------------------------------------
 

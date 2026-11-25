@@ -48,7 +48,10 @@ RoboDojo、RoboTwin、RoboCasa 三个仿真基准，加上四臂真机。代码�
 - 阶段 0～9：模型层、通用 Agent、图、存储、运行时、RuntimeService、主 Agent 及其工具、应用、CLI、TUI。
 - 机器人层：manifest、每个本体一个文件夹、`body.json`、`RobotClient`、写盘线程、底层录像（`config.json` 的 `record`，一拍一帧）、RoboDojo 驱动、TUI 的重置。
 - 节点 Agent：预制节点类型 `robot_agent`（`emerge/nodes/robot_agent/`），节点进程里的 agent 用共享库的机器人工具取当前帧、发动作，`finish` 报结局，能向主 Agent 提问、汇报，用自带的 skill（`emerge/nodes/robot_agent/skills/`）；TUI 能切到节点视图看它的轨迹。
-- 共享工具库 `emerge/tools_library/`：8 个机器人工具（`list_bodies`、`read_state`、`read_observation`、`locate_pixels`、`read_action`、`hold`、`release`、`send_action`），文件的查找、搜索和读取（`glob`、`grep`、`read_file`），图像操作（`image_process`）和数值计算（`compute`）。
+- 共享工具库 `emerge/tools_library/`：8 个机器人工具（`list_bodies`、`read_state`、`read_observation`、`locate_pixels`、`read_action`、`hold`、`release`、`send_action`），文件的查找、搜索和读取（`glob`、`grep`、`read_file`），图像操作（`image_process`）、数值计算（`compute`）和单任务 memory 的增删改（`add_memory`、`edit_memory`、`delete_memory`）。
+- Memory（`emerge/agent/memory.py`），主 Agent 和节点 Agent 一样用：
+  - 全局 memory：工作区的 `memory/MEMORY.md`，用户预制，文字加图，所有 Agent 共用，紧跟 system 放在请求开头，进缓存前缀；
+  - 单任务 memory：每个 Agent 自己的，过程中总结的经验和对任务的记忆，用工具增删改，结果追加在对话末尾，压缩时原样接在摘要后面。
 - 权限模式 `ask` / `full`。
 - 节点日志：每个节点实例一份 `node.log`，TUI `/view <节点>` 显示同样的内容：思考、回复、工具调用和结果、收发的消息（醒目显示）、节点自己的日志、状态变化。
 

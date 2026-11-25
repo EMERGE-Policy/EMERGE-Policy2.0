@@ -158,8 +158,8 @@ class WorkspaceConfig(_Section):
             )
         return self
 
-    # The settings every conversation of the workspace shares. Each conversation keeps everything
-    # else in its own folder, `sessions/<session_id>/` (see storage/artifacts.py).
+    # What every conversation of the workspace shares: the settings and the global memory. Each
+    # conversation keeps everything else in its own folder, `sessions/<session_id>/` (see storage/artifacts.py).
 
     @property
     def workspace(self) -> Path:
@@ -177,6 +177,11 @@ class WorkspaceConfig(_Section):
     def user_md(self) -> Path:
         return self._workspace / "USER.md"
 
+    @property
+    def memory_md(self) -> Path:
+        """The global memory every agent is given, with the images it shows beside it (agent/memory.py)."""
+        return self._workspace / "memory" / "MEMORY.md"
+
 
 def _format_errors(error: ValidationError) -> str:
     lines = []
@@ -188,12 +193,13 @@ def _format_errors(error: ValidationError) -> str:
 
 DEFAULT_WORKSPACE = Path.home() / ".emerge" / "workspace"
 
-# Files copied from the template on first-run workspace init: the shared settings. Conversations
-# create their own folders under sessions/ as they start.
+# Files copied from the template on first-run workspace init: the shared settings, and the global memory,
+# empty. Conversations create their own folders under sessions/ as they start.
 _TEMPLATE_FILES = (
     "config.json",
     "AGENTS.md",
     "USER.md",
+    "memory/MEMORY.md",
 )
 
 

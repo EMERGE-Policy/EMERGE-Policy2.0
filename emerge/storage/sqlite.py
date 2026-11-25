@@ -1,14 +1,14 @@
 """The SQLite implementation of `Storage`.
 
 One conversation per database file, kept in the conversation's folder. One connection, one
-transaction per write. Every call takes the same lock, so a multi-step write (compaction, replacing
-the memory entries, handing out a timeline number and storing the message stamped with it) is never
-interleaved with another call's statements, and a reader never sees half of one. Writers wait on
+transaction per write. Every call takes the same lock, so a multi-step write (compaction, handing
+out a timeline number and storing the message stamped with it) is never interleaved with another
+call's statements, and a reader never sees half of one. Writers wait on
 each other, which is what SQLite does anyway.
 
 The schema version lives in `PRAGMA user_version`. Values that belong to one row are columns;
-graphs, messages and snapshots are JSON text, written by `artifacts.dump_model` and read back into
-the same model.
+graphs, messages and snapshots are JSON text, written by `artifacts.dump_model` (a list of them, as
+the preamble, by `artifacts.dump_json`) and read back into the same model.
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -25,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
+from pydantic import TypeAdapter
 
 from emerge.exceptions import StorageError
 from emerge.graph.graph import Graph
@@ -36,8 +36,6 @@ from emerge.models.types import Message, Usage
 from emerge.storage import artifacts
 from emerge.storage.base import (
     AskRecord,
-    MemoryAsset,
-    MemoryHit,
     NodeState,
     PendingInput,
     PortRecord,
@@ -52,8 +50,8 @@ from emerge.storage.base import (
 
 logger = logging.getLogger(__name__)
 
-# 3 keeps one conversation per database. Older databases are not migrated.
-SCHEMA_VERSION = 3
+# 4 keeps the session's preamble, and no memory index. Older databases are not migrated.
+SCHEMA_VERSION = 4
 
 # Pages in the WAL before SQLite checkpoints on its own (about 80 MB at 4 KiB pages), and the size
 # the WAL is cut back to after a checkpoint. See `SqliteStorage.open`.
@@ -64,9 +62,8 @@ _WAL_SIZE_LIMIT = 64 * 1024 * 1024
 # means it is a record of something over.
 _OPEN_RUN_STATES = frozenset({"running", "idle", "paused", "closed"})
 
-# Runs of characters that get indexed one character at a time: Chinese, Japanese kana, Hangul.
-_CJK_RE = re.compile(r"[぀-ヿ㐀-䶿一-鿿豈-﫿가-힯]+")
-_TOKEN_RE = re.compile(r"[぀-ヿ㐀-䶿一-鿿豈-﫿가-힯]+|[^\s]+")
+# The session's preamble, stored as a JSON array of messages.
+_PREAMBLE = TypeAdapter(tuple[Message, ...])
 
 _SCHEMA = """
 -- The one session this database belongs to.
@@ -74,7 +71,7 @@ CREATE TABLE IF NOT EXISTS session (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'idle',
-    system TEXT,
+    preamble TEXT,
     current_run_id TEXT,
     intent_count INTEGER NOT NULL DEFAULT 0,
     usage TEXT NOT NULL DEFAULT '{}',
@@ -98,41 +95,6 @@ CREATE TABLE IF NOT EXISTS pending_inputs (
     seq INTEGER PRIMARY KEY,
     message TEXT NOT NULL,
     received_at REAL NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS memory_entries (
-    position INTEGER PRIMARY KEY,
-    text TEXT NOT NULL,
-    -- The same text with CJK characters separated, so the tokenizer keeps them apart.
-    index_text TEXT NOT NULL
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_fts USING fts5(
-    index_text,
-    content='memory_entries',
-    content_rowid='rowid',
-    tokenize='unicode61'
-);
-CREATE TRIGGER IF NOT EXISTS memory_entries_ai AFTER INSERT ON memory_entries BEGIN
-    INSERT INTO memory_entries_fts (rowid, index_text) VALUES (new.rowid, new.index_text);
-END;
-CREATE TRIGGER IF NOT EXISTS memory_entries_ad AFTER DELETE ON memory_entries BEGIN
-    INSERT INTO memory_entries_fts (memory_entries_fts, rowid, index_text) VALUES ('delete', old.rowid, old.index_text);
-END;
-
-CREATE TABLE IF NOT EXISTS memory_assets (
-    path TEXT PRIMARY KEY,
-    digest TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    source TEXT NOT NULL DEFAULT '',
-    added_at REAL NOT NULL
-);
-
--- The MEMORY.md content the index was last built from: one row at most.
-CREATE TABLE IF NOT EXISTS memory_file (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    digest TEXT NOT NULL,
-    indexed_at REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -324,7 +286,6 @@ class SqliteStorage(Storage):
         session_id: str,
         *,
         title: str = "",
-        system: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> SessionRecord:
         now = time.time()
@@ -336,15 +297,14 @@ class SqliteStorage(Storage):
                 path = artifacts.state_db_path(self.session_dir)
                 raise StorageError(f"{path} already holds session {existing['id']!r}")
             await self._conn.execute(
-                "INSERT INTO session (id, title, status, system, current_run_id, intent_count, usage, "
-                "metadata, created_at, updated_at) VALUES (?, ?, 'idle', ?, NULL, 0, ?, ?, ?, ?)",
-                (session_id, title, system, artifacts.dump_model(Usage()), metadata_text, now, now),
+                "INSERT INTO session (id, title, status, preamble, current_run_id, intent_count, usage, "
+                "metadata, created_at, updated_at) VALUES (?, ?, 'idle', NULL, NULL, 0, ?, ?, ?, ?)",
+                (session_id, title, artifacts.dump_model(Usage()), metadata_text, now, now),
             )
         return SessionRecord(
             id=session_id,
             title=title,
             status="idle",
-            system=system,
             current_run_id=None,
             intent_count=0,
             usage=Usage(),
@@ -397,10 +357,11 @@ class SqliteStorage(Storage):
         assert session is not None
         return session
 
-    async def set_system_snapshot(self, system: str) -> SessionRecord:
+    async def set_preamble(self, preamble: Sequence[Message]) -> SessionRecord:
+        text = artifacts.dump_json([message.model_dump(mode="json") for message in preamble])
         async with self._transaction():
             await self._require_session()
-            await self._conn.execute("UPDATE session SET system = ?, updated_at = ?", (system, time.time()))
+            await self._conn.execute("UPDATE session SET preamble = ?, updated_at = ?", (text, time.time()))
         session = await self.get_session()
         assert session is not None
         return session
@@ -490,84 +451,6 @@ class SqliteStorage(Storage):
     async def remove_pending_input(self, seq: int) -> None:
         async with self._transaction():
             await self._conn.execute("DELETE FROM pending_inputs WHERE seq = ?", (seq,))
-
-    # -- memory index -------------------------------------------------------
-
-    async def replace_memory_entries(self, entries: Sequence[str], file_digest: str) -> None:
-        now = time.time()
-        async with self._transaction():
-            await self._conn.execute("DELETE FROM memory_entries")
-            await self._conn.executemany(
-                "INSERT INTO memory_entries (position, text, index_text) VALUES (?, ?, ?)",
-                [(position, text, _index_text(text)) for position, text in enumerate(entries)],
-            )
-            await self._conn.execute(
-                "INSERT INTO memory_file (id, digest, indexed_at) VALUES (1, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET digest = excluded.digest, indexed_at = excluded.indexed_at",
-                (file_digest, now),
-            )
-
-    async def search_memory(self, query: str, *, limit: int = 20) -> tuple[MemoryHit, ...]:
-        match = _match_expression(query)
-        if match is None:
-            return ()
-        sql = (
-            "SELECT e.position, e.text FROM memory_entries_fts f "
-            "JOIN memory_entries e ON e.rowid = f.rowid "
-            "WHERE memory_entries_fts MATCH ? "
-            "ORDER BY f.rank, e.position LIMIT ?"
-        )
-        try:
-            rows = await self._fetch(sql, (match, limit))
-        except aiosqlite.OperationalError as e:
-            # A query made only of FTS5 syntax is not a search; it finds nothing.
-            logger.warning("memory search %r could not be parsed: %s", query, e)
-            return ()
-        return tuple(MemoryHit(position=row["position"], text=row["text"]) for row in rows)
-
-    async def memory_file_digest(self) -> str | None:
-        row = await self._fetch_one("SELECT digest FROM memory_file")
-        return row["digest"] if row else None
-
-    async def add_memory_asset(
-        self,
-        path: str,
-        digest: str,
-        *,
-        description: str = "",
-        source: str = "",
-    ) -> MemoryAsset:
-        now = time.time()
-        async with self._transaction():
-            await self._conn.execute(
-                "INSERT INTO memory_assets (path, digest, description, source, added_at) "
-                "VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(path) DO UPDATE SET digest = excluded.digest, "
-                "description = excluded.description, source = excluded.source, added_at = excluded.added_at",
-                (path, digest, description, source, now),
-            )
-        return MemoryAsset(path=path, digest=digest, description=description, source=source, added_at=now)
-
-    async def memory_assets(self) -> tuple[MemoryAsset, ...]:
-        rows = await self._fetch("SELECT * FROM memory_assets ORDER BY path")
-        return tuple(
-            MemoryAsset(
-                path=row["path"],
-                digest=row["digest"],
-                description=row["description"],
-                source=row["source"],
-                added_at=row["added_at"],
-            )
-            for row in rows
-        )
-
-    async def remove_memory_assets(self, paths: Sequence[str]) -> int:
-        if not paths:
-            return 0
-        placeholders = ", ".join("?" for _ in paths)
-        async with self._transaction():
-            cursor = await self._conn.execute(f"DELETE FROM memory_assets WHERE path IN ({placeholders})", tuple(paths))
-            return cursor.rowcount
 
     # -- runs ---------------------------------------------------------------
 
@@ -947,7 +830,7 @@ def _session(row: aiosqlite.Row) -> SessionRecord:
         id=row["id"],
         title=row["title"],
         status=row["status"],
-        system=row["system"],
+        preamble=_PREAMBLE.validate_json(row["preamble"]) if row["preamble"] is not None else None,
         current_run_id=row["current_run_id"],
         intent_count=row["intent_count"],
         usage=Usage.model_validate(json.loads(row["usage"])),
@@ -1014,33 +897,3 @@ def _port_message(row: aiosqlite.Row) -> PortRecord:
         message=artifacts.load_model(PortMessage, row["message"]),
         stored_at=row["stored_at"],
     )
-
-
-# -- search text ------------------------------------------------------------
-
-
-def _index_text(text: str) -> str:
-    """The text with a space between CJK characters, so unicode61 indexes them one by one."""
-    return _CJK_RE.sub(lambda match: " " + " ".join(match.group()) + " ", text)
-
-
-def _match_expression(query: str) -> str | None:
-    """An FTS5 expression that matches the query's words and characters; None for an empty query.
-
-    CJK characters become separate terms, matching the way they were indexed; everything else is
-    matched as written, so a Latin word matches whole and case-insensitively. Terms are quoted, so
-    the user's text is never read as FTS5 syntax.
-    """
-    terms: list[str] = []
-    for token in _TOKEN_RE.findall(query):
-        if _CJK_RE.fullmatch(token):
-            terms.extend(token)
-        else:
-            terms.append(token)
-    seen: list[str] = []
-    for term in terms:
-        if term not in seen:
-            seen.append(term)
-    if not seen:
-        return None
-    return " AND ".join('"' + term.replace('"', '""') + '"' for term in seen)

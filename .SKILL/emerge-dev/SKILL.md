@@ -28,12 +28,13 @@ emerge/
   graph/           Node 基类与 NodeContext 协议、端口、边、注册表、校验、patch、图文件 spec
   storage/         SQLite，一个对话一个库
   runtime/         supervisor（启停节点）、bus（消息盖章）、节点子进程、改图提交、关闭与接着跑、反馈、转录与节点日志（transcript）
-  agent/           通用 Agent 模块：messages、tool、middleware、state、context、loop、skills、permissions
-                   主 Agent：agent、session、inbox、control、memory、tools/、prompts/
-  tools_library/   共享工具库，任何 agent 都能挑：robot.py、files.py（read_file、glob、grep）、images.py、compute.py
+  agent/           通用 Agent 模块：messages、tool、middleware、state、context、loop、skills、permissions、memory
+                   主 Agent：agent、session、inbox、control、tools/、prompts/
+  tools_library/   共享工具库，任何 agent 都能挑：robot.py、files.py（read_file、glob、grep）、images.py、compute.py、
+                   memory.py（单任务 memory 的三个工具，按各 agent 自己的 memory 生成）
   nodes/           emerge 自带的节点类型，每个对话都注册：robot_agent/（操作本体的节点 Agent：node、agent、tools/、prompts/、skills/）
   application.py cli.py   把上面组装成一个应用
-  workspace_template/     新工作区的 config.json、AGENTS.md、USER.md
+  workspace_template/     新工作区的 config.json、AGENTS.md、USER.md、memory/MEMORY.md（全局 memory，空的）
 robot/             机器人层，和 emerge 平级
   base/            protocol（文件格式、manifest）、client（RobotClient）、simulation（时钟循环、driver 接口、写盘线程）
   robodojo/        RoboDojo 驱动、manifest.json、config.json
@@ -96,6 +97,7 @@ third_party/RoboDojo   子模块
 | 机器人层的文件格式、`RobotClient`、驱动接口 | `docs/robot-interface.md` |
 | 构思稿 | `docs/emerge2-idea.html` |
 | 共享工具库的规矩 | `emerge/tools_library/__init__.py` 的模块 docstring |
+| 全局 memory 和单任务 memory | `emerge/agent/memory.py` 的模块 docstring，`references/architecture.md` 的 Memory 一节 |
 | 主 Agent 的提示词 | `emerge/agent/prompts/` |
 | 节点 Agent（robot_agent）的组成和规矩 | `emerge/nodes/robot_agent/` 各模块的 docstring，提示词在它的 `prompts/` |
 
