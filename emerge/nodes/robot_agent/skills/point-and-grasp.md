@@ -45,6 +45,7 @@ inputs: {"p": <grasp point>, "c": <a point at the centre of the bowl, e.g. locat
 
 ## 4. Approach, descend, close, lift
 
+Inspect the target pose with `grasp_preview` on the original observation before starting the approach.
 Hold the arm first. After every step, look again before the next.
 
 1. Above: move_ee to the grasp point raised 0.10 m, gripper 1 (open). In the wrist camera the spot should now be

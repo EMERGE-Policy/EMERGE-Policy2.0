@@ -105,6 +105,22 @@ class RobotClient:
                     camera["depth"] = str(self.session_dir / camera["depth"])
         return observation
 
+    def read_camera_snapshot(self, image: Path | str) -> tuple[int, str, dict[str, Any]]:
+        """The tick, camera name and camera record for an image from this body's `read_observation`.
+
+        The record keeps the original intrinsics, camera-to-body extrinsics and absolute image and depth
+        paths. Its depth is `None` for a camera that measures none. Raises `RobotError` for other images.
+        """
+        path = Path(image).resolve()
+        tick = snapshot_tick(self.folder, path)
+        observation = self.read_observation(tick) if tick is not None else None
+        cameras = observation["cameras"] if observation is not None else {}
+        camera = next((name for name, entry in cameras.items() if entry["image"] == str(path)), None)
+        if camera is None:
+            raise RobotError(f"{image} is not a camera image of body {self.body!r}; give one as read_observation gives it")
+        assert tick is not None
+        return tick, camera, cameras[camera]
+
     def locate_pixels(self, image: Path | str, pixels: Sequence[Sequence[float]]) -> dict[str, Any]:
         """Where pixels of a snapshot's camera image lie in the body's frame, by the depth taken with that image.
 
@@ -119,14 +135,7 @@ class RobotClient:
         Raises RobotError when `image` is not a camera image of this body's snapshots, its camera measures no
         depth, or a pixel is outside it.
         """
-        path = Path(image).resolve()
-        tick = snapshot_tick(self.folder, path)
-        observation = self.read_observation(tick) if tick is not None else None
-        cameras = observation["cameras"] if observation is not None else {}
-        camera = next((name for name, entry in cameras.items() if entry["image"] == str(path)), None)
-        if camera is None:
-            raise RobotError(f"{image} is not a camera image of body {self.body!r}; give one as read_observation gives it")
-        entry = cameras[camera]
+        _, camera, entry = self.read_camera_snapshot(image)
         if entry["depth"] is None:
             raise RobotError(f"camera {camera!r} measures no depth")
         with np.load(entry["depth"]) as archive:
