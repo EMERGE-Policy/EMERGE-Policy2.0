@@ -2,11 +2,11 @@
 
 Every tool names the body it is about and is one call of that body's `RobotClient`, made afresh each time; the
 client reads and writes the body's files. The paths handed out, each camera's image and depth file, are relative
-to the conversation's folder like any library tool's: an image for the tools that take one. The one path a tool
-here takes is the image `locate_pixels` locates pixels on, which ties them to the depth and camera matrices of
-that same snapshot; it marks them on that image with `image_process`, so the agent sees where they are. An agent
-never deals in ticks: an action says what to do, the simulation works out for how long, and the snapshots come
-without their tick.
+to the conversation's folder like any library tool's: an image for the tools that take one. The snapshot images
+`read_observation` gives also tie `locate_pixels` and `preview_grasp` to the depth and camera matrices of
+that same snapshot; both mark or draw on that image via `images.py`, so the agent sees where points or
+target poses lie. An agent never deals in ticks: an action says what to do, the simulation works out for
+how long, and the snapshots come without their tick.
 
 Reading needs only the conversation's folder. Holding, releasing and sending act on the robot as the agent
 calling them: in the run it acts in, as the node it is. The robot records both, so an arm one agent holds, no
@@ -17,8 +17,11 @@ the user first.
 from __future__ import annotations
 
 import json
+import math
 from typing import Annotated, Any
 
+import numpy as np
+from PIL import Image
 from pydantic import Field
 from robot import RobotClient, body_names
 
@@ -26,10 +29,14 @@ from emerge.agent.state import TurnContext
 from emerge.agent.tool import Tool, ToolResult, tool
 from emerge.tools_library import LibraryDeps
 from emerge.tools_library.files import relative_path, resolve_path
-from emerge.tools_library.images import Annotation, Panel, image_process
+from emerge.tools_library.images import Annotation, Panel, image_process, render_panels
 
 # Half the side, in pixels of the camera image, of the square locate_pixels marks a pixel with.
 MARK = 8
+# Colours for the end-effector axes (X: fingers forward, Y: closing direction, Z: x cross y).
+_AXIS_COLORS = {"axis_x": ("red", "X"), "axis_y": ("lime", "Y"), "axis_z": ("cyan", "Z")}
+# Half-span (metres) around the target depth mapped to the depth preview colour ramp.
+_DEPTH_WINDOW = 0.25
 
 
 @tool
@@ -123,6 +130,120 @@ def locate_pixels(
 
 
 @tool
+def preview_grasp(
+    ctx: TurnContext[LibraryDeps],
+    body: str,
+    image: str,
+    pose: Annotated[list[float], Field(min_length=7, max_length=7)],
+    gripper: Annotated[float, Field(ge=0.0, le=1.0)] = 1.0,
+) -> ToolResult:
+    """Project a target end-effector pose and gripper opening onto a camera image to preview a grasp before
+    sending an action with send_action.
+
+    Uses the snapshot's camera intrinsics, extrinsics and depth to draw the expected grasp point (G), local
+    end-effector axes (X red out through the fingers, Y lime along closing, Z cyan = X x Y), and parallel
+    gripper wireframe (L/R tips yellow when visible, wrist/palm white; any occluded part behind the observed
+    depth surface turns orange, and G turns red when occluded, lime when clear or on_surface, yellow when
+    depth is unavailable or NaN). Produces the full camera view, a zoomed crop around the target when smaller
+    than the full image, and a colourised depth crop (`expected_depth ± 0.25 m`: yellow-green nearer, indigo
+    farther, dark grey unmeasured/NaN) when depth is available.
+
+    Returns the preview image path, whether the target lies inside the frame, depth clearance at G and the
+    finger tips (`observed_depth - expected_depth`, metres; negative means behind the observed surface),
+    keypoint status (`on_surface` within ±0.015 m, `clear`, `occluded`, `outside`, `behind_camera`, or
+    `unknown`), and any occluded parts.
+
+    Args:
+        body: The body, as list_bodies names it.
+        image: The camera image to project onto, its path as read_observation gave it.
+        pose: Target end-effector pose [x, y, z, qw, qx, qy, qz] in the body's frame (metres).
+        gripper: Target gripper opening from 0 (closed) to 1 (fully open); defaults to 1.0.
+    """
+    client = _robot_client(ctx, body)
+    image_path = resolve_path(ctx.deps.session_dir, image)
+    preview = client.preview_grasp(image_path, pose, gripper)
+    shown_image = relative_path(ctx.deps.session_dir, image_path)
+    with Image.open(image_path) as opened:
+        source_image = opened.convert("RGB")
+    width, height = source_image.size
+    target = preview["target"]
+    in_frame = preview["in_frame"]
+
+    base_annotations = _grasp_annotations(preview)
+    zoom_crop = _zoom_crop(preview, width, height)
+    is_cropped = zoom_crop is not None and zoom_crop != [0, 0, width, height]
+    full_annotations = list(base_annotations)
+    if is_cropped:
+        full_annotations.append(
+            Annotation(kind="box", points=[zoom_crop[:2], zoom_crop[2:]], color="cyan")
+        )
+
+    camera = preview["camera"]
+    clearance = target["clearance"]
+    dz = f" dz={clearance:+.3f}m" if clearance is not None else ""
+    panel_items: list[tuple[Image.Image, Panel, str]] = [
+        (source_image, Panel(image=shown_image, annotations=full_annotations, label=f"{camera} | {target['status']}{dz}"), shown_image)
+    ]
+    if zoom_crop is not None:
+        zoom_scale = round(min(3.0, max(1.0, height / (zoom_crop[3] - zoom_crop[1]))), 2)
+        if is_cropped:
+            panel_items.append(
+                (
+                    source_image,
+                    Panel(
+                        image=shown_image,
+                        crop=zoom_crop,
+                        scale=zoom_scale,
+                        annotations=base_annotations,
+                        label=f"{camera} zoom | gripper={preview['gripper']:.2f}",
+                    ),
+                    shown_image,
+                )
+            )
+        if preview["depth_available"]:
+            observation = client.read_observation(preview["tick"])
+            assert observation is not None
+            depth_file = observation["cameras"][camera]["depth"]
+            assert depth_file is not None
+            with np.load(depth_file) as archive:
+                depth = archive["depth"]
+            depth_image = _colorize_depth(depth, target["expected_depth"])
+            z_exp = target["expected_depth"]
+            z_label = f" z={z_exp:.3f}m" if z_exp is not None else ""
+            panel_items.append(
+                (
+                    depth_image,
+                    Panel(
+                        image=shown_image,
+                        crop=zoom_crop,
+                        scale=zoom_scale,
+                        annotations=base_annotations,
+                        label=f"{camera} depth (near=yellow, far=indigo) |{z_label}",
+                    ),
+                    f"depth:{camera}",
+                )
+            )
+
+    rendered = render_panels(ctx.deps.session_dir, ctx.deps.node_id, panel_items, columns=len(panel_items))
+    preview_path = json.loads(rendered.content)["image"]
+    keypoints = preview["keypoints"]
+    summary = {
+        "image": preview_path,
+        "camera": camera,
+        "pose": preview["pose"],
+        "gripper": preview["gripper"],
+        "in_frame": in_frame,
+        "target": target,
+        "fingers": {name: keypoints[name] for name in ("left_tip", "right_tip")},
+        "occluded_parts": sorted(
+            {seg["name"] for seg in preview["segments"] if seg["kind"] == "gripper" and seg["occluded"]}
+            | {name for name, kp in keypoints.items() if not name.startswith("axis_") and kp["status"] == "occluded"}
+        ),
+    }
+    return ToolResult(content=json.dumps(summary, ensure_ascii=False), images=rendered.images)
+
+
+@tool
 def read_action(ctx: TurnContext[LibraryDeps], body: str, arm: str) -> dict[str, Any] | str:
     """An arm's current action, or the last one it did: its id, type and parameters, its status (pending,
     running, completed or failed) and, once it has ended, its result.
@@ -197,8 +318,85 @@ def send_action(ctx: TurnContext[LibraryDeps], body: str, actions: dict[str, dic
 
 
 TOOLS: list[Tool] = [
-    list_bodies, read_state, read_observation, locate_pixels, read_action, hold, release, send_action,
+    list_bodies, read_state, read_observation, locate_pixels, preview_grasp, read_action, hold, release, send_action,
 ]
+
+
+def _grasp_annotations(preview: dict[str, Any]) -> list[Annotation]:
+    """Annotations representing the projected gripper wireframe, local axes and target point."""
+    annotations: list[Annotation] = []
+    for segment in preview["segments"]:
+        kind = segment["kind"]
+        points = [segment["start"], segment["end"]]
+        if kind in _AXIS_COLORS:
+            color, label = _AXIS_COLORS[kind]
+            annotations.append(Annotation(kind="arrow", points=points, text=label, color=color))
+        else:
+            color = "orange" if segment["occluded"] else ("yellow" if "finger" in segment["name"] else "white")
+            annotations.append(Annotation(kind="line", points=points, color=color))
+    keypoints = preview["keypoints"]
+    for name, label in (("left_tip", "L"), ("right_tip", "R")):
+        pixel = keypoints[name]["pixel"]
+        if pixel is not None:
+            color = "orange" if keypoints[name]["status"] == "occluded" else "yellow"
+            annotations.append(Annotation(kind="point", points=[pixel], text=label, color=color))
+    target = preview["target"]
+    if target["pixel"] is not None:
+        status = target["status"]
+        color = "red" if status == "occluded" else "lime" if status in ("on_surface", "clear") else "yellow"
+        annotations.append(Annotation(kind="point", points=[target["pixel"]], text="G", color=color))
+    return annotations
+
+
+def _zoom_crop(preview: dict[str, Any], width: int, height: int) -> list[int] | None:
+    """Crop box `[left, top, right, bottom]` around the projected gripper when it overlaps the image."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for segment in preview["segments"]:
+        xs.extend((segment["start"][0], segment["end"][0]))
+        ys.extend((segment["start"][1], segment["end"][1]))
+    for keypoint in preview["keypoints"].values():
+        if keypoint["pixel"] is not None:
+            xs.append(keypoint["pixel"][0])
+            ys.append(keypoint["pixel"][1])
+    if not xs:
+        return None
+    x_min, x_max = min(xs), max(xs)
+    y_min, y_max = min(ys), max(ys)
+    if x_max < 0 or x_min > width - 1 or y_max < 0 or y_min > height - 1:
+        return None
+    left_bound, right_bound = max(0.0, x_min), min(float(width), x_max)
+    top_bound, bottom_bound = max(0.0, y_min), min(float(height), y_max)
+    cx = 0.5 * (left_bound + right_bound)
+    cy = 0.5 * (top_bound + bottom_bound)
+    span_w = right_bound - left_bound
+    span_h = bottom_bound - top_bound
+    pad = max(36.0, 0.35 * max(span_w, span_h))
+    crop_w = min(width, max(160, math.ceil(span_w + 2 * pad)))
+    crop_h = min(height, max(120, math.ceil(span_h + 2 * pad)))
+    left = max(0, min(width - crop_w, round(cx - crop_w / 2)))
+    top = max(0, min(height - crop_h, round(cy - crop_h / 2)))
+    return [left, top, left + crop_w, top + crop_h]
+
+
+def _colorize_depth(depth: np.ndarray, focus_depth: float | None) -> Image.Image:
+    """Colour-map `depth` around `focus_depth` (near bright yellow-green, far deep indigo, NaN dark grey)."""
+    valid = np.isfinite(depth)
+    if focus_depth is not None and math.isfinite(focus_depth):
+        center = focus_depth
+    elif np.any(valid):
+        center = float(np.median(depth[valid]))
+    else:
+        center = 1.0
+    t = np.clip((depth - (center - _DEPTH_WINDOW)) / (2 * _DEPTH_WINDOW), 0.0, 1.0)
+    stops = np.array([0.0, 0.35, 0.7, 1.0], dtype=float)
+    palette = np.array([[253, 231, 37], [53, 183, 121], [49, 104, 142], [68, 1, 84]], dtype=float)
+    rgb = np.full((*depth.shape, 3), 28, dtype=np.uint8)
+    if np.any(valid):
+        tv = t[valid]
+        for channel in range(3):
+            rgb[valid, channel] = np.interp(tv, stops, palette[:, channel]).astype(np.uint8)
+    return Image.fromarray(rgb, mode="RGB")
 
 
 def _robot_client(ctx: TurnContext[LibraryDeps], body: str, *, acting: bool = False) -> RobotClient:

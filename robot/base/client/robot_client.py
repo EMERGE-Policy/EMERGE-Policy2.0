@@ -4,7 +4,8 @@ A client is made for one body and reads and writes that body's folder only: what
 observations (poses in its own frame), and its arms' actions. What it hands back is what was asked for, never
 where it lies: an observation's images and depth images come as absolute paths of files, which are never
 rewritten. `locate_pixels` turns pixels of one of those images into points of the body's frame, with the depth
-and the camera's matrices of the same snapshot. `body_names` says which bodies there are.
+and the camera's matrices of the same snapshot; `preview_grasp` projects a target grasp pose and gripper
+opening back onto one of those images and checks depth clearance. `body_names` says which bodies there are.
 
 An action says what an arm is to do, not for how long: the driver works out how many ticks it takes.
 
@@ -33,19 +34,42 @@ its unfinished actions) does not stand in the way of the next one.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from PIL import Image
 
 from robot.base.errors import ArmBusy, ArmHeld, BodyViolation, RobotError
 from robot.base.protocol.actions import Action, ActionFile, Arm, Holder, new_id
 from robot.base.protocol.fileio import read_json
+from robot.base.protocol.frames import pose_matrix
 from robot.base.protocol.paths import body_dir, body_path, observation_path, robot_dir, snapshot_tick, state_path
 
 # How far around a located pixel, in pixels, the nearest and farthest depth are looked for.
 EDGE_RADIUS = 3
+# Camera-frame depth tolerance (metres) within which a projected point counts as on the observed surface.
+SURFACE_TOLERANCE = 0.015
+# Minimum camera-frame z (metres) accepted for perspective projection and near-plane clipping.
+_NEAR_Z = 1e-3
+# Gripper wireframe geometry in the end-effector frame (metres), matching ARX X5 finger dimensions.
+_FINGER_TIP_X = 0.015
+_FINGER_BASE_X = -0.045
+_WRIST_X = -0.095
+_MAX_HALF_GAP = 0.04
+_AXIS_LENGTH = 0.05
+# Wireframe segments as (segment_name, start_keypoint, end_keypoint, kind).
+_GRIPPER_SEGMENTS: tuple[tuple[str, str, str, str], ...] = (
+    ("wrist_stem", "wrist", "palm", "gripper"),
+    ("palm", "left_base", "right_base", "gripper"),
+    ("left_finger", "left_base", "left_tip", "gripper"),
+    ("right_finger", "right_base", "right_tip", "gripper"),
+    ("axis_x", "grasp_center", "axis_x", "axis_x"),
+    ("axis_y", "grasp_center", "axis_y", "axis_y"),
+    ("axis_z", "grasp_center", "axis_z", "axis_z"),
+)
 
 
 def body_names(session_dir: Path | str) -> list[str]:
@@ -119,40 +143,106 @@ class RobotClient:
         Raises RobotError when `image` is not a camera image of this body's snapshots, its camera measures no
         depth, or a pixel is outside it.
         """
-        path = Path(image).resolve()
-        tick = snapshot_tick(self.folder, path)
-        observation = self.read_observation(tick) if tick is not None else None
-        cameras = observation["cameras"] if observation is not None else {}
-        camera = next((name for name, entry in cameras.items() if entry["image"] == str(path)), None)
-        if camera is None:
-            raise RobotError(f"{image} is not a camera image of body {self.body!r}; give one as read_observation gives it")
-        entry = cameras[camera]
+        camera, tick, entry = self._snapshot_camera(image)
         if entry["depth"] is None:
             raise RobotError(f"camera {camera!r} measures no depth")
         with np.load(entry["depth"]) as archive:
             depth = archive["depth"]
         (fx, _, cx), (_, fy, cy), _ = entry["intrinsics"]
-        extrinsics = np.asarray(entry["extrinsics"])
+        extrinsics = np.asarray(entry["extrinsics"], dtype=float)
         height, width = depth.shape
         points = []
         for u, v in pixels:
             if not (0 <= u <= width - 1 and 0 <= v <= height - 1):
                 raise RobotError(f"pixel {[u, v]} is outside the {width}x{height} image of {camera!r}")
-            column, row = round(u), round(v)
-            d = float(depth[row, column])
-            around = depth[max(row - EDGE_RADIUS, 0):row + EDGE_RADIUS + 1,
-                           max(column - EDGE_RADIUS, 0):column + EDGE_RADIUS + 1]
-            around = around[np.isfinite(around)]
-            point = None
-            if np.isfinite(d):
-                point = (extrinsics @ [(u - cx) * d / fx, (v - cy) * d / fy, d, 1.0])[:3].tolist()
-            points.append({
-                "pixel": [u, v],
-                "point": point,
-                "depth": d if np.isfinite(d) else None,
-                "depth_around": [float(around.min()), float(around.max())] if around.size else None,
-            })
+            d, depth_around = _sample_depth(depth, u, v)
+            point = (extrinsics @ [(u - cx) * d / fx, (v - cy) * d / fy, d, 1.0])[:3].tolist() if d is not None else None
+            points.append({"pixel": [u, v], "point": point, "depth": d, "depth_around": depth_around})
         return {"camera": camera, "points": points}
+
+    def preview_grasp(
+        self,
+        image: Path | str,
+        pose: Sequence[float],
+        gripper: float = 1.0,
+    ) -> dict[str, Any]:
+        """Project a target end-effector grasp `pose` and `gripper` opening onto a snapshot's camera image.
+
+        `image` is the image's absolute path, as `read_observation` gives it; `pose` is `[x, y, z, qw, qx, qy, qz]`
+        in the body's frame (metres), and `gripper` is in `[0, 1]` (1 = fully open). Using the camera's
+        intrinsics, extrinsics and depth from that same snapshot, projects the grasp center, local XYZ axes and
+        parallel-jaw wireframe into image pixels and checks depth clearance (`observed_depth - expected_depth`)
+        at each keypoint.
+
+        Raises RobotError when `image` is not a camera image of this body's snapshots, or when `pose` or
+        `gripper` is invalid.
+        """
+        target_pose = _validated_pose(pose)
+        opening = _validated_gripper(gripper)
+        camera, tick, entry = self._snapshot_camera(image)
+        depth: np.ndarray | None = None
+        if entry["depth"] is not None:
+            with np.load(entry["depth"]) as archive:
+                depth = archive["depth"]
+            image_size = (int(depth.shape[1]), int(depth.shape[0]))
+        else:
+            with Image.open(entry["image"]) as opened:
+                image_size = opened.size
+        (fx, _, cx), (_, fy, cy), _ = entry["intrinsics"]
+        cam_from_ee = np.linalg.inv(np.asarray(entry["extrinsics"], dtype=float)) @ pose_matrix(target_pose)
+        half_gap = _MAX_HALF_GAP * opening
+        local_points = {
+            "grasp_center": (0.0, 0.0, 0.0),
+            "axis_x": (_AXIS_LENGTH, 0.0, 0.0),
+            "axis_y": (0.0, _AXIS_LENGTH, 0.0),
+            "axis_z": (0.0, 0.0, _AXIS_LENGTH),
+            "left_tip": (_FINGER_TIP_X, half_gap, 0.0),
+            "left_base": (_FINGER_BASE_X, half_gap, 0.0),
+            "right_tip": (_FINGER_TIP_X, -half_gap, 0.0),
+            "right_base": (_FINGER_BASE_X, -half_gap, 0.0),
+            "palm": (_FINGER_BASE_X, 0.0, 0.0),
+            "wrist": (_WRIST_X, 0.0, 0.0),
+        }
+        cam_points: dict[str, np.ndarray] = {}
+        keypoints: dict[str, dict[str, Any]] = {}
+        for name, point in local_points.items():
+            p_cam = (cam_from_ee @ [point[0], point[1], point[2], 1.0])[:3]
+            cam_points[name] = p_cam
+            keypoints[name] = _evaluate_keypoint(p_cam, fx, fy, cx, cy, image_size, depth)
+        segments: list[dict[str, Any]] = []
+        for name, start_name, end_name, kind in _GRIPPER_SEGMENTS:
+            projected = _project_segment(cam_points[start_name], cam_points[end_name], fx, fy, cx, cy)
+            if projected is None:
+                continue
+            start_uv, end_uv = projected
+            occluded = (
+                keypoints[start_name]["status"] == "occluded"
+                or keypoints[end_name]["status"] == "occluded"
+            )
+            segments.append({
+                "name": name,
+                "kind": kind,
+                "start": start_uv,
+                "end": end_uv,
+                "occluded": occluded,
+            })
+        target = keypoints["grasp_center"]
+        width, height = image_size
+        in_frame = target["pixel"] is not None and (
+            0 <= target["pixel"][0] <= width - 1 and 0 <= target["pixel"][1] <= height - 1
+        )
+        return {
+            "camera": camera,
+            "tick": tick,
+            "pose": target_pose,
+            "gripper": opening,
+            "depth_available": depth is not None,
+            "image_size": [width, height],
+            "in_frame": in_frame,
+            "target": target,
+            "keypoints": keypoints,
+            "segments": segments,
+        }
 
     def read_action(self, arm: str) -> dict[str, Any] | None:
         """The arm's current action, or the last one it did, with its status and result; None when it has had none.
@@ -237,3 +327,134 @@ class RobotClient:
         action = arm.action
         if action is not None and action.unfinished and action.run == self.run:
             raise ArmBusy(f"{name} still has action {action.id} ({action.status})")
+
+    def _snapshot_camera(self, image: Path | str) -> tuple[str, int, dict[str, Any]]:
+        """The camera name, tick and observation entry for a snapshot image path of this body."""
+        path = Path(image).resolve()
+        tick = snapshot_tick(self.folder, path)
+        observation = self.read_observation(tick) if tick is not None else None
+        cameras = observation["cameras"] if observation is not None else {}
+        camera = next((name for name, entry in cameras.items() if entry["image"] == str(path)), None)
+        if camera is None or tick is None:
+            raise RobotError(f"{image} is not a camera image of body {self.body!r}; give one as read_observation gives it")
+        return camera, tick, cameras[camera]
+
+
+def _validated_pose(pose: Sequence[float]) -> list[float]:
+    if isinstance(pose, (str, bytes)) or not isinstance(pose, Sequence) and not isinstance(pose, np.ndarray):
+        raise RobotError(f"pose must be a sequence of 7 finite numbers [x, y, z, qw, qx, qy, qz], got {pose!r}")
+    values: list[float] = []
+    for item in pose:
+        if isinstance(item, bool):
+            raise RobotError(f"pose must contain finite numbers, got {pose!r}")
+        try:
+            number = float(item)
+        except (TypeError, ValueError):
+            raise RobotError(f"pose must contain finite numbers, got {pose!r}") from None
+        if not math.isfinite(number):
+            raise RobotError(f"pose must contain finite numbers, got {pose!r}")
+        values.append(number)
+    if len(values) != 7:
+        raise RobotError(f"pose must be 7 finite numbers [x, y, z, qw, qx, qy, qz], got {list(pose)!r}")
+    if math.sqrt(sum(item * item for item in values[3:])) <= 1e-6:
+        raise RobotError(f"pose quaternion {values[3:]!r} must have non-zero norm")
+    return values
+
+
+def _validated_gripper(gripper: float) -> float:
+    if isinstance(gripper, (bool, str, bytes)):
+        raise RobotError(f"gripper must be a number in [0, 1], got {gripper!r}")
+    try:
+        opening = float(gripper)
+    except (TypeError, ValueError):
+        raise RobotError(f"gripper must be a number in [0, 1], got {gripper!r}") from None
+    if not (math.isfinite(opening) and 0.0 <= opening <= 1.0):
+        raise RobotError(f"gripper must be in [0, 1], got {gripper!r}")
+    return opening
+
+
+def _sample_depth(depth: np.ndarray, u: float, v: float) -> tuple[float | None, list[float] | None]:
+    """Depth at `(u, v)` and `[min, max]` finite depths within `EDGE_RADIUS` pixels."""
+    column, row = round(u), round(v)
+    d = float(depth[row, column])
+    around = depth[max(row - EDGE_RADIUS, 0):row + EDGE_RADIUS + 1,
+                   max(column - EDGE_RADIUS, 0):column + EDGE_RADIUS + 1]
+    around = around[np.isfinite(around)]
+    return (d if np.isfinite(d) else None), ([float(around.min()), float(around.max())] if around.size else None)
+
+
+def _evaluate_keypoint(
+    p_cam: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    image_size: tuple[int, int],
+    depth: np.ndarray | None,
+) -> dict[str, Any]:
+    """Project one camera-frame 3D point and compare its depth against `depth` when available."""
+    xc, yc, zc = (float(p_cam[0]), float(p_cam[1]), float(p_cam[2]))
+    if zc <= _NEAR_Z:
+        return {
+            "pixel": None,
+            "camera_point": [xc, yc, zc],
+            "expected_depth": None,
+            "observed_depth": None,
+            "depth_around": None,
+            "clearance": None,
+            "status": "behind_camera",
+        }
+    u = float(fx * xc / zc + cx)
+    v = float(fy * yc / zc + cy)
+    width, height = image_size
+    observed_depth: float | None = None
+    depth_around: list[float] | None = None
+    clearance: float | None = None
+    if not (0 <= u <= width - 1 and 0 <= v <= height - 1):
+        status = "outside"
+    elif depth is None:
+        status = "unknown"
+    else:
+        observed_depth, depth_around = _sample_depth(depth, u, v)
+        if observed_depth is None:
+            status = "unknown"
+        else:
+            clearance = observed_depth - zc
+            status = (
+                "clear" if clearance > SURFACE_TOLERANCE
+                else "occluded" if clearance < -SURFACE_TOLERANCE
+                else "on_surface"
+            )
+    return {
+        "pixel": [u, v],
+        "camera_point": [xc, yc, zc],
+        "expected_depth": zc,
+        "observed_depth": observed_depth,
+        "depth_around": depth_around,
+        "clearance": clearance,
+        "status": status,
+    }
+
+
+def _project_segment(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+) -> tuple[list[float], list[float]] | None:
+    """Project a camera-frame 3D segment to pixel coordinates, clipping at `_NEAR_Z`."""
+    z0, z1 = float(p0[2]), float(p1[2])
+    if z0 <= _NEAR_Z and z1 <= _NEAR_Z:
+        return None
+    q0, q1 = p0.astype(float), p1.astype(float)
+    if z0 < _NEAR_Z:
+        t = (_NEAR_Z - z0) / (z1 - z0)
+        q0 = q0 + t * (q1 - q0)
+    elif z1 < _NEAR_Z:
+        t = (_NEAR_Z - z1) / (z0 - z1)
+        q1 = q1 + t * (q0 - q1)
+    start = [float(fx * q0[0] / q0[2] + cx), float(fy * q0[1] / q0[2] + cy)]
+    end = [float(fx * q1[0] / q1[2] + cx), float(fy * q1[1] / q1[2] + cy)]
+    return start, end

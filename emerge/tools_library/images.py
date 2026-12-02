@@ -23,7 +23,9 @@ from __future__ import annotations
 import json
 import math
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from PIL import Image, ImageColor, ImageDraw, ImageFont, UnidentifiedImageError
@@ -141,11 +143,7 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
     root = ctx.deps.session_dir
     if not panels:
         raise ToolError("panels is empty; give one panel per source image")
-    columns = len(panels) if columns is None else columns
-    if not 1 <= columns <= len(panels):
-        raise ToolError(f"columns is {columns}; it must be from 1 to {len(panels)}, the number of panels")
-    done: list[Image.Image] = []
-    report: list[dict[str, Any]] = []
+    sources: list[tuple[Image.Image, Panel, str]] = []
     for number, panel in enumerate(panels):
         source = resolve_path(root, panel.image)
         if not source.is_file():
@@ -156,6 +154,25 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
                 image = opened.convert("RGB")
         except UnidentifiedImageError:
             raise ToolError(f"panel {number}: {panel.image} is not an image") from None
+        sources.append((image, panel, relative_path(root, source)))
+    return render_panels(root, ctx.deps.node_id, sources, columns=columns)
+
+
+def render_panels(
+    session_dir: Path,
+    node_id: str,
+    sources: Sequence[tuple[Image.Image, Panel, str]],
+    columns: int | None = None,
+) -> ToolResult:
+    """Crop, scale, annotate, label and tile in-memory images and save one PNG under `images/<node_id>/`."""
+    if not sources:
+        raise ToolError("panels is empty; give one panel per source image")
+    columns = len(sources) if columns is None else columns
+    if not 1 <= columns <= len(sources):
+        raise ToolError(f"columns is {columns}; it must be from 1 to {len(sources)}, the number of panels")
+    done: list[Image.Image] = []
+    report: list[dict[str, Any]] = []
+    for number, (image, panel, source_label) in enumerate(sources):
         width, height = image.size
         left, top, right, bottom = panel.crop if panel.crop is not None else (0, 0, width, height)
         if not (0 <= left < right <= width and 0 <= top < bottom <= height):
@@ -170,10 +187,10 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
                 f"{size[0]}x{size[1]}; "
                 f"each side must be from 1 to {MAX_SIDE} pixels"
             )
-        image = image.crop((left, top, right, bottom)).resize(size, Image.Resampling.LANCZOS)
+        panel_image = image.crop((left, top, right, bottom)).resize(size, Image.Resampling.LANCZOS)
         # The factors actually applied, after rounding the size to whole pixels.
         scale = (size[0] / (right - left), size[1] / (bottom - top))
-        draw = ImageDraw.Draw(image)
+        draw = ImageDraw.Draw(panel_image)
         outside: list[int] = []
         for index, annotation in enumerate(panel.annotations):
             points = [((x - left) * scale[0], (y - top) * scale[1]) for x, y in annotation.points]
@@ -182,7 +199,7 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
                 outside.append(index)
             _annotate(draw, annotation, points)
         entry: dict[str, Any] = {
-            "source": relative_path(root, source),
+            "source": source_label,
             "source_size": [width, height],
             "crop": [left, top, right, bottom],
             "scale": list(scale),
@@ -193,8 +210,8 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
         if outside:
             entry["annotations_outside_crop"] = outside
         report.append(entry)
-        done.append(image)
-    band = FONT_SIZE + 2 * PADDING if any(panel.label is not None for panel in panels) else 0
+        done.append(panel_image)
+    band = FONT_SIZE + 2 * PADDING if any(panel.label is not None for _, panel, _ in sources) else 0
     cell = (max(image.width for image in done), max(image.height for image in done) + band)
     rows = math.ceil(len(done) / columns)
     canvas_size = (columns * cell[0] + (columns - 1) * GAP, rows * cell[1] + (rows - 1) * GAP)
@@ -205,16 +222,16 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
         )
     canvas = Image.new("RGB", canvas_size, BACKGROUND)
     draw = ImageDraw.Draw(canvas)
-    for number, (image, panel, entry) in enumerate(zip(done, panels, report)):
+    for number, (panel_image, (_, panel, _), entry) in enumerate(zip(done, sources, report)):
         x, y = (number % columns) * (cell[0] + GAP), (number // columns) * (cell[1] + GAP)
         if panel.label is not None:
             _write(draw, (x + PADDING, y + PADDING), panel.label, "white")
-        canvas.paste(image, (x, y + band))
+        canvas.paste(panel_image, (x, y + band))
         entry["offset"] = [x, y + band]
-    target = root / "images" / ctx.deps.node_id / f"{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}.png"
+    target = session_dir / "images" / node_id / f"{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}.png"
     target.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(target)
-    shown = relative_path(root, target)
+    shown = relative_path(session_dir, target)
     result = {"image": shown, "size": list(canvas.size), "panels": report}
     return ToolResult(content=json.dumps(result, ensure_ascii=False), images=[shown])
 
