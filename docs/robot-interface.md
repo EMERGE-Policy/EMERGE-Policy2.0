@@ -1,5 +1,7 @@
 # 机器人底层接口（设计草案）
 
+2026-12-02：`RobotClient` 新增 `preview_grasp(image, pose, gripper=1.0)`，共享工具库 `emerge/tools_library/robot.py` 新增同名工具（共 9 个），根据同一拍相机的内外参和深度图把目标抓取位姿和夹爪线框投影回图像，检查各关键点相对观测深度的遮挡/余量并生成包含全图、局部放大图与深度图的预览图；`robot_agent` 的 `point-and-grasp` 技能同步加入抓取前预览核对步骤。
+
 2026-11-25：只改 2.1 的目录树，机器人文件不变：工作区多了全局 memory `memory/MEMORY.md`，对话文件夹里的 `memory/` 换成 `global_memory/`（全局 memory 的图的副本）和 `task_memory/`（主 Agent 的单任务 memory）。
 
 2026-11-24 补充：去掉 `robot/base/config.py` 和 `Config`。config.json 只由 `python -m robot` 读：构造驱动、记录启动之前先校验全部键（报错带上文件路径），`log_level`、`driver` 只在启动时用，其余四项作为关键字参数交给 `run_simulation(driver, session_dir, *, poll_interval=0.01, jpeg_quality=95, save_scene=True, record=False)`，取代原来的 `config` 参数；直接调用时只传要改的几项（2.10、4.8）。去掉 `capture.JPEG_QUALITY`，`cut` 的 `jpeg_quality` 改为必填，四项的默认值只写在 `run_simulation` 的签名里。config.json 的格式不变。同日早些时候：驱动注册表 `frontend/registry.py` 只登记驱动：两层的 `ENVIRONMENTS` 改为私有的 `_DRIVERS`，直接是「环境名 → `模块:类`」，比如 `"robodojo": "robot.robodojo.driver:RoboDojoDriver"`；对外只剩 `environment_names()` 和 `load_driver_class(name)`，用法不变，驱动照旧用到时才导入。去掉没有调用方的 `load_client_class()`，`robot`、`robot.base`、`robot.base.frontend` 不再导出它；环境的客户端（比如 `RoboDojoClient`）由用它的代码直接导入（第 7 节）。同日早些时候：`SimulationProcess` 改为 `SimulationProcess(session_dir, launch)`：前端把手上已有的 `Launch` 交给它，它不再读 `launch.json`，子进程 `python -m robot --session` 照旧自己读。子进程对象收为私有，前端只用 `status`、`tick` 和 `stop()`；`status` 交出 `SimulationStatus`，一次查询同时有阶段 `phase`（`starting` / `running` / `exited`）和退出码 `exit_code`（退出后才有），只看 status.json 的修改时间、不打开它；拍号仍由 `tick` 按需读；`stop()` 遇到已经退出的进程直接交出退出码。`robot` 新导出 `SimulationStatus`、`SimulationPhase`。TUI 的启动改为收到配置先 `record_launch` 再直接用这份配置，没收到才 `read_launch` 读一次（4.9）。同日早些时候：读取启动记录的接口改为 `read_launch()`（2.7）。CLI 入口的配置读取和日志设置内联到 `main()`，新建与恢复各自取得 `Launch` 后共用一次驱动加载。新建时先读配置、构造驱动，成功后才写 `launch.json` 并删旧场景；构造失败保留原记录和场景。构造时的 `TypeError` 直接保留 traceback（4.8）。
@@ -729,6 +731,13 @@ class RobotClient:
         没测到深度时是 None；depth_around 是周围 EDGE_RADIUS（3）个像素内最近和最远的深度，两者差几厘米说明像素在边缘上。
         image 不是这个本体快照里的相机图、相机不测深度、像素在图外，抛 RobotError。"""
 
+    def preview_grasp(self, image: Path | str, pose: Sequence[float], gripper: float = 1.0) -> dict:
+        """把目标末端位姿 [x, y, z, qw, qx, qy, qz]（本体系，米）与夹爪开度（0..1）按同一拍相机的内外参
+        和深度图投影回像素坐标，返回 {"camera", "tick", "pose", "gripper", "depth_available", "image_size",
+        "in_frame", "target", "keypoints", "segments"}，包含抓取中心、局部 XYZ 轴与平行夹爪线框的像素坐标及相对
+        观测深度的余量（clearance = observed_depth - expected_depth）和遮挡状态。pose、gripper 非法或 image 不是
+        这个本体快照里的相机图时，抛 RobotError。"""
+
 
 class RobotError(Exception): ...     # 机器人这一层所有错误的基类，比如臂名不存在、仿真还没启动、没给 run 和 node 就去动臂
 class ArmHeld(RobotError): ...       # 这条臂已被本 run 别的节点占着
@@ -738,7 +747,7 @@ class BodyViolation(RobotError): ... # 不是这个本体的臂，或它不能�
 
 节点能做的就是上面这些：读本体、占臂、放臂、发动作、读本体状态和观测。场景的保存和恢复由底层自己做，重置由 TUI 做（2.7），节点都碰不到。
 
-emerge 里的 agent（主 agent 和 agent 节点都一样）不直接写这些调用，而是用共享工具库 `emerge/tools_library/robot.py` 的 8 个工具：`list_bodies`、`read_state`、`read_observation`、`locate_pixels`、`read_action`、`hold`、`release`、`send_action`。agent 不和拍号打交道：工具参数里没有 step、tick、ticks，`read_state`、`read_observation` 只读最新一份，交出去时去掉 `tick`。每个工具调用都新建一个 `RobotClient`：读的工具只给 `session_dir` 和本体，`read_observation` 把每个相机的图像和深度路径换成相对对话文件夹的路径写进 JSON，同时把图片（只有 RGB）交给模型；`locate_pixels(body, image, pixels)` 收的是 `read_observation` 给的图像路径，把算出的点交给模型，同时用 `image_process` 在那张图上给每个像素画一个带编号的方框，把画好的图也交给模型，让它核对点得对不对；`hold`、`release`、`send_action` 以调用者 deps 里的 `run_id`、`node_id` 作为 run 和 node。主 agent 的 node 是 `emerge/graph/node.py` 的 `MAIN_AGENT_ID = "main_agent"`，图校验不许节点用这个 id。`send_action` 标了 `needs_approval`：在会先问用户的 agent 里（比如 TUI 的 `ask` 模式），要等用户批准才发。
+emerge 里的 agent（主 agent 和 agent 节点都一样）不直接写这些调用，而是用共享工具库 `emerge/tools_library/robot.py` 的 9 个工具：`list_bodies`、`read_state`、`read_observation`、`locate_pixels`、`preview_grasp`、`read_action`、`hold`、`release`、`send_action`。agent 不和拍号打交道：工具参数里没有 step、tick、ticks，`read_state`、`read_observation` 只读最新一份，交出去时去掉 `tick`。每个工具调用都新建一个 `RobotClient`：读的工具只给 `session_dir` 和本体，`read_observation` 把每个相机的图像和深度路径换成相对对话文件夹的路径写进 JSON，同时把图片（只有 RGB）交给模型；`locate_pixels(body, image, pixels)` 收的是 `read_observation` 给的图像路径，把算出的点交给模型，同时用 `image_process` 在那张图上给每个像素画一个带编号的方框，把画好的图也交给模型，让它核对点得对不对；`preview_grasp(body, image, pose, gripper=1.0)` 按同一拍相机的内外参与深度把夹爪目标姿态和局部坐标轴投影到图上，生成包含原图、局部放大图与深度图的组合预览图并连同遮挡/余量诊断交给模型；`hold`、`release`、`send_action` 以调用者 deps 里的 `run_id`、`node_id` 作为 run 和 node。主 agent 的 node 是 `emerge/graph/node.py` 的 `MAIN_AGENT_ID = "main_agent"`，图校验不许节点用这个 id。`send_action` 标了 `needs_approval`：在会先问用户的 agent 里（比如 TUI 的 `ask` 模式），要等用户批准才发。
 
 节点里大概这样用：
 

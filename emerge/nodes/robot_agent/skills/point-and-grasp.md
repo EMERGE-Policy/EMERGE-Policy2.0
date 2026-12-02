@@ -43,6 +43,11 @@ expression: "x = np.array([0, 0, -1.0])\ny = np.array([c[0] - p[0], c[1] - p[1],
 inputs: {"p": <grasp point>, "c": <a point at the centre of the bowl, e.g. located on its bottom>}
 ```
 
+- Preview the pose before moving: call `preview_grasp` on the camera image with that `pose` and `gripper` 1.0.
+- Check the preview image: G should sit on the spot you picked (`on_surface` or `clear`), the jaws (L/R) should
+  straddle the object or rim without turning orange (`occluded`), and X/Y/Z should point along the approach
+  and closing directions you intended. If they do not, adjust the pose and preview again before moving.
+
 ## 4. Approach, descend, close, lift
 
 Hold the arm first. After every step, look again before the next.
