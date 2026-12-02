@@ -40,7 +40,7 @@ from emerge.agent.tool import Toolset
 from emerge.exceptions import NodeError, StopRequested
 from emerge.graph.node import NodeContext, Outcome
 from emerge.models.types import Message
-from emerge.nodes.robot_agent.tools import RobotAgentDeps, finish, main_agent
+from emerge.nodes.robot_agent.tools import RobotAgentDeps, finish, grasp_preview, main_agent
 from emerge.tools_library import robot as library_robot
 from emerge.tools_library.memory import make_task_memory_tools
 
@@ -63,6 +63,7 @@ class RobotAgent:
         tools = Toolset(
             [
                 *library_robot.TOOLS,
+                *grasp_preview.TOOLS,
                 *([use_skill] if use_skill is not None else []),
                 *make_task_memory_tools(TaskMemory(node.session_dir, agent_dir=node.artifacts_dir)),
                 *main_agent.TOOLS,

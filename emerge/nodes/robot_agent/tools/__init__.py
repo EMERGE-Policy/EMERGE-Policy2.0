@@ -1,7 +1,8 @@
 """The robot agent's own tools, one module per subject, and what they act on: `RobotAgentDeps`.
 
-    finish       ending the task with its outcome
-    main_agent   asking the main agent, and reporting to it
+    finish         ending the task with its outcome
+    grasp_preview  showing a target grasp pose on a camera snapshot
+    main_agent     asking the main agent, and reporting to it
 
 A tool's first parameter is the turn's context, `ctx: TurnContext[RobotAgentDeps]`, and its docstring is all
 the model is told about it (agent/tool.py). With its own tools the agent takes the library's robot tools

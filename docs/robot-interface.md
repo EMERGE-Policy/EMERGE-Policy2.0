@@ -1,5 +1,7 @@
 # 机器人底层接口（设计草案）
 
+2026-12-02：`RobotClient` 新增 `read_camera_snapshot(image)`，通过本体的原图路径定位对应拍号和相机记录。`locate_pixels` 和抓取预览共用该读取接口（第 5 节）。
+
 2026-11-25：只改 2.1 的目录树，机器人文件不变：工作区多了全局 memory `memory/MEMORY.md`，对话文件夹里的 `memory/` 换成 `global_memory/`（全局 memory 的图的副本）和 `task_memory/`（主 Agent 的单任务 memory）。
 
 2026-11-24 补充：去掉 `robot/base/config.py` 和 `Config`。config.json 只由 `python -m robot` 读：构造驱动、记录启动之前先校验全部键（报错带上文件路径），`log_level`、`driver` 只在启动时用，其余四项作为关键字参数交给 `run_simulation(driver, session_dir, *, poll_interval=0.01, jpeg_quality=95, save_scene=True, record=False)`，取代原来的 `config` 参数；直接调用时只传要改的几项（2.10、4.8）。去掉 `capture.JPEG_QUALITY`，`cut` 的 `jpeg_quality` 改为必填，四项的默认值只写在 `run_simulation` 的签名里。config.json 的格式不变。同日早些时候：驱动注册表 `frontend/registry.py` 只登记驱动：两层的 `ENVIRONMENTS` 改为私有的 `_DRIVERS`，直接是「环境名 → `模块:类`」，比如 `"robodojo": "robot.robodojo.driver:RoboDojoDriver"`；对外只剩 `environment_names()` 和 `load_driver_class(name)`，用法不变，驱动照旧用到时才导入。去掉没有调用方的 `load_client_class()`，`robot`、`robot.base`、`robot.base.frontend` 不再导出它；环境的客户端（比如 `RoboDojoClient`）由用它的代码直接导入（第 7 节）。同日早些时候：`SimulationProcess` 改为 `SimulationProcess(session_dir, launch)`：前端把手上已有的 `Launch` 交给它，它不再读 `launch.json`，子进程 `python -m robot --session` 照旧自己读。子进程对象收为私有，前端只用 `status`、`tick` 和 `stop()`；`status` 交出 `SimulationStatus`，一次查询同时有阶段 `phase`（`starting` / `running` / `exited`）和退出码 `exit_code`（退出后才有），只看 status.json 的修改时间、不打开它；拍号仍由 `tick` 按需读；`stop()` 遇到已经退出的进程直接交出退出码。`robot` 新导出 `SimulationStatus`、`SimulationPhase`。TUI 的启动改为收到配置先 `record_launch` 再直接用这份配置，没收到才 `read_launch` 读一次（4.9）。同日早些时候：读取启动记录的接口改为 `read_launch()`（2.7）。CLI 入口的配置读取和日志设置内联到 `main()`，新建与恢复各自取得 `Launch` 后共用一次驱动加载。新建时先读配置、构造驱动，成功后才写 `launch.json` 并删旧场景；构造失败保留原记录和场景。构造时的 `TypeError` 直接保留 traceback（4.8）。
@@ -720,6 +722,10 @@ class RobotClient:
         """读观测：不给 tick 就读最新一份（observation.json），给了就读 obs/<tick>/observation.json。
         没有这一份时返回 None。交出去的图像和深度路径是文件的绝对路径（文件里存的是相对对话文件夹的路径）；
         不测深度的相机，depth 是 None。"""
+
+    def read_camera_snapshot(self, image: Path | str) -> tuple[int, str, dict]:
+        """按本体的绝对原图路径返回拍号、相机名和相机记录。记录中的原图和深度为绝对路径，
+        保留同拍内外参。相机无深度时 depth 为 None。图片归属不符时抛 RobotError。"""
 
     def locate_pixels(self, image: Path | str, pixels: Sequence[Sequence[float]]) -> dict:
         """一张快照图上的像素 [u, v]（u 从左数的列，v 从上数的行，可以带小数），按深度换成本体系的点（2.4）。
