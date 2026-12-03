@@ -43,6 +43,11 @@ expression: "x = np.array([0, 0, -1.0])\ny = np.array([c[0] - p[0], c[1] - p[1],
 inputs: {"p": <grasp point>, "c": <a point at the centre of the bowl, e.g. located on its bottom>}
 ```
 
+Before sending the grasp pose, call `grasp_preview` on the image used to locate the target, with the proposed
+pose and approximate jaw dimensions. Check that the fingers straddle the intended spot and the orientation is
+as intended. If the preview is off the image or disagrees with the scene, look again and revise the pose.
+A depth-order preview does not establish collision-free motion or reachability.
+
 ## 4. Approach, descend, close, lift
 
 Hold the arm first. After every step, look again before the next.
