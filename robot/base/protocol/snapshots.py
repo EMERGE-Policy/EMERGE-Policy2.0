@@ -35,8 +35,10 @@ A camera's matrices place its pixels in the body's frame. Its frame is OpenCV's 
 line of sight), and a depth value d is the distance to the image plane, the point's z in that frame, not its
 distance from the camera. So the pixel at column u and row v lies at
 
-    [(u - cx) d / fx, (v - cy) d / fy, d]     in the camera's frame, with fx, fy, cx, cy from `intrinsics`
+    d * inv(intrinsics) @ [u, v, 1]          in the camera's frame
     extrinsics @ [that, 1]                    in the body's frame
+
+With zero skew this is [(u - cx) d / fx, (v - cy) d / fy, d], using the focal lengths and principal point.
 """
 
 from __future__ import annotations

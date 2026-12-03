@@ -42,6 +42,8 @@ applies `inv(T_body_camera) @ T_body_gripper`, then projects with the camera int
 to positive optical depth and the image bounds. The module samples each clipped line in pixel space, computes
 optical z using inverse-depth interpolation, and merges consecutive spans of equal depth classification.
 The shared library wrapper adapts those spans to annotations on the unchanged source image.
+`locate_pixels` uses the inverse of the full intrinsic matrix, so a measured point reprojects to its source
+pixel even with a nonzero calibration skew.
 
 ## Verification
 
@@ -54,7 +56,25 @@ python -m unittest discover -s tests -p 'test_grasp_preview*.py' -v
 The geometry tests cover camera and target transforms, gripper dimensions, colour boundaries, invalid depth,
 and viewport and near-plane clipping. The integration tests publish synthetic snapshots under the existing
 protocol and use the `RobotAgent` toolset to invoke the tool. They verify historical depth and calibration,
-`locate_pixels`, invalid inputs, safe paths, a decodable PNG, and byte-identical RGB and action files.
+`locate_pixels`, projection/back-projection with calibration skew, invalid inputs, safe paths, a decodable PNG,
+and byte-identical RGB and action files.
+
+The feedback workflow test runs the real `RobotAgent.run` loop with a scripted model and a CPU-generated
+RGB-D scene (a table and two cuboids rendered by ray-box intersection). The first target is behind the
+measured object surface. The scripted model reads the actual preview response, calls `locate_pixels`, and
+uses that result to revise its target before requesting another preview and calling `finish`. It asserts the
+source pixel round trip, depth classification, returned image paths and byte-identical source RGB, depth,
+and action files. No movement is issued. The scripted policy tests feedback delivery and correction wiring,
+not an LLM’s independent visual reasoning or a successful physical grasp.
+
+To retain the complete fixture, both actual preview PNGs, and the JSON trajectory, choose a new output folder
+outside the repository and run (with the core package installed):
+
+```bash
+python tests/test_grasp_preview_workflow.py --output /path/to/new/grasp-preview-workflow
+```
+
+The scene is procedural synthetic RGB-D, not a RoboDojo screenshot or a real-camera recording.
 
 ## Design boundaries
 

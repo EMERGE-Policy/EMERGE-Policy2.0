@@ -83,6 +83,18 @@ class GraspPreviewIntegrationTest(unittest.TestCase):
         self.assertAlmostEqual(located["points"][0]["depth"], 1.2)
         np.testing.assert_allclose(located["points"][0]["depth_around"], [1.2, 1.2], atol=1e-7, rtol=0)
 
+    def test_calibration_skew_roundtrip(self) -> None:
+        path = observation_path(self.body, 1)
+        observation = read_json(path)
+        observation["cameras"]["head"]["intrinsics"][0][1] = 50
+        write_json(path, observation)
+        pixel = [180, 160]
+        point = self.client.locate_pixels(self.old_image, [pixel])["points"][0]["point"]
+        np.testing.assert_allclose(point, [0.06, 0.24, 1.2], rtol=0, atol=1e-7)
+        result = self.client.grasp_preview(self.old_image, [*point, 1, 0, 0, 0], 0.08, 0.06)
+        np.testing.assert_allclose(result["center"]["pixel"], pixel, rtol=0, atol=1e-9)
+        self.assertEqual(result["center"]["visibility"], "visible")
+
     def test_refuses_non_snapshot_and_no_depth(self) -> None:
         for path in (self.root / "unknown.jpg", self.root / "robot" / "right" / "obs" / "1" / "head.jpg"):
             with self.subTest(path=path), self.assertRaisesRegex(RobotError, "not a camera image"):

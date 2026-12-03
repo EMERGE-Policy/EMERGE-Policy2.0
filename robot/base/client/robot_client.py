@@ -131,7 +131,7 @@ class RobotClient:
         depth, or a pixel is outside it.
         """
         camera, entry, depth = self._read_depth_camera(image)
-        (fx, _, cx), (_, fy, cy), _ = entry["intrinsics"]
+        inverse_intrinsics = np.linalg.inv(np.asarray(entry["intrinsics"], dtype=float))
         extrinsics = np.asarray(entry["extrinsics"])
         height, width = depth.shape
         points = []
@@ -145,7 +145,8 @@ class RobotClient:
             around = around[np.isfinite(around)]
             point = None
             if np.isfinite(d):
-                point = (extrinsics @ [(u - cx) * d / fx, (v - cy) * d / fy, d, 1.0])[:3].tolist()
+                camera_point = (inverse_intrinsics @ [u, v, 1.0]) * d
+                point = (extrinsics @ [*camera_point, 1.0])[:3].tolist()
             points.append({
                 "pixel": [u, v],
                 "point": point,
