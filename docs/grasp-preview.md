@@ -76,6 +76,24 @@ python tests/test_grasp_preview_workflow.py --output /path/to/new/grasp-preview-
 
 The scene is procedural synthetic RGB-D, not a RoboDojo screenshot or a real-camera recording.
 
+## Independent CPU verification record
+
+The feature commit `eefbde04007a84e4c753e2f3e3fed0c2ec5b3f0c` was verified in a clean Ubuntu runner on
+Python 3.11.18, NumPy 2.4.6, Pillow 13.0.0 and Pydantic 2.14.4 on 2026-12-03. The fork-side verification
+commit `addbc5397f93895be5d9b4df74eb1284714397fc` adds only the CI workflow.
+
+- `python -W error -m unittest discover -s tests -v`: 30/30 tests passed (19 geometry, 10 integration,
+  one feedback-workflow test).
+- The scripted feedback demonstration retained the source pixel [240, 152], corrected optical target
+  depth from 1.00 m to the observed 0.82 m, and changed depth ordering from occluded to visible.
+  The depth residual went from +0.18 m to 0 m; RGB, depth and action files remained byte-identical.
+- [Completed CI run](https://github.com/WonderfulClaire/EMERGE-Policy2.0/actions/runs/47056632281)
+- [Archived test log and JSON trajectory](https://github.com/WonderfulClaire/EMERGE-Policy2.0/tree/evidence/grasp-preview/evidence/grasp-preview)
+- [Original CI artifact with preview PNGs and fixture](https://github.com/WonderfulClaire/EMERGE-Policy2.0/actions/runs/47056632281/artifacts/15695202379)
+
+The verification used a procedural synthetic scene, with no physical robot and no RoboDojo/Isaac Sim
+execution. This documentation-only update does not modify the tested implementation.
+
 ## Design boundaries
 
 The overlay uses schematic line geometry and nearest-pixel depth. Occlusion depends on the chosen camera,
