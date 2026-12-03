@@ -1,6 +1,8 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+.mypy_cache/
+.ruff_cache/
 build/
 dist/
 .venv/
@@ -8,6 +10,8 @@ dist/
 
 # Local runtime workspace (holds API keys); the template lives in emerge/workspace_template/
 workspace/
+# The model services' weights (model_services/config.json says which file each one loads)
+checkpoints/
 *.sqlite
 *.db
 *.db-wal

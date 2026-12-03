@@ -8,21 +8,27 @@ and is answered elsewhere.
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
 from emerge.exceptions import GraphValidationError
-from emerge.graph.edge import StartEdge, Subscription, parse_endpoint, start_edges_from_after
+from emerge.graph.edge import Connection, StartEdge, start_edges_from_after
 from emerge.graph.graph import Graph, NodeSpec, Replacement, make_instance_id
-from emerge.graph.ports import FrozenDict, FrozenJson
+from emerge.graph.messages import FrozenDict, FrozenJson
 from emerge.graph.registry import NodeRegistry, get_active_registry
-from emerge.graph.validation import Issue, IssueCode, validate
+from emerge.graph.validation import validate
 
 Op = Literal[
-    "add_node", "remove_node", "update_params", "set_description", "connect", "disconnect", "set_start_edges", "replace_node"
+    "add_node",
+    "remove_node",
+    "update_params",
+    "set_description",
+    "connect_nodes",
+    "disconnect_nodes",
+    "set_start_edges",
+    "replace_node",
 ]
 
 # Lifecycle state names from runtime/state.py. A node `states` leaves out has not started: pending.
@@ -30,11 +36,9 @@ Op = Literal[
 # because the process is already ending.
 REPLACEABLE_STATES = frozenset({"pending", "starting", "running", "paused"})
 # Ended for good. The node stays in the graph exactly as it ended: type, params, description, start
-# edges and inputs are all final. Its outputs stay readable, so new nodes may subscribe to them.
-# `skipped` is a node whose start edges can never fire.
+# edges and the connections written on it are all final. A node that has not ended may still be
+# connected to it, to hear how it ended. `skipped` is a node whose start edges can never fire.
 TERMINAL_STATES = frozenset({"finished", "failed", "stopped", "skipped"})
-
-logger = logging.getLogger(__name__)
 
 
 class Edit(BaseModel):
@@ -51,8 +55,8 @@ class Edit(BaseModel):
     # None means "keep" for replace_node and "none" for add_node.
     description: str | None = None
     code: str | None = None
-    source: str | None = None
-    target: str | None = None
+    # The other node of a connection, for connect_nodes and disconnect_nodes; `node` is the one it is written on.
+    peer: str | None = None
 
 
 class GraphPatch(BaseModel):
@@ -101,7 +105,7 @@ class GraphPatch(BaseModel):
         description: str | None = None,
         code: str | None = None,
     ) -> GraphPatch:
-        """Put a new instance behind `node_id`, keeping its subscriptions and start edges.
+        """Put a new instance behind `node_id`, keeping its connections and start edges.
 
         Omitted `node_type`, `params` and `description` keep the current ones; the main agent's tool
         always writes a new description, so keeping it is only the fallback. `code` pins a generated
@@ -120,12 +124,14 @@ class GraphPatch(BaseModel):
         return cls(edits=(Edit(op="set_description", node=node_id, description=description),))
 
     @classmethod
-    def connect(cls, source: str, target: str) -> GraphPatch:
-        return cls(edits=(Edit(op="connect", source=source, target=target),))
+    def connect_nodes(cls, node_id: str, peer: str) -> GraphPatch:
+        """Let two nodes send each other messages; the connection is written on `node_id`."""
+        return cls(edits=(Edit(op="connect_nodes", node=node_id, peer=peer),))
 
     @classmethod
-    def disconnect(cls, source: str, target: str) -> GraphPatch:
-        return cls(edits=(Edit(op="disconnect", source=source, target=target),))
+    def disconnect_nodes(cls, node_id: str, peer: str) -> GraphPatch:
+        """Take away the connection between two nodes, written on either."""
+        return cls(edits=(Edit(op="disconnect_nodes", node=node_id, peer=peer),))
 
     @classmethod
     def replace_start_edges(
@@ -161,16 +167,13 @@ def apply_graph_patch(
     candidate = Graph(
         version=draft.version,
         nodes=tuple(draft.nodes.values()),
-        subscriptions=tuple(draft.subscriptions),
+        connections=tuple(draft.connections),
         replacements=(*graph.replacements, *draft.replacements),
     )
-    result = validate(candidate, draft.registry)
-    errors = [*result.errors, *_replacement_ports(graph, candidate, draft.replacements, draft.registry)]
-    if errors:
-        detail = "; ".join(f"{issue.code}: {issue.message}" for issue in errors)
+    issues = validate(candidate, draft.registry).issues
+    if issues:
+        detail = "; ".join(f"{issue.code}: {issue.message}" for issue in issues)
         raise GraphValidationError(f"patch rejected at version {candidate.version}: {detail}")
-    for warning in result.warnings:
-        logger.warning("graph warning after patch v%s: %s: %s", candidate.version, warning.code, warning.message)
     return candidate
 
 
@@ -182,7 +185,7 @@ class _Draft:
         self.registry = registry
         self.states = states
         self.nodes = {node.id: node for node in graph.nodes}
-        self.subscriptions = list(graph.subscriptions)
+        self.connections = list(graph.connections)
         self.replacements: list[Replacement] = []
         self.removed: set[str] = set()
         # Ids that already got a new instance in this patch. Instance ids derive from the version,
@@ -237,12 +240,13 @@ class _Draft:
                     )
                 del self.nodes[node_id]
                 self.removed.add(node_id)
-                # Its subscriptions go with it, even into an ended node: a node that never started
-                # sent nothing along them, so the ended node's record loses nothing real. Start edges of pending nodes do not: clearing one would
-                # let a node start on its own, so they are left in place and validation rejects the
-                # patch until the caller states what those nodes wait for.
-                self.subscriptions[:] = [
-                    sub for sub in self.subscriptions if node_id not in (sub.source_node, sub.target_node)
+                # Its connections go with it, even those written on an ended node: a node that never
+                # started got and sent nothing along them, so the ended node's record loses nothing
+                # real. Start edges of pending nodes do not: clearing one would let a node start on its
+                # own, so they are left in place and validation rejects the patch until the caller
+                # states what those nodes wait for.
+                self.connections[:] = [
+                    connection for connection in self.connections if node_id not in (connection.node, connection.peer)
                 ]
             case "replace_node":
                 self._replace(edit)
@@ -261,19 +265,21 @@ class _Draft:
                 node_id = self._existing(edit)
                 self._refuse_ended(node_id, "its description cannot change")
                 self.nodes[node_id] = self.nodes[node_id].model_copy(update={"description": edit.description or ""})
-            case "connect":
-                sub = _subscription(edit)
-                if sub not in self.subscriptions:
-                    self._refuse_ended(sub.target_node, "its inputs take no new subscriptions")
-                    self.subscriptions.append(sub)
-            case "disconnect":
-                sub = _subscription(edit)
-                if sub not in self.subscriptions:
-                    raise GraphValidationError(
-                        f"no subscription {sub.source_node}.{sub.source_port} -> {sub.target_node}.{sub.target_port}"
+            case "connect_nodes":
+                connection = Connection(node=_need(edit.node, "node"), peer=_need(edit.peer, "peer"))
+                if connection not in self.connections:
+                    # The peer may have ended: a node joining it hears how it ended.
+                    self._refuse_ended(
+                        connection.node, "no connection can be written on it; write it on the other node"
                     )
-                self._refuse_ended(sub.target_node, "its inputs are part of what it ended with")
-                self.subscriptions.remove(sub)
+                    self.connections.append(connection)
+            case "disconnect_nodes":
+                node_id, peer = _need(edit.node, "node"), _need(edit.peer, "peer")
+                connection = next((item for item in self.connections if item.joins(node_id, peer)), None)
+                if connection is None:
+                    raise GraphValidationError(f"nodes {node_id!r} and {peer!r} are not connected")
+                self._refuse_ended(connection.node, "the connections written on it are part of what it ended with")
+                self.connections.remove(connection)
             case "set_start_edges":
                 node_id = self._existing(edit)
                 state = self._state(node_id)
@@ -294,7 +300,7 @@ class _Draft:
         self._claim_instance(node_id)
         current = self.nodes[node_id]
         node_type = edit.type or current.type
-        # Subscriptions and start edges name the logical id, so they carry over untouched.
+        # Connections and start edges name the logical id, so they carry over untouched.
         new = NodeSpec(
             id=node_id,
             type=node_type,
@@ -338,60 +344,6 @@ class _Draft:
         self.fresh.add(node_id)
 
 
-def _replacement_ports(
-    old: Graph, new: Graph, records: list[Replacement], registry: NodeRegistry
-) -> list[Issue]:
-    """Kept subscriptions whose port type tags matched before a replacement and no longer do.
-
-    A missing port is already ENDPOINT_MISSING. A tag mismatch is only a warning elsewhere, but a
-    replacement that silently breaks wiring that used to fit is refused: the caller has to rewire
-    in the same patch.
-    """
-    replaced = {record.node for record in records}
-    issues: list[Issue] = []
-    for sub in new.subscriptions:
-        if sub not in old.subscriptions or not replaced & {sub.source_node, sub.target_node}:
-            continue
-        before = _tags(old, sub, registry)
-        after = _tags(new, sub, registry)
-        if before is not None and after is not None and before[0] == before[1] and after[0] != after[1]:
-            issues.append(
-                Issue(
-                    code=IssueCode.REPLACEMENT_PORT_MISMATCH,
-                    message=(
-                        f"{sub.source_node}.{sub.source_port} -> {sub.target_node}.{sub.target_port} carried "
-                        f"{before[0]!r}, but after the replacement it connects {after[0]!r} to {after[1]!r}; "
-                        "rewire it in the same patch"
-                    ),
-                    subscription=sub,
-                )
-            )
-    return issues
-
-
-def _tags(graph: Graph, sub: Subscription, registry: NodeRegistry) -> tuple[str, str] | None:
-    source = _port_tag(graph, sub.source_node, sub.source_port, registry, output=True)
-    target = _port_tag(graph, sub.target_node, sub.target_port, registry, output=False)
-    return None if source is None or target is None else (source, target)
-
-
-def _port_tag(graph: Graph, node_id: str, port: str, registry: NodeRegistry, *, output: bool) -> str | None:
-    node = graph.node(node_id)
-    entry = registry.find_entry(node.type, node.code) if node is not None else None
-    if entry is None:
-        return None
-    ports = entry.outputs if output else entry.inputs
-    return next((p.type_tag for p in ports if p.name == port), None)
-
-
-def _subscription(edit: Edit) -> Subscription:
-    source_node, source_port = parse_endpoint(_need(edit.source, "source"))
-    target_node, target_port = parse_endpoint(_need(edit.target, "target"))
-    return Subscription(
-        source_node=source_node, source_port=source_port, target_node=target_node, target_port=target_port
-    )
-
-
 def _need(value: str | None, field_name: str) -> str:
     if value is None:
         raise GraphValidationError(f"patch edit is missing {field_name!r}")
@@ -422,21 +374,18 @@ class NodeChange(BaseModel):
     replaced: tuple[Replacement, ...] = ()
 
 
-class SubscriptionChange(BaseModel):
+class ConnectionChange(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    added: tuple[Subscription, ...] = ()
-    removed: tuple[Subscription, ...] = ()
-    # An input port whose source changed: (old, new). One rewire shows up as one entry, not as a
-    # removal plus an addition.
-    rewired: tuple[tuple[Subscription, Subscription], ...] = ()
+    added: tuple[Connection, ...] = ()
+    removed: tuple[Connection, ...] = ()
 
 
 class GraphDiff(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     nodes: NodeChange = NodeChange()
-    subscriptions: SubscriptionChange = SubscriptionChange()
+    connections: ConnectionChange = ConnectionChange()
 
     def __bool__(self) -> bool:
         return bool(
@@ -444,14 +393,13 @@ class GraphDiff(BaseModel):
             or self.nodes.removed
             or self.nodes.modified
             or self.nodes.replaced
-            or self.subscriptions.added
-            or self.subscriptions.removed
-            or self.subscriptions.rewired
+            or self.connections.added
+            or self.connections.removed
         )
 
 
 def diff_graphs(old: Graph, new: Graph) -> GraphDiff:
-    """Nodes and subscriptions that differ between two versions, each sorted for stable output.
+    """Nodes and connections that differ between two versions, each in a stable order.
 
     A node is matched by id. If its instance changed it is `replaced`, with the history record when
     there is one; otherwise any other changed field makes it `modified`, listing those fields.
@@ -471,16 +419,6 @@ def diff_graphs(old: Graph, new: Graph) -> GraphDiff:
         for node_id in kept
         if before[node_id].instance_id == after[node_id].instance_id and before[node_id] != after[node_id]
     )
-    old_inputs = {(sub.target_node, sub.target_port): sub for sub in old.subscriptions}
-    new_inputs = {(sub.target_node, sub.target_port): sub for sub in new.subscriptions}
-    rewired = tuple(
-        sorted(
-            ((old_inputs[key], new_inputs[key]) for key in old_inputs.keys() & new_inputs.keys() if old_inputs[key] != new_inputs[key]),
-            key=lambda pair: (pair[0].target_node, pair[0].target_port),
-        )
-    )
-    rewired_old = {pair[0] for pair in rewired}
-    rewired_new = {pair[1] for pair in rewired}
     return GraphDiff(
         nodes=NodeChange(
             added=tuple(sorted(after.keys() - before.keys())),
@@ -488,10 +426,9 @@ def diff_graphs(old: Graph, new: Graph) -> GraphDiff:
             modified=modified,
             replaced=replaced,
         ),
-        subscriptions=SubscriptionChange(
-            added=tuple(sub for sub in new.subscriptions if sub not in old.subscriptions and sub not in rewired_new),
-            removed=tuple(sub for sub in old.subscriptions if sub not in new.subscriptions and sub not in rewired_old),
-            rewired=rewired,
+        connections=ConnectionChange(
+            added=tuple(connection for connection in new.connections if connection not in old.connections),
+            removed=tuple(connection for connection in old.connections if connection not in new.connections),
         ),
     )
 

@@ -14,7 +14,7 @@ starting and ending, a line each.
 The main agent's transcript holds entries of the interface's own besides, dicts with a `role`:
 
 - `user`: what the user typed (shown at once, `queued` until it reaches the main agent);
-- `notice`: a run notification, a node question's record, or a control record that reached the main agent;
+- `notice`: a run notification or a control record that reached the main agent;
 - `fork`: a node's question, answered on the side, then the answer;
 - `node`: a node starting or ending, with its outcome, reason or error;
 - `system`: notes from the interface itself.
@@ -29,7 +29,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from emerge.events import Event, EventType
-from emerge.models.types import Message
+from emerge.agent.context import SUMMARY_PREFIX
+from emerge.models.types import Message, TextPart
 from emerge.runtime import NODE_STALE, Transcript, call_entry, node_entries, reply_entries, result_entry
 
 # Event names of the main agent and the run (module constants there, not in EventType).
@@ -42,7 +43,7 @@ RUN_IDLE = "run.idle"
 
 ENDED = frozenset({"finished", "failed", "stopped", "skipped"})
 # Lines of the conversation that are framework input, not the user speaking.
-_NOTICE_PREFIXES = ("[Run notifications", "[Node questions answered]", "[Control channel]")
+_NOTICE_PREFIXES = ("[Run notifications", "[Control channel]")
 _HIDDEN_PREFIXES = ("[Run status",)
 
 
@@ -74,8 +75,8 @@ class ViewState:
     # -- what the interface itself adds ------------------------------------------------------
 
     def note(self, text: str, kind: str = "") -> None:
-        """A line the interface adds to the main agent's transcript; `kind` (session, robot, warn, error) picks
-        its highlight."""
+        """A line the interface adds to the main agent's transcript; `kind` (session, robot, services, warn, error)
+        picks its highlight."""
         self.main.entries.append({"role": "system", "text": text, "kind": kind})
         self.dirty = True
 
@@ -108,13 +109,16 @@ class ViewState:
         for message in messages:
             text = message.text
             if message.role == "user":
+                parts = [part.text for part in message.content if isinstance(part, TextPart)]
                 if not text or text.startswith(_HIDDEN_PREFIXES):
                     continue
                 if text.startswith("[Session reopened]"):
                     entries.append({"role": "system", "text": text})
                 elif text.startswith(_NOTICE_PREFIXES):
                     entries.append({"role": "notice", "text": text})
-                elif text.startswith("[Earlier conversation, compacted]"):
+                elif any(part.startswith(SUMMARY_PREFIX) for part in parts):
+                    # A summary's first part is the conversation's opening, kept word for word.
+                    entries.append({"role": "user", "text": parts[0]})
                     entries.append({"role": "system", "text": "(earlier conversation compacted)"})
                 else:
                     entries.append({"role": "user", "text": text})
@@ -160,7 +164,7 @@ class ViewState:
             self.dirty = True
 
     def accept_values(self, run_id: str, payload: dict[str, Any]) -> None:
-        """A `values` snapshot of the current run: topology, node states, latest port values."""
+        """A `values` snapshot of the current run: topology and node states."""
         if run_id != self.run_id:
             return
         self.graph_version = int(payload.get("graph_version", self.graph_version))

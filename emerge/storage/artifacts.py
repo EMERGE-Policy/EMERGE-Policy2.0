@@ -17,8 +17,9 @@ everything that conversation has. The layout is the contract other packages rely
             node.log                                         its log (runtime/transcript.py)
             process.log                                      what its process wrote to stdout and stderr itself
             task_memory/                                     its agent's task memory, when it has an agent
-        runs/<run_id>/nodes/<node_id>/<instance_id>/<port>/<key>/   what one `Ref` points at
-        images/<node_id>/                                images an agent made (tools_library/images.py)
+        runs/<run_id>/nodes/<node_id>/<instance_id>/<folder>/<key>/ what one `Ref` points at
+        images/<tick>/                                   images an agent made, by source tick (tools_library/images.py)
+        images/unassigned/                               processed images without a source tick
 
 Every path inside a conversation is derived from its folder, and every path the code hands out there
 is relative to that folder, so moving a workspace or a conversation does not invalidate a stored
@@ -36,7 +37,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
-    from emerge.graph.ports import Ref
+    from emerge.graph.messages import Ref
 
 _STATE_DIR = ".emerge"
 _DB_NAME = "state.db"
@@ -105,7 +106,7 @@ def ref_dir(session_dir: Path, run_id: str, ref: Ref) -> Path:
     The instance is part of the path, so an instance that replaced another writes the same key
     somewhere else and the two never overwrite each other.
     """
-    return node_dir(session_dir, run_id, ref.producer, ref.producer_instance) / ref.port / ref.key
+    return node_dir(session_dir, run_id, ref.producer, ref.producer_instance) / ref.folder / ref.key
 
 
 def code_dir(session_dir: Path) -> Path:

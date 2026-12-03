@@ -19,9 +19,10 @@ def to_mermaid(
     states: Mapping[str, str] | None = None,
     outcomes: Mapping[str, str] | None = None,
 ) -> str:
-    """Mermaid flowchart: subscriptions are arrows, start edges dotted arrows labelled with the
-    outcome they ask for ("done" for any). An edge with several sources, all of which must be met,
-    joins them at a small "and" circle; a node's separate edges each point at it on their own."""
+    """Mermaid flowchart: connections are thick lines without heads, start edges dotted arrows labelled
+    with the outcome they ask for ("done" for any). An edge with several sources,
+    all of which must be met, joins them at a small "and" circle; a node's separate edges each point at
+    it on their own."""
     states = states or {}
     outcomes = outcomes or {}
     ids = {node.id: f"n{index}" for index, node in enumerate(graph.nodes)}
@@ -40,9 +41,8 @@ def to_mermaid(
         label = _label(f"{node.id}<br/>{_type(node)}<br/>{node.instance_id}" + (f"<br/>{status}" if status else ""))
         style = ":::skipped" if states.get(node.id) == "skipped" else ""
         lines.append(f'    {ref(node.id)}["{label}"]{style}')
-    for sub in graph.subscriptions:
-        ports = f"{sub.source_port}->{sub.target_port}"
-        lines.append(f'    {ref(sub.source_node)} -- "{_label(ports)}" --> {ref(sub.target_node)}')
+    for connection in graph.connections:
+        lines.append(f"    {ref(connection.node)} === {ref(connection.peer)}")
     joins = 0
     for node in graph.nodes:
         for edge in node.start_edges:
@@ -80,7 +80,7 @@ def to_text(
     """Plain-text listing with a per-node block; also usable without a terminal."""
     states = states or {}
     outcomes = outcomes or {}
-    lines = [f"graph v{graph.version}  nodes={len(graph.nodes)}  subscriptions={len(graph.subscriptions)}"]
+    lines = [f"graph v{graph.version}  nodes={len(graph.nodes)}  connections={len(graph.connections)}"]
     for node in graph.nodes:
         status = _status(node.id, states, outcomes)
         suffix = f"  [{status}]" if status else ""
@@ -93,11 +93,9 @@ def to_text(
                 f"({_versioned(record.old_type, record.old_code)}) -> {record.new_instance_id} "
                 f"({_versioned(record.new_type, record.new_code)})"
             )
-        for sub in graph.subscriptions:
-            if sub.target_node == node.id:
-                lines.append(f"      in  {sub.target_port} <- {sub.source_node}.{sub.source_port}")
-            if sub.source_node == node.id:
-                lines.append(f"      out {sub.source_port} -> {sub.target_node}.{sub.target_port}")
+        peers = graph.peers_of(node.id)
+        if peers:
+            lines.append(f"      connected to {', '.join(peers)}")
         # Each line is one way to start: all sources on it, as required; any one line suffices.
         for index, edge in enumerate(node.start_edges):
             lines.append(f"      {'starts after' if index == 0 else 'or after'} {edge}")

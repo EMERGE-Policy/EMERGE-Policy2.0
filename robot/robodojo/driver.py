@@ -10,25 +10,62 @@ the same moment (objects, robots, the last command of each arm, the step count).
 bring back yet is listed in "not_restored".
 
 What the arms, cameras and action types are is written once, in ARMS, CAMERAS and ACTIONS below; the
-simulation puts each body's share of them into the body's body.json. Every action moves in joint space
-(`move_ee` solves inverse kinematics once, at its start), RoboDojo moves both arms in one `take_action`, and
-an arm without an action keeps its last command.
+simulation puts each body's share of them into the body's body.json. RoboDojo moves both arms in one
+`take_action`, and an arm without an action keeps its last command.
 
-An action lasts as many ticks as its largest change needs. What it moves (the joints, the gripper when it gives
-one) goes in a straight line from its last command to its target, and no joint's command moves more than
-`max_joint_delta_per_tick` in one tick, nor the gripper's more than `max_gripper_delta_per_tick`:
+An action that moves the arm follows a path of joints worked out when it starts, from the joints the arm measures:
+`move_joints` a straight line; `move_ee`, `go_home` and the ego actions the path RoboDojo's cuRobo planner finds
+around the table in joint space (`plan_joint`), to the joints a pose takes or to HOME; an action it finds none for
+fails at once.
+`set_gripper` and `stay` hold the joints at the arm's last command. Paths start where the arm is, not at its last
+command: an arm stopped short by something in its way stands away from its last command, and a path from there
+would go on pushing. The planner knows the arm up to its wrist camera, not the fingers or the other arm, and puts
+the table 2.5 cm below the real one: a pose that takes the fingers into the table is planned all the same, and the
+arm stops on the table. An ego action's pose is the end effector's measured one moved in its own frame: slid along
+one of its axes, or turned about one through the grasp point.
 
-    ticks = max(1, ceil(max_i |target_i - last_i| / max_joint_delta_per_tick),
+The joints a pose takes are chosen here, not left to cuRobo's `plan_path`. Joints 1 to 5 of the X5 turn ±10 rad
+(X5A.urdf), so a pose has solutions 2π apart, and on other branches of the arm, and `plan_path` picks among its IK
+seeds by its own cost, not by nearness to the start: replaying 1978 recorded moves, 7 of its paths turned more
+than π, one 9.4 rad for a 15° turn; and for a gripper pointing sideways, towards the other arm, it swung the base
+half round, to the arm's other side (2026-12-02: 3 of 3 plans, and 2 of 3, for the two moves that did so in a run),
+from where the poses around stopped finding paths. So a move asks cuRobo's IK for every seed's solution
+(IK_SEEDS), solving again, IK_TRIES times at most, while none keeps the base within MAX_BASE_TURN; brings each
+turning joint to its 2π-equivalent nearest the start, takes the solution whose largest joint change is the
+smallest, and plans to it with `plan_joint`. When IK finds no solution at all, `plan_path`, which solves the pose
+less strictly, is tried instead. A goal that turns the base more than MAX_BASE_TURN, or any joint more than π (the
+wrist rolled right round, the object in the fingers with it), is refused either way.
+`go_home` goes to HOME brought the same way, the same pose (RoboDojo's back-to-origin check compares the end
+effector, not the joints), with no limit on the base's turn: it is the way out of a pose the arm has wound into.
+
+An action lasts as many ticks as its path needs. The joints' commands go along the path evenly by its travel,
+the gripper's (when the action gives one) in a straight line from its last command, so that no joint's command
+moves more than `max_joint_delta_per_tick` in one tick, nor the gripper's more than `max_gripper_delta_per_tick`:
+
+    travel = the sum over the path's steps of max_i |q_i after - q_i before|
+             (a straight line: max_i |target_i - start_i|)
+    ticks = max(1, ceil(travel / max_joint_delta_per_tick),
                    ceil(|gripper target - gripper last| / max_gripper_delta_per_tick))
 
-All of it ends on the same tick; what the action leaves alone keeps its last command. Starting from the last
-command rather than from what the arm measures keeps the commands from jumping: a gripper closed on an object
-measures it open by the object's width, and a move that started there would loosen its hold first. The limits
-bound the commands, not the motion: an action ends once its ticks have run, whether or not the arm got there.
+All of it ends on the same tick; what the action leaves alone keeps its last command. The gripper goes from its
+last command rather than from what it measures: a gripper closed on an object measures it open by the object's
+width, and a move that started there would loosen its hold first. The limits bound the commands, not the motion:
+an action ends once its ticks have run, whether or not the arm got there. The fingers, though, follow their
+command a few ticks behind (closing from fully open, they are halfway when the command gets there and stop two
+ticks later; opening, they take seven more): an action that sets the gripper (`set_gripper`, or a move given a
+gripper) goes on after its ticks, its last command held, until the fingers have stopped, at the opening or on what
+is between them (the reading changing by less than FINGERS_STILL in a tick), FINGERS_WAIT ticks at most. What
+comes after it starts with the fingers where they stay.
+
+The gripper's reading is its command's scale, `gripper_scale` (-0.01 to 0.044 m of the finger joints): the
+fingers meet at 0, the joints' lower limit, so a gripper closed on nothing reads 0.185, not 0; the command goes
+on past that so that the fingers press on what is between them.
 
 The end effector is the grasp point between the fingers, `gripper_bias` (RoboDojo's own robot config: 0.145 m
-for the X5) out along the x axis of link6, the link RoboDojo reports and solves inverse kinematics for. Every
-camera measures depth too, which arx_x5 leaves off and `start()` turns on in the config it loads.
+for the X5) out along the x axis of link6, the link RoboDojo reports and plans for. The gripper's shape is read
+off the X5's URDF: link6 and the two fingers its prismatic joints slide, each joint at the value an opening
+commands on `gripper_scale`, as RoboDojo's own gripper control sets it. Every camera measures depth
+too, which arx_x5 leaves off and `start()` turns on in the config it loads.
 `take_action` only steps the physics; `get_obs()` renders the cameras, once for all that is read at one tick:
 a snapshot's images and depth images, and the frame of the simulation's videos. RoboDojo places a camera as
 USD does; `get_extrinsics` gives OpenCV's frame, the one its intrinsics are written in.
@@ -55,14 +92,15 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 import numpy as np
 
 from robot.base.errors import RobotError
-from robot.base.protocol.frames import pose_to_world
+from robot.base.protocol.frames import matrix_pose, pose_to_body, pose_to_world
 from robot.base.protocol.manifest import Manifest
 from robot.base.protocol.snapshots import EndReason
-from robot.base.simulation.driver import ActionSpec, RobotDriver, SceneChoice
+from robot.base.simulation.driver import ActionSpec, GripperPart, RobotDriver, SceneChoice
 
 logger = logging.getLogger(__name__)
 
@@ -78,36 +116,104 @@ USD_TO_OPENCV = np.diag([1.0, -1.0, -1.0, 1.0])
 
 # One tick is one take_action, 0.04 s of simulated time.
 TICK = 0.04
+# How much the gripper's reading may change in one tick with its fingers stopped, and how many ticks at most an
+# action that sets the gripper goes on after its path, for them to stop.
+FINGERS_STILL = 0.01
+FINGERS_WAIT = 25
+# The joints every arm starts a task in: ARX X5's initial state in RoboDojo (env/robot_manager/robot_config/x5.py),
+# the same in every task and layout.
+HOME = [0.0] * 6
+# How many of the joints, from the first, turn ±JOINT_LIMIT rad (X5A.urdf): one of them at q and at q ± 2π puts the
+# arm in the same pose. Joint 6 turns ±3.14.
+TURNING_JOINTS = 5
+JOINT_LIMIT = 10.0
+# How many IK solutions one solve gives (RoboDojo's IK solver runs 32 seeds), how many solves a move tries at most
+# before its goal is chosen among all their solutions, and the most the base, joint 1, may turn on a move: a turn
+# larger than this swings the arm round to its other side.
+IK_SEEDS = 32
+IK_TRIES = 3
+MAX_BASE_TURN = math.radians(120)
 
 # What each arm, camera and action type is: the words body.json carries.
 ARM = (
     "ARX X5 arm of a RoboDojo dual-arm robot (Isaac Sim): 6 joints, parallel gripper; joint speed limit 5 rad/s. "
-    "Its end effector is the grasp point between the fingers: the x axis of its pose points out from the wrist "
-    "through the fingers, the y axis is the direction the fingers close along, z = x × y."
+    "Its end effector is the grasp point between the fingers, about 1.3 cm behind their tips: the x axis of its "
+    "pose points out from the wrist through the fingers, the y axis is the direction the fingers close along, "
+    "z = x × y. The fingers open up to about 8.8 cm apart. The gripper reads 1 fully open; closed on nothing it "
+    "reads about 0.19, not 0 (its command goes on past where the fingers meet, so that they press on what is "
+    "between them); closed on something it reads more, the fingers about (10.8 × reading - 2) cm apart."
 )
 ARMS = {"left_arm": ARM, "right_arm": ARM}
+WRIST_CAMERA = (
+    "above its gripper, looking along the fingers: the image's left is the gripper's own left, its top roughly the "
+    "gripper's own up"
+)
 CAMERAS = {
     "cam_head": "fixed, above and behind the table",
-    "cam_left_wrist": "on the wrist of left_arm",
-    "cam_right_wrist": "on the wrist of right_arm",
+    "cam_left_wrist": f"on the wrist of left_arm, {WRIST_CAMERA}",
+    "cam_right_wrist": f"on the wrist of right_arm, {WRIST_CAMERA}",
+}
+# The ego actions, each by its parameter, the axis of the end effector's own frame it goes along or turns about
+# (0 x, 1 y, 2 z), which way (1 or -1), and what it does.
+EGO = {
+    "ego_move_forward": ("cm", 0, 1, "Moves the gripper forward, where its fingers point (+x)"),
+    "ego_move_backward": ("cm", 0, -1, "Moves the gripper back, away from where its fingers point (-x)"),
+    "ego_move_left": ("cm", 1, 1, "Moves the gripper to its own left (+y)"),
+    "ego_move_right": ("cm", 1, -1, "Moves the gripper to its own right (-y)"),
+    "ego_move_up": ("cm", 2, 1, "Moves the gripper to its own up (+z), the side its wrist camera is on"),
+    "ego_move_down": ("cm", 2, -1, "Moves the gripper to its own down (-z)"),
+    "ego_turn_left": ("degrees", 2, 1, "Turns the gripper about the grasp point, fingers to its own left (about +z)"),
+    "ego_turn_right": ("degrees", 2, -1,
+                       "Turns the gripper about the grasp point, fingers to its own right (about -z)"),
+    "ego_tilt_up": ("degrees", 1, -1, "Tilts the gripper about the grasp point, fingers to its own up (about -y)"),
+    "ego_tilt_down": ("degrees", 1, 1, "Tilts the gripper about the grasp point, fingers to its own down (about +y)"),
+    "ego_twist_left": (
+        "degrees", 0, -1,
+        "Twists the gripper about where its fingers point, as a door handle turns: anticlockwise, seen from behind "
+        "along the fingers (about -x)",
+    ),
+    "ego_twist_right": (
+        "degrees", 0, 1,
+        "Twists the gripper about where its fingers point, as a door handle turns: clockwise, seen from behind along "
+        "the fingers (about +x)",
+    ),
 }
 ACTIONS = {
     "move_joints": ActionSpec(
         "joints: 6 angles, rad; gripper: 0..1, optional, left out it keeps its last command. A straight line in "
-        "joint space from the last command; a larger move takes longer. It ends once the move has run, whether or "
-        "not the arm got there."
+        "joint space from where the arm is, not planned, so it goes around nothing; a larger move takes longer. It "
+        "ends once the move has run, whether or not the arm got there, and with a gripper given, once the fingers "
+        "have stopped too."
     ),
     "move_ee": ActionSpec(
         "pose: [x, y, z, qw, qx, qy, qz] of the end effector in this body's frame, metres; gripper: 0..1, optional, "
-        "left out it keeps its last command. Inverse kinematics once, then as move_joints; fails at once when there "
-        "is no solution.",
+        "left out it keeps its last command. The arm goes there on a planned path, around the table but not around "
+        "what stands on it; it fails at once when there is none: the pose is out of reach, the arm would hit the "
+        "table, or it would have to swing round its base to get there. It ends once the move has run, whether or "
+        "not the arm got there, and with a gripper given, once the fingers have stopped too.",
         poses=("pose",),
     ),
+    "go_home": ActionSpec(
+        "No parameters. Takes the arm back to the pose it started the task in (all 6 joints at 0) on a path planned "
+        "around the table; the gripper keeps its last command. On the way it goes around the table only. Use it "
+        "once the whole task is done; between its steps only to get the arm out of a pose from which moves keep "
+        "finding no path: every move takes time. Most RoboDojo tasks succeed only with both arms back near the "
+        "pose they started in (within 15 cm along each axis and 20°)."
+    ),
     "set_gripper": ActionSpec(
-        "gripper: 0..1, 1 is fully open. From the last command to the opening given; it ends once the gripper's "
-        "command has got there, whether or not the fingers did."
+        "gripper: 0..1, 1 is fully open. From the last command to the opening given; it ends once the fingers have "
+        "stopped, at that opening or on what is between them."
     ),
     "stay": ActionSpec("No parameters. Keeps the arm where it was last commanded, for one tick."),
+    **{
+        name: ActionSpec(" ".join((
+            "The direction is the gripper's own, unrelated to the body's frame and the world's.",
+            "cm: how many centimetres, above 0." if parameter == "cm" else "degrees: how many degrees, above 0.",
+            does + ("; its orientation stays." if parameter == "cm" else "; the grasp point stays."),
+            "It goes from the gripper's pose now; its path, and its failing, are move_ee's.",
+        )))
+        for name, (parameter, _, _, does) in EGO.items()
+    },
 }
 
 
@@ -172,8 +278,8 @@ class RoboDojoDriver(RobotDriver):
         self.max_gripper_delta_per_tick = float(max_gripper_delta_per_tick)
         self.app = None
         self.env = None
-        # Per arm: the action under way, {"id", "action_type", "joints": (start, target), "gripper": (start, target),
-        # "ticks", "done"}: how many ticks it takes, and how many it has run.
+        # Per arm: the action under way, {"id", "action_type", "joints", "gripper", "done"}: the joints' and the
+        # gripper's command for each of its ticks, and how many ticks it has run.
         self._plans: dict[str, dict[str, Any]] = {}
         # Per arm: the last command, {"joints": [6], "gripper": 0..1}.
         self._last: dict[str, dict[str, Any]] = {}
@@ -211,6 +317,38 @@ class RoboDojoDriver(RobotDriver):
 
     def actions(self) -> dict[str, ActionSpec]:
         return dict(ACTIONS)
+
+    def gripper(self, arm: str) -> list[GripperPart]:
+        # Read off the arm's URDF as RoboDojo builds the arm from it: the end-effector link sits gripper_bias behind
+        # the end effector along x; each gripper joint slides its finger along its axis, the base joint to the value
+        # an opening commands on gripper_scale, the mimic joint as its multiplier and offset say.
+        robot = self._robot(arm)
+        urdf = Path(robot.urdf_path)
+        root = ElementTree.parse(urdf).getroot()
+        links = {link.get("name"): link for link in root.iter("link")}
+        joints = {joint.get("name"): joint for joint in root.iter("joint")}
+        low, high = robot.gripper_scale
+        closed, travel = (low, high - low) if robot.gripper_move["sign"] == 1 else (high, low - high)
+        mimic, multiplier, offset = robot.gripper_move["mimic"]
+        # Each gripper joint's value at an opening of 0, and how much it changes up to an opening of 1.
+        values = {robot.gripper_move["base"]: (closed, travel), mimic: (multiplier * closed + offset, multiplier * travel)}
+        ee_link = np.eye(4)
+        ee_link[0, 3] = -robot.gripper_bias
+        placed = [(robot.ee_link_name, ee_link, np.zeros(3))]
+        for name in robot.gripper_joints_name:
+            joint = joints[name]
+            frame = ee_link @ _urdf_origin(joint.find("origin"))
+            axis = frame[:3, :3] @ np.array([float(value) for value in joint.find("axis").get("xyz").split()])
+            start, span = values[name]
+            frame[:3, 3] += axis * start
+            placed.append((joint.find("child").get("link"), frame, axis * span))
+        parts = []
+        for link, frame, opening in placed:
+            visual = links[link].find("visual")
+            pose = matrix_pose(frame @ _urdf_origin(visual.find("origin")))
+            mesh = urdf.parent / visual.find("geometry/mesh").get("filename")
+            parts.append(GripperPart(mesh, tuple(pose), (float(opening[0]), float(opening[1]), float(opening[2]))))
+        return parts
 
     def manifest(self) -> Manifest:
         return Manifest.read(MANIFEST_PATH)
@@ -388,13 +526,10 @@ class RoboDojoDriver(RobotDriver):
             target = self._last_command(arm)
             plan = self._plans.get(arm)
             if plan is not None:
+                # Past the path's end, while the fingers come to a stop, its last command is held.
+                done = min(plan["done"], len(plan["joints"]) - 1)
+                target = {"joints": plan["joints"][done].tolist(), "gripper": float(plan["gripper"][done])}
                 plan["done"] += 1
-                fraction = plan["done"] / plan["ticks"]
-                start, goal = plan["joints"]
-                target = {
-                    "joints": [a + (b - a) * fraction for a, b in zip(start, goal)],
-                    "gripper": plan["gripper"][0] + (plan["gripper"][1] - plan["gripper"][0]) * fraction,
-                }
             self._last[arm] = target
             side = arm.split("_")[0]
             command[f"{side}_arm_joint_state"] = np.asarray(target["joints"], dtype=float)
@@ -403,44 +538,124 @@ class RoboDojoDriver(RobotDriver):
         # The world has moved, and take_action does not render: the next reading takes a new get_obs, which does.
         self._observation = None
         for arm, plan in list(self._plans.items()):
-            if plan["done"] >= plan["ticks"]:
-                results[arm] = f"Ran {plan['action_type']} on {arm}."
-                del self._plans[arm]
+            # An action that sets the gripper also waits for the fingers, which follow their command ticks behind.
+            moving = False
+            if plan["fingers"] is not None:
+                reading = self.get_gripper(arm)
+                moving = abs(reading - plan["fingers"]) >= FINGERS_STILL
+                plan["fingers"] = reading
+            ticks = len(plan["joints"])
+            if plan["done"] < ticks or (moving and plan["done"] < ticks + FINGERS_WAIT):
+                continue
+            results[arm] = f"Ran {plan['action_type']} on {arm}."
+            del self._plans[arm]
         return results
 
     def _plan(self, arm: str, action: dict[str, Any]) -> dict[str, Any]:
         # Only ACTIONS' types get here: the simulation fails any other before it reaches the driver.
         kind, parameters = action["action_type"], action.get("parameters") or {}
         last = self._last_command(arm)
-        # Everything starts at the last command; what the action leaves alone stays there.
-        joints, gripper = last["joints"], last["gripper"]
+        # A move starts where the arm is; set_gripper and stay hold the joints at the last command.
+        here = self.get_joint_positions(arm)
+        path = [last["joints"]]
         if kind == "move_joints":
-            joints = _vector(parameters.get("joints"), 6, "joints")
+            path = [here, _vector(parameters.get("joints"), 6, "joints")]
         elif kind == "move_ee":
-            joints = self._inverse_kinematics(arm, _vector(parameters.get("pose"), 7, "pose"))
-        if "gripper" in parameters or kind == "set_gripper":
+            path = self._planned_path(arm, here, _vector(parameters.get("pose"), 7, "pose"))
+        elif kind == "go_home":
+            path = self._planned_path(arm, here, None)
+        elif kind in EGO:
+            parameter, axis, way, _ = EGO[kind]
+            amount = parameters.get(parameter)
+            if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not 0 < amount < math.inf:
+                raise _Refused(f"{parameter} must be a number above 0, got {amount!r}.")
+            # The move in the end effector's own frame, as a pose: a slide along the axis, or a turn about it through
+            # the grasp point.
+            move = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+            if parameter == "cm":
+                move[axis] = way * amount / 100
+            else:
+                half = way * math.radians(amount) / 2
+                move[3], move[4 + axis] = math.cos(half), math.sin(half)
+            path = self._planned_path(arm, here, pose_to_world(self.get_ee_pose(arm), move))
+        gripper = last["gripper"]
+        sets_gripper = kind == "set_gripper" or (kind in ("move_joints", "move_ee") and "gripper" in parameters)
+        if sets_gripper:
             gripper = _fraction(parameters.get("gripper"), "gripper")
+        path = np.asarray(path, dtype=float)
+        # How far the joints' commands travel along the path: each step as far as the joint that moves most in it.
+        travel = np.concatenate([[0.0], np.cumsum(np.abs(np.diff(path, axis=0)).max(axis=1))])
         ticks = max(
             1,
-            math.ceil(max(abs(b - a) for a, b in zip(last["joints"], joints)) / self.max_joint_delta_per_tick),
+            math.ceil(travel[-1] / self.max_joint_delta_per_tick),
             math.ceil(abs(gripper - last["gripper"]) / self.max_gripper_delta_per_tick),
         )
+        along = travel[-1] * np.arange(1, ticks + 1) / ticks
         logger.debug("%s: %s %s over %d ticks", arm, kind, action["id"], ticks)
-        return {"id": action["id"], "action_type": kind, "joints": (last["joints"], joints),
-                "gripper": (last["gripper"], gripper), "ticks": ticks, "done": 0}
+        return {
+            "id": action["id"],
+            "action_type": kind,
+            "joints": np.stack([np.interp(along, travel, path[:, joint]) for joint in range(path.shape[1])], axis=1),
+            "gripper": np.linspace(last["gripper"], gripper, ticks + 1)[1:],
+            "done": 0,
+            # The gripper's reading after the last tick, for an action that sets it; None for one that does not.
+            "fingers": self.get_gripper(arm) if sets_gripper else None,
+        }
 
-    def _inverse_kinematics(self, arm: str, pose: list[float]) -> list[float]:
+    def _planned_path(self, arm: str, start: list[float], pose: list[float] | None) -> np.ndarray:
+        """The path, its joints a row per point, that RoboDojo's cuRobo planner finds in joint space from `start`
+        around the table: to the joints nearest `start` that put the end effector at `pose` (world frame), or with no
+        pose, back to HOME. Raises _Refused when it finds none.
+
+        The goal's joints are chosen here, among every IK solution cuRobo finds, not by its `plan_path`, which is
+        tried only when IK finds none (module docstring); a goal that would turn the base more than MAX_BASE_TURN, or
+        any joint more than π, is refused. A straight line instead of the planned path would sweep the arm through
+        anything, the table included.
+        """
         env = self._env()
         robot = self._robot(arm)
-        # RoboDojo solves for link6, gripper_bias behind the grasp point, in the environment frame; the observation's
-        # poses are world poses.
-        link6 = pose_to_world(pose, [-robot.gripper_bias, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
-        origin = np.asarray(env.env_origins[0].cpu())
-        relative = list(np.asarray(link6[:3]) - origin) + list(link6[3:])
-        result = env.robot_manager.solve_ik(target_pose=relative, env_idx=0, robot=robot)
-        if result.get("status") != "Success":
-            raise _Refused(f"no inverse kinematics solution for that pose ({result.get('status')}).")
-        return [float(x) for x in result["joint_value"]]
+        planner = env.robot_manager.planner[robot.robot_name]
+        if pose is None:
+            goal = _nearest(HOME, start)
+        else:
+            # RoboDojo's planner works in the arm's base frame, for link6, gripper_bias behind the grasp point.
+            link6 = pose_to_world(pose, [-robot.gripper_bias, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+            relative = list(np.asarray(link6[:3]) - np.asarray(env.env_origins[0].cpu())) + link6[3:]
+            target = pose_to_body(list(robot.entity_origin_pose), relative)
+            goal_pose = planner._build_goal_pose(np.add(target[:3], planner.frame_bias), target[3:])
+            found: list[list[float]] = []
+            # Seeds differ from one solve to the next: another solve may find the branch the arm is on.
+            for _ in range(IK_TRIES):
+                solved = planner.ik_solver.solve_pose(
+                    goal_tool_poses=goal_pose, current_state=planner._build_joint_state(start), return_seeds=IK_SEEDS
+                )
+                names = list(solved.js_solution.joint_names)
+                columns = [names.index(name) for name in planner.active_joints_name]
+                rows = solved.js_solution.position.detach().cpu().numpy().reshape(-1, len(names))[:, columns]
+                found += [_nearest(row.tolist(), start)
+                          for row, ok in zip(rows, solved.success.detach().cpu().numpy().reshape(-1)) if ok]
+                if any(abs(joints[0] - start[0]) <= MAX_BASE_TURN for joints in found):
+                    break
+            planned = None
+            if found:
+                goal = min(found, key=lambda joints: np.abs(np.subtract(joints, start)).max())
+            else:
+                # cuRobo's own plan_path solves the pose less strictly than its IK solver.
+                planned = planner.plan_path(start, relative, real_robot_pose=list(robot.entity_origin_pose))
+                if planned["status"] != "Success":
+                    raise _Refused("no path to that pose: it is out of reach, or the arm would hit the table.")
+                goal = list(planned["position"][-1])
+            turns = np.abs(np.subtract(goal, start))
+            if turns[0] > MAX_BASE_TURN or turns.max() > math.pi:
+                raise _Refused("no path to that pose without swinging the arm round its base or turning the wrist "
+                               "right round: another direction, or a pose nearer the arm's front, may have one.")
+            if planned is not None:
+                return planned["position"]
+        planned = planner.plan_joint(start, goal)
+        if planned["status"] != "Success":
+            raise _Refused("no path back to the starting pose that clears the table." if pose is None else
+                           "no path to that pose: it is out of reach, or the arm would hit the table.")
+        return planned["position"]
 
     def _last_command(self, arm: str) -> dict[str, Any]:
         if arm not in self._last:
@@ -587,6 +802,21 @@ def _restore(env, state: dict[str, Any], driver: RoboDojoDriver) -> None:
 # -- helpers -----------------------------------------------------------------------------------
 
 
+def _urdf_origin(origin: ElementTree.Element | None) -> np.ndarray:
+    """The 4x4 matrix of a URDF <origin>: its xyz, and its rpy as turns about the fixed x, y and z axes in that
+    order; the identity for none."""
+    matrix = np.eye(4)
+    if origin is None:
+        return matrix
+    roll, pitch, yaw = (float(value) for value in origin.get("rpy", "0 0 0").split())
+    about_x = np.array([[1, 0, 0], [0, math.cos(roll), -math.sin(roll)], [0, math.sin(roll), math.cos(roll)]])
+    about_y = np.array([[math.cos(pitch), 0, math.sin(pitch)], [0, 1, 0], [-math.sin(pitch), 0, math.cos(pitch)]])
+    about_z = np.array([[math.cos(yaw), -math.sin(yaw), 0], [math.sin(yaw), math.cos(yaw), 0], [0, 0, 1]])
+    matrix[:3, :3] = about_z @ about_y @ about_x
+    matrix[:3, 3] = [float(value) for value in origin.get("xyz", "0 0 0").split()]
+    return matrix
+
+
 def _normalize_gripper(robot, value: float) -> float:
     low, high = robot.gripper_scale
     opening = (value - low) / (high - low)
@@ -613,3 +843,12 @@ def _fraction(value: Any, what: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
         raise _Refused(f"{what} must be a number from 0 to 1, got {value!r}.")
     return float(value)
+
+
+def _nearest(joints: list[float], start: list[float]) -> list[float]:
+    """`joints` in the same pose, each turning joint at its 2π-equivalent nearest `start`, within ±JOINT_LIMIT."""
+    out = [float(x) for x in joints]
+    for i in range(TURNING_JOINTS):
+        q = start[i] + math.remainder(out[i] - start[i], 2 * math.pi)
+        out[i] = q - math.copysign(2 * math.pi, q) if abs(q) > JOINT_LIMIT else q
+    return out

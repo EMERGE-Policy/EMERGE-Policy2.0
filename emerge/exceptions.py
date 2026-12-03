@@ -49,15 +49,3 @@ class StopRequested(BaseException):
     node code cannot turn a stop into an error result and keep running. Catch it by name to clean
     up, then re-raise.
     """
-
-
-class WaitTimeout(EmergeError):
-    """A `NodeContext` wait saw nothing it was waiting for before its timeout."""
-
-
-class InputClosed(EmergeError):
-    """An input will receive nothing more.
-
-    An input closes when the node owning the output port it subscribes to ends, is removed, or the
-    run ends. Replacing that node does not close it: the input waits for the new instance.
-    """

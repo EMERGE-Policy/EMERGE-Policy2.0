@@ -28,8 +28,7 @@ from pydantic import TypeAdapter
 
 from emerge.exceptions import StorageError
 from emerge.graph.graph import Graph
-from emerge.graph.ports import MainAgentMessage
-from emerge.graph.ports import Message as PortMessage
+from emerge.graph.messages import NodeMessage
 from emerge.graph.serialization import SCHEMA_VERSION as GRAPH_SCHEMA_VERSION
 from emerge.graph.serialization import dumps_graph, loads_graph
 from emerge.models.types import Message, Usage
@@ -38,7 +37,6 @@ from emerge.storage.base import (
     AskRecord,
     NodeState,
     PendingInput,
-    PortRecord,
     QueuedNodeMessage,
     RunRecord,
     RunState,
@@ -127,16 +125,6 @@ CREATE TABLE IF NOT EXISTS node_states (
     PRIMARY KEY (run_id, node_id, instance_id)
 );
 
-CREATE TABLE IF NOT EXISTS port_messages (
-    run_id TEXT NOT NULL,
-    node TEXT NOT NULL,
-    port TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    message TEXT NOT NULL,
-    stored_at REAL NOT NULL,
-    PRIMARY KEY (run_id, node, port, version)
-);
-
 CREATE TABLE IF NOT EXISTS asks (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
@@ -150,7 +138,8 @@ CREATE TABLE IF NOT EXISTS asks (
 );
 CREATE INDEX IF NOT EXISTS ix_asks_run_status ON asks (run_id, status);
 
--- Main-agent messages sent to a node instance before it started, handed over when it starts.
+-- Messages sent to a node instance before it started, by the main agent or a node connected to it,
+-- handed over when it starts.
 CREATE TABLE IF NOT EXISTS queued_node_messages (
     run_id TEXT NOT NULL,
     instance_id TEXT NOT NULL,
@@ -175,16 +164,13 @@ CREATE TABLE IF NOT EXISTS counters (
 class SqliteStorage(Storage):
     """The only implementation. Open it with `open_storage()` or `SqliteStorage.open()`."""
 
-    def __init__(self, session_dir: Path, conn: aiosqlite.Connection, *, port_buffer: int) -> None:
+    def __init__(self, session_dir: Path, conn: aiosqlite.Connection) -> None:
         self.session_dir = session_dir
         self._conn = conn
-        self.port_buffer = port_buffer
         self._lock = asyncio.Lock()
 
     @classmethod
-    async def open(cls, session_dir: Path, *, port_buffer: int = 64) -> "SqliteStorage":
-        if port_buffer < 1:
-            raise StorageError(f"port_buffer must be at least 1, got {port_buffer}")
+    async def open(cls, session_dir: Path) -> "SqliteStorage":
         session_dir = Path(session_dir).resolve()
         path = artifacts.state_db_path(session_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -195,11 +181,11 @@ class SqliteStorage(Storage):
         await conn.execute("PRAGMA foreign_keys=ON")
         # Each write is its own commit, and with the default 1000-page threshold a burst of small
         # writes hits a checkpoint every few hundred commits, each of which stops the writer while
-        # it copies the WAL back. Writes here come in bursts (a publishing port, a compaction), so
+        # it copies the WAL back. Writes here come in bursts (node states of a busy run, a compaction), so
         # checkpoints are rare on purpose and the WAL is truncated when the storage is closed.
         await conn.execute(f"PRAGMA wal_autocheckpoint={_WAL_AUTOCHECKPOINT}")
         await conn.execute(f"PRAGMA journal_size_limit={_WAL_SIZE_LIMIT}")
-        storage = cls(session_dir, conn, port_buffer=port_buffer)
+        storage = cls(session_dir, conn)
         try:
             await storage._init_schema()
         except BaseException:
@@ -381,31 +367,22 @@ class SqliteStorage(Storage):
             )
         return StoredMessage(seq=seq, turn=turn, message=message, summary=summary, created_at=now)
 
-    async def compact_messages(
-        self, summary: Message, kept: Sequence[tuple[int, Message]]
-    ) -> tuple[StoredMessage, ...]:
+    async def rewrite_messages(self, rows: Sequence[tuple[int, Message, bool]]) -> tuple[StoredMessage, ...]:
         now = time.time()
         appended: list[StoredMessage] = []
         async with self._transaction():
             await self._require_session()
-            # Every row the conversation could have read becomes unreachable; the summary and the
-            # kept turns take their place. Nothing is deleted.
+            # Every row the conversation could have read becomes unreachable; the rewritten conversation takes
+            # their place. Nothing is deleted.
             await self._conn.execute("UPDATE messages SET is_compacted = 1 WHERE is_compacted = 0")
-            seq = await self._counter("message_seq")
-            await self._conn.execute(
-                "INSERT INTO messages (seq, turn, message, is_summary, is_compacted, is_discarded, created_at) "
-                "VALUES (?, 0, ?, 1, 0, 0, ?)",
-                (seq, artifacts.dump_model(summary), now),
-            )
-            appended.append(StoredMessage(seq=seq, turn=0, message=summary, summary=True, created_at=now))
-            for turn, message in kept:
+            for turn, message, summary in rows:
                 seq = await self._counter("message_seq")
                 await self._conn.execute(
                     "INSERT INTO messages (seq, turn, message, is_summary, is_compacted, is_discarded, created_at) "
-                    "VALUES (?, ?, ?, 0, 0, 0, ?)",
-                    (seq, turn, artifacts.dump_model(message), now),
+                    "VALUES (?, ?, ?, ?, 0, 0, ?)",
+                    (seq, turn, artifacts.dump_model(message), 1 if summary else 0, now),
                 )
-                appended.append(StoredMessage(seq=seq, turn=turn, message=message, created_at=now))
+                appended.append(StoredMessage(seq=seq, turn=turn, message=message, summary=summary, created_at=now))
         return tuple(appended)
 
     async def discard_turn(self, turn: int) -> int:
@@ -596,61 +573,10 @@ class SqliteStorage(Storage):
             return None
         return json.loads(row["snapshot"])
 
-    # -- port messages ------------------------------------------------------
-
-    async def put_port_message(self, message: PortMessage, *, run_id: str) -> PortRecord:
-        if not isinstance(message, PortMessage):
-            raise StorageError(f"port messages hold graph.ports.Message, got {type(message).__name__}")
-        text = artifacts.dump_model(message)
-        now = time.time()
-        async with self._transaction():
-            await self._conn.execute(
-                "INSERT INTO port_messages (run_id, node, port, version, message, stored_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (run_id, message.source_node, message.source_port, message.version, text, now),
-            )
-            # Keep the newest `port_buffer` messages of this port; anything older is out of reach.
-            await self._conn.execute(
-                "DELETE FROM port_messages WHERE run_id = ? AND node = ? AND port = ? AND version <= ?",
-                (
-                    run_id,
-                    message.source_node,
-                    message.source_port,
-                    message.version - self.port_buffer,
-                ),
-            )
-        return PortRecord(
-            run_id=run_id,
-            node=message.source_node,
-            port=message.source_port,
-            version=message.version,
-            message=message,
-            stored_at=now,
-        )
-
-    async def port_messages(
-        self, run_id: str, node: str, port: str, after_version: int | None = None
-    ) -> tuple[PortRecord, ...]:
-        sql = "SELECT * FROM port_messages WHERE run_id = ? AND node = ? AND port = ?"
-        params: tuple[Any, ...] = (run_id, node, port)
-        if after_version is not None:
-            sql += " AND version > ?"
-            params += (after_version,)
-        sql += " ORDER BY version"
-        return tuple(_port_message(row) for row in await self._fetch(sql, params))
-
-    async def latest_port_messages(self, run_id: str) -> tuple[PortRecord, ...]:
-        rows = await self._fetch(
-            "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY node, port ORDER BY version DESC) "
-            "AS rn FROM port_messages WHERE run_id = ?) WHERE rn = 1 ORDER BY version, node, port",
-            (run_id,),
-        )
-        return tuple(_port_message(row) for row in rows)
-
-    # -- main-agent messages to nodes not started yet --------------------------
+    # -- messages to nodes not started yet ----------------------------------------
 
     async def queue_node_message(
-        self, run_id: str, node_id: str, instance_id: str, message: MainAgentMessage
+        self, run_id: str, node_id: str, instance_id: str, message: NodeMessage
     ) -> QueuedNodeMessage:
         text = artifacts.dump_model(message)
         now = time.time()
@@ -782,14 +708,10 @@ class SqliteStorage(Storage):
         run = await self.get_run(run_id)
         if run is None:
             return None
-        rows = await self._fetch(
-            "SELECT * FROM port_messages WHERE run_id = ? ORDER BY node, port, version", (run_id,)
-        )
         return RunState(
             run=run,
             graph=await self.load_graph(run_id),
             node_states=await self.node_states(run_id),
-            port_messages=tuple(_port_message(row) for row in rows),
             pending_asks=await self.pending_asks(run_id),
             queued_messages=await self.queued_node_messages(run_id),
         )
@@ -881,19 +803,8 @@ def _queued_message(row: aiosqlite.Row) -> QueuedNodeMessage:
         node_id=row["node_id"],
         instance_id=row["instance_id"],
         seq=row["seq"],
-        message=artifacts.load_model(MainAgentMessage, row["message"]),
+        message=artifacts.load_model(NodeMessage, row["message"]),
         delivered=bool(row["delivered"]),
         queued_at=row["queued_at"],
         delivered_at=row["delivered_at"],
-    )
-
-
-def _port_message(row: aiosqlite.Row) -> PortRecord:
-    return PortRecord(
-        run_id=row["run_id"],
-        node=row["node"],
-        port=row["port"],
-        version=row["version"],
-        message=artifacts.load_model(PortMessage, row["message"]),
-        stored_at=row["stored_at"],
     )

@@ -24,6 +24,7 @@
   | run、node、instance（`<id>@v<版本>`） | job、task、worker |
   | outcome（节点声明的结局） | result、status 混着指结局 |
   | main agent，id 是 `main_agent` | orchestrator、planner |
+  | connection（两个节点互发消息的边，图文件里的 `connected`）；peer（连着的节点）；request（`Node.Request`，连着的节点发来的请求） | link、channel、mailbox 混着指连接 |
   | conversation；代码里是 `session_dir`、`session_id` | |
 
   要引入新词之前，先 grep 看有没有现成的说法。

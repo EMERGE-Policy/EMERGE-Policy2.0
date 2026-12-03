@@ -1,22 +1,18 @@
 """Fluent graph assembly for scripts and agent tools.
 
-The builder is mutable and short-lived: it accumulates node instances and connections, then
-`build()` freezes them into a validated `Graph`. Port type tags come from the registry, so a
-connection only names its two endpoints.
+The builder is mutable and short-lived: it accumulates node instances and the connections between
+them, then `build()` freezes them into a validated `Graph`.
 """
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Iterable
 from typing import Any
 
-from emerge.graph.edge import StartEdge, Subscription, parse_endpoint, start_edges_from_after
+from emerge.graph.edge import Connection, StartEdge, start_edges_from_after
 from emerge.graph.graph import Graph, NodeSpec
 from emerge.graph.registry import NodeRegistry, get_active_registry
 from emerge.graph.validation import ValidationResult, validate
-
-logger = logging.getLogger(__name__)
 
 
 class GraphBuilder:
@@ -25,7 +21,7 @@ class GraphBuilder:
         # A list, not a dict: a repeated id must reach validation and be reported as DUPLICATE_ID
         # instead of the later definition silently replacing the earlier one.
         self._nodes: list[NodeSpec] = []
-        self._subscriptions: list[Subscription] = []
+        self._connections: list[Connection] = []
         # Instance-level live sources. They are not part of the graph, so they are only kept here
         # for the impact query while the builder exists; the durable declaration is on Node.reads.
         self._reads: dict[str, tuple[str, ...]] = {}
@@ -63,32 +59,24 @@ class GraphBuilder:
         self._reads[node_id] = (*self._reads.get(node_id, ()), source)
         return self
 
-    def connect_ports(self, source: str, target: str) -> GraphBuilder:
-        """Wire "node.port" to "node.port". The target input may be connected only once."""
-        subscription = _subscription(source, target)
-        if subscription not in self._subscriptions:
-            self._subscriptions.append(subscription)
-        return self
-
-    def connect_port_pairs(self, pairs: Iterable[tuple[str, str]]) -> GraphBuilder:
-        for source, target in pairs:
-            self.connect_ports(source, target)
+    def connect_nodes(self, node_id: str, peer: str) -> GraphBuilder:
+        """Let two nodes send each other messages; the connection is written on `node_id`."""
+        connection = Connection(node=node_id, peer=peer)
+        if connection not in self._connections:
+            self._connections.append(connection)
         return self
 
     def validate_graph(self) -> ValidationResult:
         return validate(self.build_unvalidated_graph(), self.registry)
 
     def build(self) -> Graph:
-        """Freeze and validate. Errors raise GraphValidationError; warnings are logged."""
-        result = self.validate_graph()
-        result.raise_if_invalid()
-        for warning in result.warnings:
-            logger.warning("graph warning %s: %s", warning.code, warning.message)
+        """Freeze and validate. An issue raises GraphValidationError."""
+        self.validate_graph().raise_if_invalid()
         return self.build_unvalidated_graph()
 
     def build_unvalidated_graph(self) -> Graph:
         """The graph as assembled, without validating it."""
-        return Graph(version=0, nodes=tuple(self._nodes), subscriptions=tuple(self._subscriptions))
+        return Graph(version=0, nodes=tuple(self._nodes), connections=tuple(self._connections))
 
     def external_reads_by_node_type(self) -> dict[str, tuple[str, ...]]:
         """Live sources per node type, from the registry plus instance declarations.
@@ -105,26 +93,16 @@ class GraphBuilder:
         return merged
 
 
-def _subscription(source: str, target: str) -> Subscription:
-    source_node, source_port = parse_endpoint(source)
-    target_node, target_port = parse_endpoint(target)
-    return Subscription(
-        source_node=source_node,
-        source_port=source_port,
-        target_node=target_node,
-        target_port=target_port,
-    )
-
-
 def build_graph(
     nodes: Iterable[tuple[str, str]],
     connections: Iterable[tuple[str, str]] = (),
     *,
     registry: NodeRegistry | None = None,
 ) -> Graph:
-    """Shorthand for the common case: (id, type) pairs and endpoint pairs."""
+    """Shorthand for the common case: (id, type) pairs, and (node, peer) pairs to connect."""
     builder = GraphBuilder(registry)
     for node_id, node_type in nodes:
         builder.add_node(node_id, node_type)
-    builder.connect_port_pairs(connections)
+    for node_id, peer in connections:
+        builder.connect_nodes(node_id, peer)
     return builder.build()

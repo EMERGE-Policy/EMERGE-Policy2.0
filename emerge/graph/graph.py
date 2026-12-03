@@ -1,8 +1,8 @@
-"""The graph: node instances, subscriptions, start edges, and queries over them.
+"""The graph: node instances, connections, start edges, and queries over them.
 
 A graph is an immutable value. Changes go through `patch.py`, which produces a new version and
-leaves the old object untouched. Queries are structural only: who can produce for whom, what
-starts after what, and which parts of the graph a change would reach.
+leaves the old object untouched. Queries are structural only: who may send whom messages, what starts
+after what, and which parts of the graph a change would reach.
 """
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from emerge.graph.edge import StartEdge, Subscription
-from emerge.graph.ports import NAME_PATTERN, FrozenDict, FrozenJson
+from emerge.graph.edge import Connection, StartEdge
+from emerge.graph.messages import NAME_PATTERN, FrozenDict, FrozenJson
 
 Direction = Literal["upstream", "downstream"]
 
@@ -54,7 +54,7 @@ class NodeSpec(_Frozen):
     # What this instance is for, in one line from the main agent; `Node.description` says what the
     # type does.
     description: str = ""
-    # The incarnation behind the logical id. A replacement keeps `id`, so subscriptions and start
+    # The incarnation behind the logical id. A replacement keeps `id`, so connections and start
     # edges stay put, and gets a new instance, so the runtime can tell the old process's late
     # messages and exit from the new one's.
     instance_id: str = Field(min_length=1)
@@ -86,9 +86,9 @@ class Replacement(_Frozen):
 
 @dataclass(frozen=True, slots=True)
 class Affected:
-    """What a change to one node or one of its ports reaches."""
+    """What a change to one node reaches."""
 
-    subscriptions: tuple[Subscription, ...] = ()
+    connections: tuple[Connection, ...] = ()
     # Nodes this one's start edges wait on, and nodes waiting on this one.
     start_dependencies: tuple[str, ...] = ()
     start_dependents: tuple[str, ...] = ()
@@ -98,7 +98,8 @@ class Affected:
 class Graph(_Frozen):
     version: int = Field(default=0, ge=0)
     nodes: tuple[NodeSpec, ...] = ()
-    subscriptions: tuple[Subscription, ...] = ()
+    # Pairs of nodes that may send each other messages, each pair once, written on either of the two.
+    connections: tuple[Connection, ...] = ()
     # Every replacement since the first version, oldest first, kept after the node is removed.
     replacements: tuple[Replacement, ...] = ()
 
@@ -130,28 +131,15 @@ class Graph(_Frozen):
     def replacements_of(self, node_id: str) -> tuple[Replacement, ...]:
         return tuple(record for record in self.replacements if record.node == node_id)
 
-    # -- subscriptions ------------------------------------------------------
+    # -- connections --------------------------------------------------------
 
-    def source_of(self, node_id: str, port: str) -> Subscription | None:
-        """The single subscription feeding an input port, if any."""
-        wanted = (node_id, port)
-        for sub in self.subscriptions:
-            if (sub.target_node, sub.target_port) == wanted:
-                return sub
-        return None
-
-    def consumers_of(self, node_id: str, port: str) -> tuple[Subscription, ...]:
-        return tuple(
-            sub for sub in self.subscriptions if (sub.source_node, sub.source_port) == (node_id, port)
+    def peers_of(self, node_id: str) -> tuple[str, ...]:
+        """The nodes connected to this one, whichever of the two the connection is written on, once each."""
+        return _unique(
+            connection.peer if connection.node == node_id else connection.node
+            for connection in self.connections
+            if node_id in (connection.node, connection.peer)
         )
-
-    def upstream(self, node_id: str) -> tuple[str, ...]:
-        """Nodes whose outputs feed this node's inputs."""
-        return _unique(sub.source_node for sub in self.subscriptions if sub.target_node == node_id)
-
-    def downstream(self, node_id: str) -> tuple[str, ...]:
-        """Nodes whose inputs read this node's outputs."""
-        return _unique(sub.target_node for sub in self.subscriptions if sub.source_node == node_id)
 
     # -- start edges --------------------------------------------------------
 
@@ -177,36 +165,25 @@ class Graph(_Frozen):
 
     # -- traversal ----------------------------------------------------------
 
-    def upstream_closure(
-        self, node_ids: Iterable[str], *, include_start_edges: bool = True
-    ) -> tuple[str, ...]:
-        """Every node this one depends on, directly or through other nodes."""
-        return self._closure(node_ids, "upstream", include_start_edges)
+    def upstream_closure(self, node_ids: Iterable[str]) -> tuple[str, ...]:
+        """Every node these wait on to start, directly or through other nodes, these included."""
+        return self._closure(node_ids, "upstream")
 
-    def downstream_closure(
-        self, node_ids: Iterable[str], *, include_start_edges: bool = True
-    ) -> tuple[str, ...]:
-        """Every node that depends on this one, directly or through other nodes."""
-        return self._closure(node_ids, "downstream", include_start_edges)
+    def downstream_closure(self, node_ids: Iterable[str]) -> tuple[str, ...]:
+        """Every node waiting on these to start, directly or through other nodes, these included."""
+        return self._closure(node_ids, "downstream")
 
-    def _closure(
-        self, node_ids: Iterable[str], direction: Direction, include_start_edges: bool
-    ) -> tuple[str, ...]:
-        # Subscriptions may form cycles, so walk iteratively with a `seen` set: the walk always
-        # terminates and lists each reachable node exactly once.
+    def _closure(self, node_ids: Iterable[str], direction: Direction) -> tuple[str, ...]:
+        # A graph being checked may hold a cycle of start edges, so walk iteratively with a `seen` set:
+        # the walk always terminates and lists each reachable node exactly once.
         known = set(self.node_ids())
         seen: set[str] = {node_id for node_id in node_ids if node_id in known}
         queue = deque(seen)
         while queue:
             current = queue.popleft()
-            if direction == "upstream":
-                neighbours = self.upstream(current)
-                if include_start_edges:
-                    neighbours += self.start_dependencies(current)
-            else:
-                neighbours = self.downstream(current)
-                if include_start_edges:
-                    neighbours += self.start_dependents(current)
+            neighbours = (
+                self.start_dependencies(current) if direction == "upstream" else self.start_dependents(current)
+            )
             for neighbour in neighbours:
                 # A start edge may name an id that is not in the graph; that is
                 # START_UNKNOWN_NODE, not a node.
@@ -220,24 +197,20 @@ class Graph(_Frozen):
     def affected_by(
         self,
         node_id: str,
-        port: str | None = None,
         *,
         reads_by_type: Mapping[str, Sequence[str]] | None = None,
     ) -> Affected:
-        """Everything touching a node, or one of its ports.
+        """Everything touching a node.
 
-        Reports the subscriptions, the start edges and the external live sources a change would
-        disturb, so the caller can decide what to stop or rewire before committing it.
+        Reports the connections, the start edges and the external live sources a change would disturb,
+        so the caller can decide what to stop or reconnect before committing it.
         """
-        subscriptions = tuple(
-            sub
-            for sub in self.subscriptions
-            if (sub.source_node == node_id and (port is None or sub.source_port == port))
-            or (sub.target_node == node_id and (port is None or sub.target_port == port))
+        connections = tuple(
+            connection for connection in self.connections if node_id in (connection.node, connection.peer)
         )
         reads = self.external_reads(reads_by_type, (node_id,)) if reads_by_type else ()
         return Affected(
-            subscriptions=subscriptions,
+            connections=connections,
             start_dependencies=self.start_dependencies(node_id),
             start_dependents=self.start_dependents(node_id),
             reads=reads,
@@ -303,11 +276,11 @@ class Graph(_Frozen):
     # -- display ------------------------------------------------------------
 
     def __str__(self) -> str:
-        lines = [f"graph v{self.version}: {len(self.nodes)} nodes, {len(self.subscriptions)} subscriptions"]
+        lines = [f"graph v{self.version}: {len(self.nodes)} nodes, {len(self.connections)} connections"]
         for node in self.nodes:
             lines.append(f"  {node.id} : {node.type}")
-        for sub in self.subscriptions:
-            lines.append(f"  {sub.source_node}.{sub.source_port} -> {sub.target_node}.{sub.target_port}")
+        for connection in self.connections:
+            lines.append(f"  {connection.node} === {connection.peer}")
         for node in self.nodes:
             for edge in node.start_edges:
                 lines.append(f"  {edge} ..> {node.id} (start)")

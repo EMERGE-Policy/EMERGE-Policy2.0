@@ -12,7 +12,6 @@
       "type": "arm_pick",
       "description": "左臂抓取苹果，与右臂抓取香蕉并行",
       "params": {"arm": "left"},
-      "inputs": {"target": "observe_scene.apple"},
       "start_when": {
         "any_of": [{"all_of": {"observe_scene": "success"}}]
       }
@@ -21,7 +20,6 @@
       "type": "arm_pick",
       "description": "右臂抓取香蕉，与左臂抓取苹果并行",
       "params": {"arm": "right"},
-      "inputs": {"target": "observe_scene.banana"},
       "start_when": {
         "any_of": [{"all_of": {"observe_scene": "success"}}]
       }
@@ -30,7 +28,6 @@
       "type": "grasp_check",
       "description": "根据实时反馈确认左臂已抓稳苹果",
       "params": {"arm": "left", "expected_object": "apple"},
-      "inputs": {"pick_result": "left_pick_apple.result"},
       "start_when": {
         "any_of": [{"all_of": {"left_pick_apple": "success"}}]
       }
@@ -39,7 +36,6 @@
       "type": "grasp_check",
       "description": "根据实时反馈确认右臂已抓稳香蕉",
       "params": {"arm": "right", "expected_object": "banana"},
-      "inputs": {"pick_result": "right_pick_banana.result"},
       "start_when": {
         "any_of": [{"all_of": {"right_pick_banana": "success"}}]
       }
@@ -48,10 +44,6 @@
       "type": "arm_place",
       "description": "两边抓取均确认成功后，将苹果放到暂存台左侧并释放夹爪",
       "params": {"arm": "left", "slot": "left"},
-      "inputs": {
-        "held_object": "left_check_grasp.held_object",
-        "destination": "observe_scene.staging_table"
-      },
       "start_when": {
         "any_of": [{"all_of": {
           "left_check_grasp": "success",
@@ -63,10 +55,6 @@
       "type": "arm_place",
       "description": "两边抓取均确认成功后，将香蕉放到暂存台右侧并释放夹爪",
       "params": {"arm": "right", "slot": "right"},
-      "inputs": {
-        "held_object": "right_check_grasp.held_object",
-        "destination": "observe_scene.staging_table"
-      },
       "start_when": {
         "any_of": [{"all_of": {
           "left_check_grasp": "success",
@@ -81,11 +69,6 @@
         "left_arm_role": "stabilize",
         "right_arm_role": "pull_door"
       },
-      "inputs": {
-        "fridge": "observe_scene.fridge",
-        "left_ready": "left_stage_apple.result",
-        "right_ready": "right_stage_banana.result"
-      },
       "start_when": {
         "any_of": [{"all_of": {
           "left_stage_apple": "success",
@@ -97,10 +80,6 @@
       "type": "fridge_open_check",
       "description": "根据实时反馈检查冰箱门是否确实打开",
       "params": {},
-      "inputs": {
-        "fridge": "observe_scene.fridge",
-        "open_result": "open_fridge_together.result"
-      },
       "start_when": {
         "any_of": [{"all_of": {"open_fridge_together": "success"}}]
       }
@@ -112,7 +91,6 @@
         "status": "success",
         "message": "苹果和香蕉已暂放台面，冰箱门已确认打开。"
       },
-      "inputs": {"result": "check_fridge_open.result"},
       "start_when": {
         "any_of": [{"all_of": {"check_fridge_open": "success"}}]
       }

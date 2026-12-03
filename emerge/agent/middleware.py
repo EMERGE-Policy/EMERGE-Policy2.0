@@ -7,13 +7,13 @@
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING
 
-from emerge.agent.context import Compactor, ContextBuilder, RequestBuilder
-from emerge.agent.memory import TaskMemory
-from emerge.agent.messages import History, strip_thinking
+from emerge.agent.context import Compactor, RequestBuilder
+from emerge.agent.messages import History
 from emerge.agent.state import TurnContext
 from emerge.agent.tool import ToolResult
-from emerge.models.client import ModelClient
-from emerge.models.types import ImagePart, Message, ModelRequest, ModelResponse, TextPart, ToolCall
+from emerge.callbacks import EventEmitter
+from emerge.events import Event, EventType
+from emerge.models.types import ModelRequest, ModelResponse, ToolCall
 
 if TYPE_CHECKING:
     from emerge.agent.loop import TurnResult
@@ -96,97 +96,66 @@ def _wrap_tool(middleware: AgentMiddleware, next_handler: ToolHandler) -> ToolHa
     return handler
 
 
-class RecentImages(AgentMiddleware):
-    """Sends a request only its most recent images: older ones go as a line naming their file.
+class PromptCacheKey(AgentMiddleware):
+    """Marks every request of one agent with a cache key of its own, so its requests come back to where their
+    prefix is cached.
 
-    Every image an agent is given (a camera's, one a tool made, one it opened) stays in its history and would
-    be sent again with every later request. Once a request would carry `limit` images, all but the latest
-    `keep` go as a line naming their file instead; the images after them pile up again, and at `limit` the
-    next batch goes the same way. Which images go is decided by their count alone, always the oldest, so
-    between two batches every request starts as the one before it and a provider's prompt cache serves it.
-    Taking images out one at a time would change the start of every request, and some providers then cache
-    nothing of it. The history keeps every image; only what is sent changes, as in Anthropic's computer-use
-    demo, which takes its older screenshots out in chunks.
-
-    The preamble (the system text and the global memory, agent/context.py) is left as it is: it must stay
-    the same in every request, so its images neither count toward `limit` nor are ever taken out. Every other
-    image counts, those a task memory keeps included.
-
-    Anthropic thinking blocks after the first image taken out are dropped, as compaction drops them: a
-    thinking block's signature no longer matches once the text before it has changed. A request an agent
-    builds outside its loop on the same history (the main agent's side requests) goes through `apply` too,
-    so it starts as the loop's requests do.
+    A provider that keys its cache routes a request by its first tokens and the key. Agents of one kind start
+    alike (the same system text, the same tools), and without keys their requests all go one way; once they come
+    faster than one place serves, the rest go where only that shared start is cached (measured: robot agent nodes
+    without a key reused 2k of a 20k prefix in 50 of 123 calls; the main agent with one missed 3 of 60). So each
+    agent has its own key: the main agent its conversation's id, an agent inside a node the conversation and its
+    instance (`NodeAgentDeps.cache_key`). Each provider decides what the key becomes: OpenAI sends it as
+    `prompt_cache_key`, Anthropic needs none. A request an agent builds outside its loop on the same history (the
+    main agent's side requests) goes through `apply` too.
     """
 
-    def __init__(self, *, limit: int, keep: int) -> None:
-        self.limit = limit
-        self.keep = keep
+    def __init__(self, key: str) -> None:
+        self.key = key
 
     async def before_model(self, ctx: TurnContext, request: ModelRequest) -> ModelRequest | None:
         return self.apply(request)
 
     def apply(self, request: ModelRequest) -> ModelRequest:
-        """`request` as it is sent: with all but its most recent images as lines naming their files."""
-        start = request.preamble_messages
-        count = sum(len(message.images) for message in request.messages[start:])
-        if count < self.limit:
-            return request
-        batch = self.limit - self.keep
-        hidden = (count - self.keep) // batch * batch
-        changed = False
-        messages: list[Message] = request.messages[:start]
-        for message in request.messages[start:]:
-            if changed:
-                message = strip_thinking(message)
-            if hidden and message.images:
-                content = []
-                for part in message.content:
-                    if isinstance(part, ImagePart) and hidden:
-                        hidden -= 1
-                        # On a line of its own: some providers send a message's text parts run together.
-                        part = TextPart(text=f"\n[earlier image, not sent again: {part.path}]")
-                    content.append(part)
-                message = message.model_copy(update={"content": content})
-                changed = True
-            messages.append(message)
-        return request.model_copy(update={"messages": messages})
+        """`request` marked with the key."""
+        return request.model_copy(update={"cache_key": self.key})
 
 
 class CompactionMiddleware(AgentMiddleware):
-    """Compacts the history in `before_model` and records exact usage after every response.
+    """Compacts the history in `before_model` and records exact usage after every response (`Compactor`).
 
-    This is the only middleware allowed to change the history before its end: it replaces older turns
-    with a summary followed by the task memory (`Compactor`), drops the images of those turns and strips
-    thinking blocks from the turns that stay. `RecentImages` changes only what a request sends of it.
+    This is the only middleware allowed to change the history before its end. Every agent's loop takes one, the
+    main agent's and those inside nodes alike, after its `PromptCacheKey`, so that a summary request carries the
+    agent's cache key, and before any middleware that changes the request's tools, since a compaction rebuilds the
+    request with all of them. Each compaction goes out as an `agent.compacted` event through `callbacks`.
     """
 
     def __init__(
         self,
-        client: ModelClient,
-        context: ContextBuilder,
+        compactor: Compactor,
         history: History,
         builder: RequestBuilder,
         *,
-        task_memory: TaskMemory,
-        max_context_tokens: int,
-        compact_threshold: float = 0.8,
-        keep_ratio: float = 0.5,
+        callbacks: EventEmitter | None,
     ) -> None:
+        self.compactor = compactor
         self.history = history
         self.builder = builder
-        self.compactor = Compactor(
-            client,
-            context,
-            task_memory=task_memory,
-            max_context_tokens=max_context_tokens,
-            compact_threshold=compact_threshold,
-            keep_ratio=keep_ratio,
-        )
+        self.callbacks = callbacks
         self._sent_messages = 0
 
     async def before_model(self, ctx: TurnContext, request: ModelRequest) -> ModelRequest | None:
-        if self.compactor.over_budget(request) and await self.compactor.compact(self.history, ctx):
-            request = self.builder.rebuild(request)
+        compactor = self.compactor
+        if compactor.over_budget(request):
+            before = compactor.estimate_input_tokens(request)
+            done = await compactor.compact(self.history, request, ctx)
+            if done is not None:
+                request = self.builder.rebuild(request)
+                if self.callbacks is not None:
+                    how, freed = done
+                    payload = {"how": how, "before": before, "freed": freed}
+                    event = Event(type=EventType.AGENT_COMPACTED, run_id=ctx.run_id, payload=payload)
+                    self.callbacks.emit_nowait(event)
         self._sent_messages = len(request.messages)
         # Return the request: compaction changed the history, and this call must send the new prefix.
         return request

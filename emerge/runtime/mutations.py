@@ -68,7 +68,7 @@ class GraphCommitResult(BaseModel):
     fates: dict[str, NodeFate] = {}
     # Replaced nodes whose old process was asked to stop and has not exited yet.
     waiting_for_old_instance: tuple[str, ...] = ()
-    # Per removed node, the nodes downstream of it (subscriptions and start edges, cycles included).
+    # Per removed node, the nodes waiting on it to start, directly or through other nodes.
     removed_downstream: dict[str, tuple[str, ...]] = {}
     # One line per change about what it reaches, for the main agent.
     impact: tuple[str, ...] = ()
@@ -250,33 +250,26 @@ def _impact(old: Graph, new: Graph, diff: GraphDiff) -> tuple[str, ...]:
     for node_id in diff.nodes.removed:
         affected = old.affected_by(node_id)
         parts = [f"removed {node_id}"]
-        readers = sorted({f"{sub.target_node}.{sub.target_port}" for sub in affected.subscriptions if sub.source_node == node_id})
-        if readers:
-            parts.append(f"inputs left without it: {', '.join(readers)}")
+        if affected.connections:
+            parts.append(f"no longer connected to it: {', '.join(old.peers_of(node_id))}")
         if affected.start_dependents:
             parts.append(f"start edges naming it: {', '.join(affected.start_dependents)}")
         lines.append("; ".join(parts))
     for record in diff.nodes.replaced:
         affected = new.affected_by(record.node)
-        readers = sorted({sub.target_node for sub in affected.subscriptions if sub.source_node == record.node})
         line = f"replaced {record.node}: {record.old_instance_id} -> {record.new_instance_id}"
-        if readers:
-            line += f"; {', '.join(readers)} read the new instance from now on"
+        if affected.connections:
+            line += f"; {', '.join(new.peers_of(record.node))} talk with the new instance from now on"
         if affected.start_dependents:
             line += f"; start edges on it wait for the new instance: {', '.join(affected.start_dependents)}"
         lines.append(line)
     for change in diff.nodes.modified:
         lines.append(f"modified {change.node}: {', '.join(change.fields)}")
-    for before, after in diff.subscriptions.rewired:
-        lines.append(
-            f"rewired {after.target_node}.{after.target_port}: {before.source_node}.{before.source_port} -> "
-            f"{after.source_node}.{after.source_port}, read from now on"
-        )
-    for sub in diff.subscriptions.added:
-        lines.append(f"connected {sub.source_node}.{sub.source_port} -> {sub.target_node}.{sub.target_port}")
-    for sub in diff.subscriptions.removed:
-        if sub.source_node not in diff.nodes.removed and sub.target_node not in diff.nodes.removed:
-            lines.append(f"disconnected {sub.source_node}.{sub.source_port} -> {sub.target_node}.{sub.target_port}")
+    for connection in diff.connections.added:
+        lines.append(f"connected {connection.node} and {connection.peer}")
+    for connection in diff.connections.removed:
+        if connection.node not in diff.nodes.removed and connection.peer not in diff.nodes.removed:
+            lines.append(f"disconnected {connection.node} and {connection.peer}")
     return tuple(lines)
 
 

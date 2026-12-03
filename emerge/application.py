@@ -214,7 +214,7 @@ class Application:
         """Build everything the conversation needs on its folder, then create or carry on its session."""
         folder = session_dir(self.workspace, session_id)
         config = self.config
-        storage = await open_storage(folder, port_buffer=config.runtime.port_buffer)
+        storage = await open_storage(folder)
         runtime: RuntimeService | None = None
         agent: MainAgent | None = None
         try:

@@ -9,7 +9,7 @@ Three sides that never call each other, and the files they share:
     errors        the errors all sides raise
 
 An environment (e.g. robot/robodojo/) subclasses `RobotDriver` to run its simulator, registered by name in
-`frontend/registry`, and may subclass `RobotClient` to give its nodes helpers for its own actions.
+`frontend/registry`.
 """
 
 from robot.base.client import RobotClient, body_names
@@ -24,13 +24,14 @@ from robot.base.frontend import (
     read_launch,
     record_launch,
 )
-from robot.base.simulation import ActionSpec, RobotDriver, SceneChoice, run_simulation
+from robot.base.simulation import ActionSpec, GripperPart, RobotDriver, SceneChoice, run_simulation
 
 __all__ = [
     "ActionSpec",
     "ArmBusy",
     "ArmHeld",
     "BodyViolation",
+    "GripperPart",
     "ManifestError",
     "Launch",
     "RobotClient",

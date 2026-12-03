@@ -1,13 +1,13 @@
 """The main agent: the orchestrator the user talks to. Nodes do the work; it plans and arranges them.
 
 It is assembled from the agent modules (`AgentLoop`, `ContextBuilder`, middleware, a `Toolset`) and
-stays resident while its session is open: it sleeps until something reaches its inbox, handles it
-as one turn, and sleeps again. It never blocks in a tool waiting for nodes; what happens in the run
-reaches it as notifications (see inbox.py).
+stays resident while its session is open: it sleeps until something that needs it reaches its inbox,
+handles it as one turn, and sleeps again. It never blocks in a tool waiting for nodes; what happens in
+the run reaches it as notifications, only some of which wake it (see inbox.py).
 
-- Preamble, built when the session starts and rebuilt only after compaction: the system text
+- Preamble, built when the session starts and rebuilt only when compaction summarizes: the system text
   (prompts/system.md, graph.md, the workspace's AGENTS.md and USER.md), then the workspace's global
-  memory (agent/memory.py). Edits to those files take effect at the next compaction or in a new
+  memory (agent/memory.py). Edits to those files take effect at the next summary or in a new
   session. What each tool does is not in it: every tool's definition says that itself (agent/tool.py).
 - Its task memory is the conversation's, in `task_memory/`: it changes it with the memory tools
   (tools_library/memory.py), and compaction keeps it word for word after the summary.
@@ -19,10 +19,8 @@ reaches it as notifications (see inbox.py).
 - Middleware, outermost first: `TurnControl` (so a turn can be interrupted), `StaleCallGuard` (a call
   the model decided on before the user's latest message or command does not run: the model decides
   again, having read it), `Approval` (the permission modes of agent/permissions.py: in `ask`, a call
-  that needs approval waits for the user), `PromptCacheKey`, compaction, and `RecentImages` (a request
-  carries only its most recent images, `config.agent.max_images` and `keep_images`, besides the preamble's;
-  innermost, so it works on the request compaction rebuilt). The side requests go through `RecentImages`
-  too.
+  that needs approval waits for the user), `PromptCacheKey` (the conversation's id), and compaction
+  (agent/context.py, the same as every agent's). The side requests go through `PromptCacheKey` too.
 - Tools are its own, the plain functions of agent/tools/, and those it takes from the library
   (emerge/tools_library/); each is handed the turn's `TurnContext`, whose `deps` is this conversation's
   `MainAgentDeps`. The interface asks the user through `approver`; without one, a call that needs
@@ -30,8 +28,9 @@ reaches it as notifications (see inbox.py).
 - A node's question (`ask_main_agent`) is answered on the side, like Claude Code's /btw: a request
   with the same prefix as the main conversation (system text, tool definitions, the messages done so
   far) plus the question, with tools turned off. It neither waits for nor interrupts the running
-  turn, and is never passed on to the user; the exchange is not written into the conversation, a
-  record of it goes through the inbox instead.
+  turn. Only the node gets the answer: neither the exchange nor a record of it enters the
+  conversation, so the main agent does not wake for it, and a later answer does not see an earlier
+  one. The interface shows the exchange from the `agent.fork` events.
 - Its own events (agent.*, tool.*, model.*) carry the current run's id, so they land in that run's
   trace; with no run they go to the session trace. The model events of side requests (a node's
   question, compaction) carry `side` in their payload.
@@ -40,13 +39,14 @@ reaches it as notifications (see inbox.py).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import logging
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from emerge.agent.context import ContextBuilder, Instruction, RequestBuilder, call_model
+from emerge.agent.context import Compactor, ContextBuilder, Instruction, RequestBuilder, call_model
 from emerge.agent.control import ControlAction, Controller, ControlResult, TurnControl
 from emerge.agent.inbox import Inbox, InboxItem, to_messages
 from emerge.agent.loop import AgentLoop, TurnResult
@@ -57,7 +57,7 @@ from emerge.agent.middleware import (
     CompactionMiddleware,
     MiddlewareChain,
     ModelHandler,
-    RecentImages,
+    PromptCacheKey,
     ToolHandler,
 )
 from emerge.agent.permissions import Approval, Approver, PermissionMode
@@ -114,8 +114,7 @@ STALE_CALL = (
 REOPENED = (
     "[Session reopened] This session was closed and has now been opened again. Runs that were open "
     "are carried on as reported below: nodes that had ended stay as they were, nodes that were running "
-    "start again as new instances, and questions the old instances left unanswered are void (a new "
-    "instance asks again if it needs to; do not answer the old ones)."
+    "start again as new instances."
 )
 REOPENED_TURN = (
     " This turn was in progress when the session closed. Everything it did before is above: do not "
@@ -151,45 +150,6 @@ class StaleCallGuard(AgentMiddleware):
         if stamp is not None and stamp != self.intent():
             return error_result(call.name, STALE_CALL)
         return await handler(ctx, call)
-
-
-class PromptCacheKey(AgentMiddleware):
-    """Marks requests with the session's cache key, so requests sharing a prefix share its cache.
-
-    Without a key, a request may be served where its prefix was never cached; with one, the main
-    conversation and the side requests answering node questions reuse the same cached prefix.
-    Compaction requests have a prefix of their own and are not marked. Each provider decides what
-    the key becomes: OpenAI sends it as `prompt_cache_key`, Anthropic needs no key.
-    """
-
-    def __init__(self, key: str | None) -> None:
-        self.key = key
-
-    async def before_model(self, ctx: TurnContext, request: ModelRequest) -> ModelRequest | None:
-        return with_cache_key(request, self.key)
-
-
-def with_cache_key(request: ModelRequest, key: str | None) -> ModelRequest:
-    return request.model_copy(update={"cache_key": key})
-
-
-class _Tagged:
-    """Emits through `target`, adding fields to every payload; marks the model events of side requests."""
-
-    def __init__(self, target: EventEmitter, **fields: Any) -> None:
-        self._target = target
-        self._fields = fields
-
-    async def emit(self, event: Event) -> None:
-        self.emit_nowait(event)
-
-    def emit_nowait(self, event: Event) -> None:
-        self._target.emit_nowait(dataclasses.replace(event, payload={**event.payload, **self._fields}))
-
-    def with_event_defaults(
-        self, *, run_id: str | None = None, node_id: str | None = None, acts_on_environment: bool | None = None
-    ) -> CallbackView:
-        return self._target.with_event_defaults(run_id=run_id, node_id=node_id, acts_on_environment=acts_on_environment)
 
 
 class _RunEvents:
@@ -267,7 +227,6 @@ class MainAgent:
         # After a reopen while idle: the note and the run info it was first shown with.
         self._reopen_note: str | None = None
         self._reopen_info: str | None = None
-        self._cache_key: str | None = None
 
     # -- what the user does -------------------------------------------------------
 
@@ -312,21 +271,22 @@ class MainAgent:
             self.session.set_intent(self.inbox.intent)
 
     def on_feedback(self, item: Feedback) -> None:
-        """What the runtime tells the main agent: a question is answered on the side, the rest queues."""
+        """What the runtime tells the main agent: a question is answered on the side, the rest goes to the
+        inbox, waking the agent if the item says so."""
         if self.session is None or self._status in ("detached", "closing"):
             return
         if item.kind == "ask":
-            task = asyncio.create_task(self._answer_node(item), name=f"main-agent-answer:{item.data.get('ask_id')}")
+            task = asyncio.create_task(self._answer_node(item), name=f"main-agent-answer:{item.ask_id}")
             self._forks.add(task)
             task.add_done_callback(self._forks.discard)
         else:
-            self.inbox.put_notice(item.text, run_id=item.run_id)
+            self.inbox.put_notice(item.text, run_id=item.run_id, wakes=item.wakes)
 
     async def wait_until_idle(self, timeout: float | None = None) -> None:
-        """Until the agent sleeps with nothing waiting and no question being answered."""
+        """Until the agent sleeps with nothing waiting that would wake it, and no question being answered."""
 
         async def settled() -> None:
-            while not (self._status == "sleeping" and not len(self.inbox) and not self._forks):
+            while not (self._status == "sleeping" and not self.inbox.waking and not self._forks):
                 await asyncio.sleep(0.05)
 
         await asyncio.wait_for(settled(), timeout)
@@ -381,26 +341,18 @@ class MainAgent:
             on_change=self._permissions_changed,
             on_event=lambda **payload: self._emit(AGENT_APPROVAL, **payload),
         )
-        compaction = CompactionMiddleware(
-            self._side_client("compaction"),
-            self.context,
-            self.history,
-            self.builder,
-            task_memory=task_memory,
-            max_context_tokens=self.config.agent.max_context_tokens,
-            compact_threshold=self.config.agent.compact_threshold,
-        )
-        self.recent_images = RecentImages(limit=self.config.agent.max_images, keep=self.config.agent.keep_images)
-        # Keyed per session: one conversation, one cached prefix.
-        self._cache_key = session.id
+        settings = self.config.agent.compaction
+        compactor = Compactor(self.client, self.context, self.tools, settings, task_memory=task_memory)
+        compaction = CompactionMiddleware(compactor, self.history, self.builder, callbacks=self.events)
+        # Keyed per conversation: the main conversation, the side requests answering node questions and the
+        # summary requests of compaction share one cached prefix.
+        self.cache_key = PromptCacheKey(session.id)
         self.loop = AgentLoop(
             self.client,
             self.tools,
             self.builder,
             self.history,
-            MiddlewareChain(
-                [self.turns, guard, self.approval, PromptCacheKey(self._cache_key), compaction, self.recent_images]
-            ),
+            MiddlewareChain([self.turns, guard, self.approval, self.cache_key, compaction]),
             TurnLimits.from_config(self.config.agent.limits),
             callbacks=self.events,
             stream=self.stream,
@@ -467,10 +419,7 @@ class MainAgent:
             await self.inbox.wait()
             if self._status == "closing":
                 break
-            messages = self._admit(self.inbox.take())
-            if not messages:
-                continue
-            await self._run_turn(messages, continued=False)
+            await self._run_turn(self._admit(self.inbox.take()), continued=False)
 
     async def _run_turn(self, messages: Message | list[Message], *, continued: bool) -> None:
         session = self._require_session()
@@ -529,9 +478,9 @@ class MainAgent:
     # -- a node's question, answered on the side --------------------------------------
 
     async def _answer_node(self, item: Feedback) -> None:
-        ask_id = str(item.data.get("ask_id"))
-        question = str(item.data.get("question", ""))
-        node_id = item.node_id or "?"
+        # An `ask` names its node and its question's id.
+        assert item.node_id is not None and item.ask_id is not None
+        ask_id, question, node_id = item.ask_id, item.text, item.node_id
         who = self._describe_node(item.run_id, node_id)
         self._emit(AGENT_FORK, phase="started", ask_id=ask_id, node_id=node_id, question=question)
         request = self.fork_request(
@@ -541,35 +490,26 @@ class MainAgent:
             "the node carries on with whatever you answer."
         )
         try:
-            response = await call_model(self._side_client("fork"), request, stream=self.stream)
+            response = await call_model(self.client.for_side("fork"), request, stream=self.stream)
             self._add_usage(response.usage)
             answer = response.message.text.strip() or "(no answer)"
         except ModelError as e:
             answer = f"The main agent could not answer just now ({e}). Carry on with your own best judgement."
-        try:
+        # A question no longer waiting (its node ended or was replaced) has no one left to take the answer.
+        with contextlib.suppress(RuntimeControlError):
             await self.runtime.answer(ask_id, answer)
-            delivered = ""
-        except RuntimeControlError:
-            delivered = " The node did not get it: its question was no longer waiting (it ended or was replaced)."
-        self.inbox.put_qa(
-            f"{who} asked (question {ask_id}): {question}\n"
-            f"You answered on the side, from this conversation and without tools: {answer}{delivered}\n"
-            "Keep what you do next consistent with this answer.",
-            run_id=item.run_id,
-        )
         self._emit(AGENT_FORK, phase="answered", ask_id=ask_id, node_id=node_id, question=question, answer=answer)
 
     def fork_request(self, text: str) -> ModelRequest:
         """The main conversation's request as of now, ending with `text`, with tools turned off.
 
         Same system text, same tool definitions, the messages done so far: a reply whose tool calls
-        are still being answered is left out, so the prefix is the request that produced it. Its images
-        go as that request sent them (`RecentImages`).
+        are still being answered is left out, so the prefix is the request that produced it.
         """
         request = self.builder.build()
         messages = _answered(request.messages)
         request = request.model_copy(update={"messages": [*messages, Message.user(text)], "tool_choice": "none"})
-        return with_cache_key(self.recent_images.apply(request), self._cache_key)
+        return self.cache_key.apply(request)
 
     def _describe_node(self, run_id: str, node_id: str) -> str:
         try:
@@ -621,20 +561,6 @@ class MainAgent:
         return "\n".join(lines)
 
     # -- plumbing ---------------------------------------------------------------------------
-
-    def _side_client(self, side: str) -> ModelClient:
-        """The main client's connection, its model events marked `side` ("fork", "compaction").
-
-        A side request streams its own tokens; the mark keeps them apart from the main agent's
-        reply wherever the events are shown.
-        """
-        return ModelClient(
-            self.client.provider,
-            model=self.client.model,
-            retry=self.client.retry,
-            limiter=self.client.limiter,
-            callbacks=_Tagged(self.events, side=side),
-        )
 
     def _permissions_changed(self, mode: PermissionMode, allowed: frozenset[str]) -> None:
         if self.session is not None:

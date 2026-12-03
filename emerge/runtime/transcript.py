@@ -8,15 +8,17 @@ kept, so the interface and a node's log cannot tell different stories.
     role                 what it is                                                made from
     thinking, assistant  a reply of the agent's model, whole: reasoning, text      agent.message (assistant)
     call, result         a tool call with its arguments; what the tool returned    tool.started, tool.finished
+    compacted            its history was compacted: how, and the tokens saved      agent.compacted
 
 `agent_entries` makes these. A node's transcript (`node_entries`) holds, besides, what the node took
 part in:
 
-    input                what began its agent's turn: its task                     agent.message (user)
-    received             what reached it: a message or an answer from the main     node.main_agent_message,
-                         agent, a message on one of its inputs                     node.answer, port.received
-    sent                 what it sent: a question or a report to the main agent,   node.ask, node.report,
-                         a message on one of its outputs                           port.published
+    input                what its agent was told that is no message: its task,     agent.message (user)
+                         a note on the nodes connected to it
+    received             what reached it: a message from the main agent or from    node.message, node.answer
+                         a node connected to it, an answer from the main agent
+    sent                 what it sent: a message to a node connected to it, a      node.message_sent,
+                         question or a report to the main agent                    node.ask, node.report
     log                  a log record of its process: what its code logged or      node.log
                          printed, a warning, a traceback
     state                it started, paused, resumed, was asked to stop, ended     node.state, node.stale
@@ -93,12 +95,19 @@ def result_entry(call_id: str, tool: str, content: str, images: list[str], is_er
 
 
 def agent_entries(event: Event) -> list[Entry]:
-    """The entries an event of an agent makes: a reply of its model, whole, and its tool calls."""
+    """The entries an event of an agent makes: a reply of its model, whole, its tool calls, and its compactions."""
     kind, payload = event.type, event.payload
     if kind == EventType.AGENT_MESSAGE and payload.get("role") == "assistant":
         return reply_entries(payload.get("text", ""), payload.get("reasoning", ""), event.timestamp)
     if kind == EventType.TOOL_STARTED:
         return [call_entry(payload["call_id"], payload["tool"], payload.get("arguments") or {}, event.timestamp)]
+    if kind == EventType.AGENT_COMPACTED:
+        how = (
+            "cleared older tool results and images" if payload["how"] == "cleared"
+            else "summarized what came before its last replies"
+        )
+        text = f"compacted: {how}, about {payload['freed']} of {payload['before']} tokens"
+        return [{"role": "compacted", "text": text, "time": event.timestamp}]
     if kind == EventType.TOOL_FINISHED:
         return [
             result_entry(
@@ -118,21 +127,16 @@ def node_entries(event: Event) -> list[Entry]:
     kind, payload, at = event.type, event.payload, event.timestamp
     if kind == EventType.AGENT_MESSAGE and payload.get("role") == "user":
         return [{"role": "input", "text": payload.get("text", ""), "time": at}]
-    if kind == EventType.NODE_MAIN_AGENT_MESSAGE:
-        return [_exchange("received", MAIN_AGENT_ID, "message", payload, at)]
+    if kind == EventType.NODE_MESSAGE:
+        return [_exchange("received", payload["sender"], "message", payload, at)]
+    if kind == EventType.NODE_MESSAGE_SENT:
+        return [_exchange("sent", payload["to"], "message", payload, at)]
     if kind == EventType.NODE_ANSWER:
         return [_exchange("received", MAIN_AGENT_ID, "answer", {"text": payload.get("answer", "")}, at)]
-    if kind == EventType.PORT_RECEIVED:
-        what = f"input {payload['port']} · v{payload['version']}"
-        return [_exchange("received", payload["source"], what, payload, at)]
     if kind == EventType.NODE_ASK:
         return [_exchange("sent", MAIN_AGENT_ID, "question", {"text": payload.get("question", "")}, at)]
     if kind == EventType.NODE_REPORT:
         return [_exchange("sent", MAIN_AGENT_ID, "report", payload, at)]
-    if kind == EventType.PORT_PUBLISHED:
-        readers = ", ".join(payload.get("to", [])) or "no reader"
-        what = f"output {payload['port']} · v{payload['version']}"
-        return [_exchange("sent", readers, what, payload, at)]
     if kind == EventType.NODE_LOG:
         return [{"role": "log", **{key: payload[key] for key in ("level", "logger", "message")}, "time": at}]
     if kind == EventType.NODE_STATE or (kind == NODE_STALE and payload.get("kind") == "state"):
@@ -195,6 +199,8 @@ def entry_heading(entry: Entry) -> str:
             return f"{level}{entry['logger']}: {first}"
         case "state":
             return f"{STATE_MARKS[entry['state']]} {entry['text']}"
+        case "compacted":
+            return f"◇ {entry['text']}"
         case _:
             return "event"
 
@@ -211,7 +217,7 @@ def entry_body(entry: Entry) -> str:
             lines = [entry["text"]] if entry["text"] else []
             if entry["data"] is not None:
                 lines.append("data: " + json.dumps(entry["data"], ensure_ascii=False))
-            lines += [f"ref: {ref['producer_instance']}/{ref['port']}/{ref['key']}" for ref in entry["refs"]]
+            lines += [f"ref: {ref['producer_instance']}/{ref['folder']}/{ref['key']}" for ref in entry["refs"]]
             return "\n".join(lines)
         case "log":
             return entry["message"].partition("\n")[2]

@@ -5,7 +5,7 @@ from emerge.agent.context import ContextBuilder, Compactor, RequestBuilder, call
 from emerge.agent.loop import AgentLoop, FinishReason, TurnResult
 from emerge.agent.memory import MemoryKind, TaskMemory, load_global_memory
 from emerge.agent.messages import History, HistoryListener, Turn
-from emerge.agent.middleware import AgentMiddleware, CompactionMiddleware, MiddlewareChain, RecentImages
+from emerge.agent.middleware import AgentMiddleware, CompactionMiddleware, MiddlewareChain, PromptCacheKey
 from emerge.agent.permissions import PERMISSION_MODES, Approval, ApprovalRequest, Approver, Decision, PermissionMode
 from emerge.agent.skills import Skill, SkillStore, make_use_skill_tool
 from emerge.agent.state import TurnContext, TurnLimits
@@ -20,7 +20,6 @@ if TYPE_CHECKING:
         AGENT_PERMISSIONS,
         AGENT_TURN,
         MainAgent,
-        PromptCacheKey,
         StaleCallGuard,
     )
     from emerge.agent.control import ControlAction, Controller, ControlResult, TurnControl
@@ -38,7 +37,6 @@ _MAIN_AGENT = {
         "AGENT_PERMISSIONS",
         "AGENT_TURN",
         "MainAgent",
-        "PromptCacheKey",
         "StaleCallGuard",
     ),
     "emerge.agent.control": ("ControlAction", "ControlResult", "Controller", "TurnControl"),
@@ -88,7 +86,6 @@ __all__ = [
     "MiddlewareChain",
     "PermissionMode",
     "PromptCacheKey",
-    "RecentImages",
     "RequestBuilder",
     "Session",
     "Skill",

@@ -3,16 +3,21 @@
 The supervisor starts every node without a start edge at once and every other one when
 `start_status` (graph/graph.py, the one place the rule lives) says an edge fired. Each state change
 goes through the bus: written to Storage, stamped, announced as `node.state`. When the current
-instance of a node ends, the inputs it feeds are closed, its unanswered questions are voided, and
-the nodes that now can never start are marked skipped. A node that ended is never started again.
+instance of a node ends, its unanswered questions are voided and the nodes that now can never start
+are marked skipped. A node that ended is never started again.
+
+Messages to a node pass the supervisor first (`deliver`), from the main agent or from a node: it knows
+which nodes are connected, which have ended and what requests each takes. Every running node knows
+the nodes connected to it (`Peer`): it is told at launch, and told again whenever that changes, by a
+graph change or by one of them starting or ending, before anything else can reach it.
 
 Graph changes go through `apply_patch`: it checks a whole patch against the node states of that
-moment and carries it out under the same lock, touching only the nodes and inputs the change names.
+moment and carries it out under the same lock, touching only the nodes and connections the change names.
 `continue_run` starts a supervisor on what Storage holds for a run whose session was closed, instead
 of on a fresh graph. A whole run can be paused: nodes started while it is (by a start edge, a
 commit, a replacement) start paused too.
 
-The single-step operations further down (add, remove, rewire, replace) each adopt a whole new graph
+The single-step operations further down (add, remove, replace) each adopt a whole new graph
 and fit a change that touches one thing; a patch with more in it goes through `apply_patch`.
 """
 
@@ -26,14 +31,16 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from pydantic import ValidationError
+
 from emerge.callbacks import EventEmitter
 from emerge.config import WorkspaceConfig
 from emerge.exceptions import RuntimeControlError
 from emerge.graph.graph import Graph, NodeSpec, Replacement, StartStatus, start_status
 from emerge.graph.patch import Edit, GraphDiff, GraphPatch, apply_graph_patch, diff_graphs
-from emerge.graph.ports import MainAgentMessage, Ref, thaw
+from emerge.graph.messages import NodeMessage, Peer, Ref, thaw
 from emerge.graph.registry import NodeRegistry, get_active_registry
-from emerge.runtime.bus import MessageBus, input_message
+from emerge.runtime.bus import MessageBus, peers_message
 from emerge.runtime.policies import StopPolicy
 from emerge.runtime.process import NodeLaunch, NodeProcess
 from emerge.runtime.state import REPLACEABLE_STATES, LifecycleState, NodeRuntimeState
@@ -104,8 +111,7 @@ class ContinueExecution:
 class Supervisor:
     """Runs one run's graph: one process per started node, one bus between them and the main process.
 
-    `storage` must be opened with the same port buffer as `config.runtime.port_buffer`, and the run
-    must already exist in it. `on_idle` is called (a coroutine is scheduled) each time the run
+    The run must already exist in `storage`. `on_idle` is called (a coroutine is scheduled) each time the run
     settles: every node of the graph has reached a terminal state and no node process is left.
     """
 
@@ -133,8 +139,6 @@ class Supervisor:
         self._acts_on_environment: dict[str, bool] = {}
         # Started instances whose process has not been reaped yet, by instance id.
         self._processes: dict[str, NodeProcess] = {}
-        # Inputs whose source node was removed: closed, and without a source until rewired.
-        self._orphaned: set[tuple[str, str]] = set()
         # Nodes whose new instance must not start yet: the old process is still stopping.
         self._holding: set[str] = set()
         # The whole run is paused: every node started meanwhile starts paused.
@@ -143,6 +147,8 @@ class Supervisor:
         self._start_paused: set[str] = set()
         # Instances started paused that have not been resumed yet; ready, they go to paused.
         self._launch_paused: set[str] = set()
+        # The peers each started instance was last told of, by instance id.
+        self._told_peers: dict[str, tuple[Peer, ...]] = {}
         self._ops = asyncio.Lock()
         self._idle = asyncio.Event()
         self._shutting_down = False
@@ -199,7 +205,7 @@ class Supervisor:
         if self._bus is not None:
             raise RuntimeControlError("this supervisor has already started a run")
         self.run_id = run_id
-        bus = MessageBus(run_id, self.storage, self.callbacks, port_buffer=self.config.runtime.port_buffer)
+        bus = MessageBus(run_id, self.storage, self.callbacks)
         bus.lifecycle = self
         await bus.start()
         self._bus = bus
@@ -221,10 +227,10 @@ class Supervisor:
         """Carry on a run whose session was closed, from the node states Storage kept for it.
 
         A node that had ended stays as it is, outcome included, and its record is not rewritten: its
-        outcome counts for start edges as before, and inputs it fed are closed. A node that was
-        running (starting, running, paused) gets a new instance at the next graph version, through
-        a replacement, and starts from scratch; its old instance is recorded as stopped, which, as
-        for any replaced instance, fires no start edge and closes no input. A node that was
+        outcome counts for start edges as before. A node that was running (starting, running, paused)
+        gets a new instance at the next graph version, through a replacement, and starts from scratch;
+        its old instance is recorded as stopped, which, as for any replaced instance, fires no start
+        edge. A node that was
         stopping is recorded as stopped and not started again. A node that had not started waits
         as before and starts at once if its start edges allow. With `paused` the run continues
         paused, and so does a node that was paused when the session closed.
@@ -232,7 +238,7 @@ class Supervisor:
         if self._bus is not None:
             raise RuntimeControlError("this supervisor has already started a run")
         self.run_id = run_id
-        bus = MessageBus(run_id, self.storage, self.callbacks, port_buffer=self.config.runtime.port_buffer)
+        bus = MessageBus(run_id, self.storage, self.callbacks)
         bus.lifecycle = self
         await bus.start()
         self._bus = bus
@@ -386,7 +392,7 @@ class Supervisor:
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
-    ) -> MainAgentMessage:
+    ) -> NodeMessage:
         """Deliver a main-agent message to the node's current instance; refused once the node has ended."""
         _, message, _ = await self.deliver(node_id, text=text, data=data, refs=refs)
         return message
@@ -398,15 +404,56 @@ class Supervisor:
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
-    ) -> tuple[NodeRuntimeState, MainAgentMessage, bool]:
-        """`send_to_node`, also telling which instance got it and whether it waits for that one to start."""
+        sender: NodeProcess | None = None,
+    ) -> tuple[NodeRuntimeState, NodeMessage, bool]:
+        """Hand a message to the node's current instance: the main agent's, or, with `sender`, one from that
+        node process. Also tells which instance got it and whether it waits for that one to start.
+
+        Refused once the node has ended. The main agent's is refused for a node that takes requests: those
+        come from the nodes connected to it. A node's is refused when its instance has been replaced meanwhile,
+        when the two are not connected, and, for a node that takes requests, when `data` is not one.
+        """
         async with self._ops:
             record = self._require_current(node_id)
             if record.terminal:
                 raise RuntimeControlError(f"node {node_id!r} is {record.state}; the message was not delivered")
+            spec = self._graph.node(node_id)
+            assert spec is not None
+            request = self.registry.require_entry(spec.type, spec.code).request_model
+            if sender is None and request is not None:
+                raise RuntimeControlError(
+                    f"node {node_id!r} takes requests from the nodes connected to it, not messages from you; "
+                    "the message was not delivered"
+                )
+            if sender is not None:
+                # It may have been replaced while the message waited for the lock: an old instance says nothing.
+                if not self._graph.is_current(sender.node_id, sender.instance_id):
+                    raise RuntimeControlError(f"{sender.instance_id} has been replaced; the message was not delivered")
+                peers = self._graph.peers_of(sender.node_id)
+                if node_id not in peers:
+                    raise RuntimeControlError(
+                        f"node {node_id!r} is not connected to {sender.node_id!r}; "
+                        f"the nodes connected to it: {list(peers)}"
+                    )
+                if request is not None:
+                    try:
+                        request.model_validate(data if data is not None else {})
+                    except ValidationError as e:
+                        problems = "; ".join(
+                            f"{'.'.join(map(str, item['loc'])) or 'data'}: {item['msg']}" for item in e.errors()
+                        )
+                        raise RuntimeControlError(
+                            f"node {node_id!r} takes requests, and this data is not one: {problems}"
+                        ) from None
             queued = self.bus.current_process(node_id) is None
-            message = await self.bus.deliver_main_agent_message(
-                node_id, record.instance_id, self._acts_on_environment[record.instance_id], text=text, data=data, refs=refs
+            message = await self.bus.deliver(
+                sender,
+                node_id,
+                record.instance_id,
+                self._acts_on_environment[record.instance_id],
+                text=text,
+                data=data,
+                refs=refs,
             )
             return record, message, queued
 
@@ -417,8 +464,8 @@ class Supervisor:
         """Stop every node process and close the bus.
 
         With `closing=True` (the session is being closed) the processes stop the same way, but none
-        of it is recorded: Storage keeps each node in the state it had before, no start edge fires,
-        no input closes and nothing is announced, so reopening the session can carry on from there.
+        of it is recorded: Storage keeps each node in the state it had before, no start edge fires and
+        nothing is announced, so reopening the session can carry on from there.
         """
         if self._bus is None:
             return
@@ -442,8 +489,7 @@ class Supervisor:
         the difference names is touched; a running node it does not name keeps its process and
         instance. A replaced node's old process is asked to stop and the call returns without
         waiting for it; the new instance starts once that process is gone, paused if the old one
-        was. Every input whose source changed hears of it once, about its source in the new graph.
-        Nodes added are all registered before start edges are judged, once for the whole patch.
+        was. Nodes added are all registered before start edges are judged, once for the whole patch.
         """
         async with self._ops:
             if self._shutting_down:
@@ -457,9 +503,6 @@ class Supervisor:
             if on_commit is not None:
                 await on_commit(old, new, patch, diff)
             self._set_graph(new)
-            # Before anything awaits: a message the bus routes by the new graph must reach a node
-            # after it has heard of its new source.
-            self._renotify_inputs(old, new, diff)
             for node_id in diff.nodes.removed:
                 spec = old.node(node_id)
                 assert spec is not None
@@ -507,33 +550,10 @@ class Supervisor:
                 raise RuntimeControlError(f"node {node_id!r} is {record.state}; only a pending node can be removed, stop it instead")
             if graph.node(node_id) is not None:
                 raise RuntimeControlError(f"the graph given still holds {node_id!r}")
-            fed = [sub for sub in self._graph.subscriptions if sub.source_node == node_id]
             self._set_graph(graph)
             # Never started, never will: the record ends here, under its own instance id.
             await self._set_state(record.instance_id, _S.SKIPPED)
-            for sub in fed:
-                self._orphaned.add((sub.target_node, sub.target_port))
-                target = self.bus.current_process(sub.target_node)
-                if target is not None:
-                    target.send(input_message(sub.target_port, None, True))
             await self._advance()
-
-    async def rewire(self, graph: Graph, node_id: str, port: str) -> None:
-        """Adopt `graph`, in which input `node_id.port` reads from a different output (or none).
-
-        The node goes on with what the new source publishes from now on; a wait or an iteration in
-        progress does not end. The input is closed if the new source has ended.
-        """
-        async with self._ops:
-            if graph.node(node_id) is None:
-                raise RuntimeControlError(f"no node {node_id!r} in the graph given")
-            # No await between adopting the graph and telling the node: a message the bus routes by
-            # the new graph must reach the node after it has heard of the new source.
-            self._set_graph(graph)
-            self._orphaned.discard((node_id, port))
-            target = self.bus.current_process(node_id)
-            if target is not None:
-                target.send(input_message(port, **self._input_state(node_id, port, from_now=True)))
 
     async def update_start_edges(self, graph: Graph, node_id: str) -> StartStatus | None:
         """Adopt `graph`, in which a pending node's start edges changed, and check them right away.
@@ -560,8 +580,7 @@ class Supervisor:
 
         `graph` is the committed version holding `new_spec`; without one, the current graph with the
         spec swapped in is used. The old process ends by the ordinary stop procedure, and how it ends
-        is recorded under the old instance only: its subscribers' inputs stay open and nothing waiting
-        on the node hears of it. The new instance starts once the old process is gone, if the node
+        is recorded under the old instance only: nothing waiting on the node hears of it. The new instance starts once the old process is gone, if the node
         had started; a pending node only changes its registration.
         """
         async with self._ops:
@@ -628,6 +647,40 @@ class Supervisor:
     def _set_graph(self, graph: Graph) -> None:
         self._graph = graph
         self.bus.graph = graph
+        self._tell_peers()
+
+    def _peers(self, node_id: str) -> tuple[Peer, ...]:
+        """The nodes connected to `node_id` in the current graph, as it is told of them."""
+        peers = []
+        for peer in self._graph.peers_of(node_id):
+            spec = self._graph.node(peer)
+            assert spec is not None
+            entry = self.registry.find_entry(spec.type, spec.code)
+            # A node added by the change being carried out has no record yet: it has not started.
+            record = self._records.get(spec.instance_id)
+            ended = record is not None and record.terminal
+            started = record is not None and record.state is not _S.PENDING
+            peers.append(
+                Peer(
+                    node=peer,
+                    type=spec.type,
+                    description=spec.description,
+                    request=entry.request_schema if entry is not None else None,
+                    state="ended" if ended else "running" if started else "pending",
+                    outcome=record.outcome if ended else None,
+                    reason=(record.reason or record.error) if ended else None,
+                )
+            )
+        return tuple(peers)
+
+    def _tell_peers(self) -> None:
+        """Tell every running node of its peers, where they changed since it was last told."""
+        for spec in self._graph.nodes:
+            process = self.bus.current_process(spec.id)
+            peers = self._peers(spec.id)
+            if process is not None and peers != self._told_peers.get(spec.instance_id):
+                process.send(peers_message(peers))
+                self._told_peers[spec.instance_id] = peers
 
     def _current(self, node_id: str) -> NodeRuntimeState | None:
         spec = self._graph.node(node_id)
@@ -645,43 +698,6 @@ class Supervisor:
     def _ended(self) -> dict[str, str | None]:
         # Every node whose current instance is over, with its outcome; None for all but finished ones.
         return {record.node_id: record.outcome for record in self._current_records() if record.terminal}
-
-    def _input_state(self, node_id: str, port: str, *, from_now: bool = False) -> dict[str, Any]:
-        """What an input looks like now. `from_now`: it was just rewired, and reads only what its source
-        publishes from here on."""
-        sub = self._graph.source_of(node_id, port)
-        if sub is None:
-            return {"source": None, "closed": (node_id, port) in self._orphaned, "start": None}
-        # A source added by the change being carried out has no record yet; it is open.
-        source = self._current(sub.source_node)
-        return {
-            "source": f"{sub.source_node}.{sub.source_port}",
-            "closed": source is not None and source.terminal,
-            "start": self.bus.latest_version(sub.source_node, sub.source_port) if from_now else None,
-        }
-
-    def _renotify_inputs(self, old: Graph, new: Graph, diff: GraphDiff) -> None:
-        """Tell each running node about every input of its whose source changed, once per input."""
-        removed = set(diff.nodes.removed)
-        # Input -> the subscription it had before, None if it had none.
-        changed: dict[tuple[str, str], Any] = {}
-        for sub in diff.subscriptions.added:
-            changed.setdefault((sub.target_node, sub.target_port), None)
-        for sub in diff.subscriptions.removed:
-            changed[(sub.target_node, sub.target_port)] = sub
-        for before, _ in diff.subscriptions.rewired:
-            changed[(before.target_node, before.target_port)] = before
-        for (node_id, port), before in changed.items():
-            if new.node(node_id) is None:
-                continue
-            if new.source_of(node_id, port) is None and before is not None and before.source_node in removed:
-                # Its source went away and nothing replaced it: closed, until it is wired again.
-                self._orphaned.add((node_id, port))
-            else:
-                self._orphaned.discard((node_id, port))
-            target = self.bus.current_process(node_id)
-            if target is not None:
-                target.send(input_message(port, **self._input_state(node_id, port, from_now=True)))
 
     async def _swap_instance(self, record: Replacement, graph: Graph) -> bool:
         """Put the new instance of a replaced node in place; True if it waits for the old process."""
@@ -747,6 +763,9 @@ class Supervisor:
             current=self._graph.is_current(new.node_id, instance_id),
         )
         self._records[instance_id] = new
+        # The nodes connected to it see it start and end: until it starts what they send it waits for
+        # it, and once it has ended nothing reaches it.
+        self._tell_peers()
 
     async def _advance(self) -> None:
         """Apply `start_status`: skip what can never start, start what may start now."""
@@ -755,7 +774,6 @@ class Supervisor:
             record = self._current(node_id)
             if record is not None and record.state is _S.PENDING and verdict is StartStatus.NEVER:
                 await self._set_state(record.instance_id, _S.SKIPPED)
-                self._close_inputs_fed_by(node_id)
         if not self._shutting_down:
             for node_id, verdict in status.items():
                 record = self._current(node_id)
@@ -785,11 +803,10 @@ class Supervisor:
                 locator=entry.locator.to_dict(),
                 params=thaw(spec.params),
                 description=spec.description,
-                inputs={port.name: self._input_state(node_id, port.name) for port in entry.inputs},
+                peers=[peer.model_dump(mode="json") for peer in self._peers(node_id)],
                 workspace=str(self.config.workspace),
                 session_dir=str(self.storage.session_dir),
                 config=self.config.model_dump(mode="json"),
-                port_buffer=self.config.runtime.port_buffer,
                 paused=paused,
             )
             process = NodeProcess(launch, acts_on_environment=entry.acts_on_environment)
@@ -798,9 +815,10 @@ class Supervisor:
             # An unknown type or a process that could not be spawned: nothing of the node ran.
             await self._set_state(instance_id, _S.STARTING)
             await self._set_state(instance_id, _S.FAILED, error=f"cannot start: {type(e).__name__}: {e}")
-            await self._on_current_ended(node_id)
+            await self._advance()
             return
         self._processes[instance_id] = process
+        self._told_peers[instance_id] = self._peers(node_id)
         if paused:
             self._launch_paused.add(instance_id)
         await self.bus.attach(process)
@@ -845,7 +863,7 @@ class Supervisor:
         await self._set_state(instance_id, state, outcome=outcome, reason=reason, error=error)
         await self.bus.void_asks(instance_id)
         if self._graph.is_current(process.node_id, instance_id):
-            await self._on_current_ended(process.node_id)
+            await self._advance()
 
     def _final_state(self, process: NodeProcess) -> tuple[LifecycleState, str | None, str, str | None]:
         # The same rules for every node: `acts_on_environment` is only a mark, it does not
@@ -872,17 +890,6 @@ class Supervisor:
         if report["result"] == "stopped":
             return _S.STOPPED, None, "", report.get("error")
         return _S.FAILED, None, "", report.get("error")
-
-    async def _on_current_ended(self, node_id: str) -> None:
-        self._close_inputs_fed_by(node_id)
-        await self._advance()
-
-    def _close_inputs_fed_by(self, node_id: str) -> None:
-        for sub in self._graph.subscriptions:
-            if sub.source_node == node_id:
-                target = self.bus.current_process(sub.target_node)
-                if target is not None:
-                    target.send(input_message(sub.target_port, f"{node_id}.{sub.source_port}", True))
 
     def _check_idle(self) -> None:
         # Idle means settled: every node's current instance has ended and every node process is

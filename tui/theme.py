@@ -46,6 +46,7 @@ def style(light: bool = False) -> Style:
             "diff.remove": c["bad"],
             "notice": c["info"],
             "fork": "#d8a7ff",
+            "compacted": c["muted"],
             # in a node's transcript: what reached it, what it sent, its log records, its own events
             "received": f"{c['info']} bold",
             "received.body": c["info"],
@@ -58,6 +59,7 @@ def style(light: bool = False) -> Style:
             "system": c["muted"],
             "system.session": f"{c['accent']} bold",
             "system.robot": f"{c['info']} bold",
+            "system.services": f"{c['good']} bold",
             "system.warn": c["warn"],
             "system.error": f"{c['bad']} bold",
             # sidebar

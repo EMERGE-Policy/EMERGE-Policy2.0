@@ -10,8 +10,9 @@ The conversation pane shows the main agent's transcript, where every node of the
 ending takes a line. `/view <node>` switches it to that node's own transcript, as detailed as the main
 agent's and telling what the node's log tells (emerge/runtime/transcript.py): its agent's thinking, replies
 and tool calls, its log records, its changes of state, and, set off in colors of their own, what reached it
-(its task, the main agent's messages and answers, messages on its inputs) and what it sent (questions,
-reports, messages on its outputs). What the node did before the screen opened comes from the run's trace.
+(its task, the messages and answers of the main agent and of the nodes connected to it) and what it sent
+(questions, reports, messages to the nodes connected to it). What the node did before the screen opened
+comes from the run's trace.
 `/view main_agent` switches back.
 
 Control: `/stop`, `/pause`, `/resume` (the whole run, or one node) and `/interrupt` (the main
@@ -28,6 +29,12 @@ started again, since a simulator cannot restart within its own process. Switchin
 first. Once a simulation's first snapshot is out, the transcript says it is up, with its bodies. A
 simulation whose process ends before that did not start: the transcript says so in red, with where its log is. Not by the exit code: a simulator may end the process itself
 while closing (Isaac Sim does), so a failed start can exit with 0.
+
+The model services (model_services/): the TUI starts every service of model_services/config.json when it opens,
+in the background, and stops the ones it started when it quits; a service already running is used as it is. The
+transcript says as each one is ready, or fails or goes down, with where its output is: the workspace's
+model_services/<service>.log. They are the workspace's, not a conversation's: switching conversations leaves them
+running.
 
 Permissions (emerge/agent/permissions.py): in the `ask` mode a call that acts on the real world (sending
 the robot actions, committing nodes that act on the environment) waits while the palette asks: allow it
@@ -73,6 +80,7 @@ from emerge.graph.visualization import to_text
 from emerge.runtime import STATE_MARKS, VALUES_EVENT, Transcript, entry_body, entry_heading
 from emerge.runtime.run import ENDED_STATUSES
 from emerge.storage.artifacts import node_dir, run_dir, trace_file
+from model_services import ModelServices, ServiceStatus
 from robot import Launch, SimulationPhase, SimulationProcess, body_names, read_launch, record_launch
 from tui.onboarding import Cancelled, Option, ask_choice, choose_robot, prepare_workspace
 from tui.selection import CopyTextArea, TerminalClipboard
@@ -116,6 +124,8 @@ COMMANDS = [
 
 # The TUI's own settings in the workspace: theme and sidebar.
 PREFERENCES_FILE = ".tui.json"
+# The workspace's folder for the model services' output, one log a service.
+MODEL_SERVICES_DIR = "model_services"
 
 
 class TuiEvents(CallbackHandler):
@@ -190,6 +200,8 @@ class WorkspaceApp:
         # The open conversation's simulation, when it has one, and its phase at the last look.
         self.simulation: SimulationProcess | None = None
         self._simulation_phase: SimulationPhase | None = None
+        # The model services, for as long as the screen is open; their output goes to the workspace.
+        self.model_services = ModelServices(self.workspace / MODEL_SERVICES_DIR)
         self._followed: str | None = None
         self._follow_task: asyncio.Task[None] | None = None
         self._render_cache: dict[int, tuple[Any, list[tuple[str, str]]]] = {}
@@ -259,6 +271,7 @@ class WorkspaceApp:
         level = root.level
         root.setLevel(min(level, logging.INFO) if level else logging.INFO)
         ticker = asyncio.create_task(self._tick())
+        services = asyncio.create_task(self._watch_model_services())
         try:
             with patch_stdout(raw=True):
                 await self.application.run_async()
@@ -268,13 +281,18 @@ class WorkspaceApp:
             for handler in streams:
                 root.addHandler(handler)
             ticker.cancel()
-            await asyncio.gather(ticker, return_exceptions=True)
+            services.cancel()
+            await asyncio.gather(ticker, services, return_exceptions=True)
             # Nobody is left to answer once the screen is gone.
             self.app.set_approver(None)
             await asyncio.gather(*self._tasks, return_exceptions=True)
             await self._unfollow()
             await self.app.aclose()
             await self.stop_robot()
+            # The services go last: the runs that ask them have ended with the application.
+            if self.model_services.started:
+                print("emerge: stopping the model services…", file=sys.stderr, flush=True)
+                await asyncio.to_thread(self.model_services.stop)
         return 0
 
     def _start(self, work: Any) -> None:
@@ -594,6 +612,31 @@ class WorkspaceApp:
             print("emerge: stopping the simulation…", file=sys.stderr, flush=True)
         await asyncio.to_thread(simulation.stop)
 
+    # -- the model services --------------------------------------------------------------------------
+
+    async def _watch_model_services(self) -> None:
+        """Start the model services, then say in the transcript as each one is ready, fails or goes down."""
+        services = self.model_services
+        await services.start()
+        if services.started:
+            self.state.note(
+                f"starting the model services {', '.join(services.started)}; their output goes to {MODEL_SERVICES_DIR}/",
+                "services",
+            )
+        shown: dict[str, ServiceStatus] = {}
+        while True:
+            for name, status in (await services.statuses()).items():
+                if status == shown.get(name):
+                    continue
+                shown[name] = status
+                log = services.started.get(name)
+                where = f"; its output is in {log.relative_to(self.workspace).as_posix()}" if log is not None else ""
+                if status.phase == "ready":
+                    self.state.note(f"model service {name} is ready", "services")
+                elif status.phase in ("failed", "exited"):
+                    self.state.note(f"model service {name} {status.phase}: {status.detail}{where}", "error")
+            await asyncio.sleep(1.0)
+
     async def _reset(self) -> None:
         """Start the robot's world over: stop the simulation, record its launch again, start it. Works as well
         when the simulation has ended by itself (e.g. its episode was over)."""
@@ -718,9 +761,8 @@ class WorkspaceApp:
                     ("removed", diff.nodes.removed),
                     ("modified", [f"{m.node} ({', '.join(m.fields)})" for m in diff.nodes.modified]),
                     ("new instance", [r.node for r in diff.nodes.replaced]),
-                    ("connected", [f"{s.source_node}.{s.source_port} → {s.target_node}.{s.target_port}" for s in diff.subscriptions.added]),
-                    ("disconnected", [f"{s.source_node}.{s.source_port} → {s.target_node}.{s.target_port}" for s in diff.subscriptions.removed]),
-                    ("rewired", [f"{a.target_node}.{a.target_port}: {b.source_node}.{b.source_port} → {a.source_node}.{a.source_port}" for b, a in diff.subscriptions.rewired]),
+                    ("connected", [f"{c.node} – {c.peer}" for c in diff.connections.added]),
+                    ("disconnected", [f"{c.node} – {c.peer}" for c in diff.connections.removed]),
                 ):
                     if items:
                         lines.append(f"  {label}: {', '.join(items)}")
@@ -919,6 +961,8 @@ class WorkspaceApp:
             lines = [(entry_heading(entry), token)] + [("  " + line, token) for line in entry_body(entry).splitlines()]
         elif role == "state":
             lines = [(entry_heading(entry), f"state.{_state_token(entry['state'])}")]
+        elif role == "compacted":
+            lines = [(entry_heading(entry), "compacted")]
         elif role == "event":
             lines = [(entry_heading(entry), "event"), ("  " + entry_body(entry), "event")]
         elif role == "notice":

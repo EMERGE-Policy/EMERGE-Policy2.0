@@ -10,8 +10,9 @@ never see them. Resetting needs nothing more: a reset is the simulation closed a
 saved scene.
 
 A driver does not share its parts out among bodies. It says what each part is (`arms()`, `cameras()`,
-`actions()`) and hands over its hand-written manifest, which does the sharing; the simulation writes each
-body's share, in the driver's words, into that body's body.json, the one place anyone reads what a body is.
+`actions()`, and the shape of each arm's gripper, `gripper()`) and hands over its hand-written manifest, which
+does the sharing; the simulation writes each body's share, in the driver's words, into that body's body.json, the
+one place anyone reads what a body is.
 
 Arms are exposed to nodes one by one. Combining them into one simulator step, for a simulator that
 steps all arms at once, is the driver's job in `execute_action`.
@@ -64,6 +65,22 @@ class ActionSpec:
     poses: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class GripperPart:
+    """One rigid part of an arm's gripper, as a mesh: for whoever draws the gripper where it is not, or checks what
+    it would run into there.
+
+    `mesh` is the part's mesh file, in a format trimesh reads (STL, OBJ, ...), in metres. `pose` [x, y, z, qw, qx,
+    qy, qz] places the mesh's frame in the end effector's frame (that of `get_ee_pose`) with the gripper's opening
+    at 0 (`get_gripper`). `opening` is how far the part moves in the end effector's frame, in metres, as the
+    opening goes from 0 to 1, in proportion: zero for a part that does not move, such as the palm.
+    """
+
+    mesh: Path
+    pose: tuple[float, ...]
+    opening: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+
 class RobotDriver(ABC):
     """One simulator. The constructor takes the configuration only, the scene to start in included; `start()`
     does the heavy work."""
@@ -91,6 +108,10 @@ class RobotDriver(ABC):
     @abstractmethod
     def actions(self) -> dict[str, ActionSpec]:
         """Every action type `execute_action` carries out."""
+
+    def gripper(self, arm: str) -> list[GripperPart]:
+        """The arm's gripper, part by part, as the end effector carries it; empty when the driver does not say."""
+        return []
 
     @abstractmethod
     def manifest(self) -> Manifest:

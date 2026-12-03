@@ -1,8 +1,8 @@
 """Running the graph: start a run, look at it, pause, resume, stop, end it, message a node.
 
 A session has one current run at a time; every tool here acts on it. There is no tool that waits
-for nodes: a node ending, a node that can never start, the graph going idle, node reports and
-nodes' other state changes all arrive as messages of their own.
+for nodes: what happens in the run arrives as notifications (agent/inbox.py), and the run summary
+in the context shows every node's state.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ async def start_run(ctx: TurnContext[MainAgentDeps]) -> str:
     deps.session.current_run_id = run.run_id
     relative = relative_path(deps.session_dir, runtime.graph_file_status(run.run_id).path)
     return (
-        f"started run {run.run_id}; its graph is empty. Read {relative}, draw the nodes, inputs and "
+        f"started run {run.run_id}; its graph is empty. Read {relative}, draw the nodes, connections and "
         "start conditions in it, then commit_graph (dry_run first if unsure)."
     )
 
@@ -45,18 +45,16 @@ async def start_run(ctx: TurnContext[MainAgentDeps]) -> str:
 @tool
 async def run_status(ctx: TurnContext[MainAgentDeps]) -> str:
     """The current run at a glance: its status and graph version, every node with its type, instance,
-    state, outcome and reason or error, the questions nodes asked that are being answered, and whether
-    the graph file holds uncommitted edits.
+    state, outcome and reason or error, and whether the graph file holds uncommitted edits.
 
-    Use node_detail for one node in depth, and show_graph for how the nodes are wired.
+    Use node_detail for one node in depth, and show_graph for how the nodes are connected and wait on each
+    other.
     """
     deps = ctx.deps
     report = await deps.runtime.status(deps.run_id_to_inspect())
     run = report.run
     lines = [f"run {run.run_id}: {run.status}{' (whole run paused)' if run.paused else ''}, graph version {run.graph_version}"]
     lines += [f"- {_node_status_summary(node)}" for node in report.nodes] or ["(no nodes yet)"]
-    for ask in report.pending_asks:
-        lines.append(f"question {ask.id} from {ask.node_id} (being answered on the side): {ask.question}")
     status = report.graph_file
     lines.append(
         f"graph file {relative_path(deps.session_dir, status.path)}: "
@@ -68,8 +66,8 @@ async def run_status(ctx: TurnContext[MainAgentDeps]) -> str:
 @tool
 async def node_detail(ctx: TurnContext[MainAgentDeps], node_id: str) -> str:
     """One node of the current run in depth: its instance, state, outcome and reason, last error, its
-    latest status snapshot (what it says it is doing now), the newest message on each of its outputs,
-    its artifact directory, earlier instances, its parameters and code version.
+    latest status snapshot (what it says it is doing now), its artifact directory, earlier instances, its
+    parameters and code version.
 
     Args:
         node_id: The node's id in the graph.
@@ -141,7 +139,9 @@ async def end_run(ctx: TurnContext[MainAgentDeps], stopped: bool = False) -> str
 @tool
 async def send_to_node(ctx: TurnContext[MainAgentDeps], node_id: str, text: str, data: dict[str, Any] | None = None) -> str:
     """Send a message to a node of the current run. Whether and how the node reads it is up to its
-    type; this only reports whether it was delivered, or queued for a node that has not started yet.
+    type; this only reports whether it was delivered, or queued for a node that has not started yet. A
+    node that takes requests (describe_node_type shows them) takes them only from the nodes connected
+    to it, so a message to it is refused.
 
     Args:
         node_id: The node to send to.

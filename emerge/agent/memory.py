@@ -10,18 +10,15 @@
 
 Neither may change the start of a request a provider has cached:
 
-- The global memory is read when the agent starts, and again only when compaction rebuilds the preamble
-  (agent/context.py), into one message right after the system text: the two are the agent's preamble. It is
+- The global memory is read when the agent starts, and again only when a compaction summary rebuilds the
+  preamble (agent/context.py), into one message right after the system text: the two are the agent's preamble. It is
   not part of the history, so compaction never folds it into a summary. Its images are copied into the
   conversation's `global_memory/`, named by their content: a request reads its image files every time it is
   sent, so an image the user edits must not change what a running agent sends.
 - The task memory never goes in front of the conversation. Every change comes back as a tool result at the
   end, with the whole memory as it now stands, so the latest result always holds the latest state. When
-  compaction replaces the older turns with a summary, the whole task memory follows the summary word for
-  word, images included: compaction rewrites everything after the preamble anyway.
-- `RecentImages` (agent/middleware.py) leaves the preamble alone, the global memory's images with it. The
-  images a task memory keeps count as any other: an older one goes as a line naming its file, and the memory
-  still names each image with what it shows.
+  compaction replaces what came before an agent's last replies with a summary, the whole task memory follows
+  the summary word for word, images included: compaction rewrites everything after the preamble anyway.
 
 A task memory lives in its agent's folder, under `task_memory/` (the conversation's folder for the main agent,
 its instance's for a node agent): memory.json, and the images it keeps, copied in by content and never

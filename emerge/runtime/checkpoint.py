@@ -2,8 +2,8 @@
 
 That is the one thing this module is for: the user leaves in the middle of a run and later opens
 the session to go on. No history is kept, nothing is rolled back or replayed. What a reopened run
-needs was written to Storage as it happened (node states and outcomes, port messages, asks, queued
-messages, the timeline number, the latest graph); closing only stops the processes, and reopening
+needs was written to Storage as it happened (node states and outcomes, asks, queued messages, the
+timeline number, the latest graph); closing only stops the processes, and reopening
 reads it back and goes on from there, as LangGraph reuses the writes of nodes that already
 succeeded instead of running them again.
 """
@@ -24,7 +24,7 @@ from emerge.runtime.run import RunHandle
 from emerge.runtime.state import LifecycleState
 from emerge.runtime.supervisor import NodeFate
 from emerge.storage.artifacts import code_path, ref_dir
-from emerge.storage.base import AskRecord, PortRecord, RunRecord, RunStatus
+from emerge.storage.base import QueuedNodeMessage, RunRecord, RunStatus
 
 
 class RerunEntry(BaseModel):
@@ -40,15 +40,17 @@ class RerunEntry(BaseModel):
 
 
 class UnavailableRef(BaseModel):
-    """A reference in a kept port message whose files are no longer in the conversation's folder."""
+    """A reference in a message still queued for a node whose files are no longer in the conversation's
+    folder."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    # The node the message waits for, and its number among that instance's messages.
     node: str
-    port: str
-    version: int
+    seq: int
     producer: str
     producer_instance: str
+    folder: str
     key: str
     path: str
 
@@ -71,9 +73,7 @@ class ResumeReport(BaseModel):
     started: tuple[str, ...] = ()
     waiting: tuple[str, ...] = ()
     never: tuple[str, ...] = ()
-    # Questions the old instances left unanswered; void now. A new instance asks again if it needs to.
-    voided_asks: tuple[AskRecord, ...] = ()
-    # Main-agent messages still waiting for nodes that have not started; they get them when they do.
+    # Messages still waiting for nodes that have not started; they get them when they do.
     queued_messages: int = 0
     # The graph file held edits not committed before the session closed; it was left as it was.
     draft_kept: bool = False
@@ -96,15 +96,16 @@ class ResumeReport(BaseModel):
             lines.append(f"still waiting: {', '.join(self.waiting)}")
         if self.never:
             lines.append(f"can never start: {', '.join(self.never)}")
-        for ask in self.voided_asks:
-            lines.append(f"question {ask.id} from {ask.node_id} is void: {ask.question}")
         if self.queued_messages:
             lines.append(f"{self.queued_messages} queued message(s) wait for nodes that have not started")
         if self.draft_kept:
             stale = ", written from an older graph version (reset_graph_file before editing)" if self.draft_stale else ""
             lines.append(f"graph.json still holds the draft not committed before closing{stale}")
         for ref in self.unavailable_refs:
-            lines.append(f"unavailable: files of {ref.producer}.{ref.port}/{ref.key} ({ref.producer_instance}) are gone")
+            lines.append(
+                f"unavailable: files of {ref.producer_instance}/{ref.folder}/{ref.key}, in message {ref.seq} "
+                f"waiting for {ref.node}, are gone"
+            )
         return "\n".join(lines)
 
 
@@ -128,8 +129,10 @@ async def resume(
     assert state is not None
     graph = state.graph if state.graph is not None else Graph()
     load_pinned_code(registry, handle.session_dir, graph)
-    # Their instances are gone; a new instance that needs the answer asks again.
-    voided = tuple([await storage.void_ask(ask.id) for ask in state.pending_asks])
+    # Their instances are gone; a new instance that needs the answer asks again. The report leaves them out:
+    # a node's question never reaches the main agent's conversation.
+    for ask in state.pending_asks:
+        await storage.void_ask(ask.id)
     execution = await handle.supervisor.continue_run(
         graph,
         record.id,
@@ -168,11 +171,10 @@ async def resume(
         started=tuple(node_id for node_id, fate in fates.items() if fate is NodeFate.STARTED),
         waiting=tuple(node_id for node_id, fate in fates.items() if fate is NodeFate.WAITING),
         never=tuple(node_id for node_id, fate in fates.items() if fate is NodeFate.NEVER),
-        voided_asks=voided,
         queued_messages=len(state.queued_messages),
         draft_kept=not written,
         draft_stale=draft_stale,
-        unavailable_refs=_unavailable_refs(handle.session_dir, record.id, state.port_messages),
+        unavailable_refs=_unavailable_refs(handle.session_dir, record.id, state.queued_messages),
     )
     return handle, report
 
@@ -193,20 +195,22 @@ def load_pinned_code(registry: NodeRegistry, session_dir: Path, graph: Graph) ->
             registry.register_from_file(current.locator.path, current.locator.version)
 
 
-def _unavailable_refs(session_dir: Path, run_id: str, records: Iterable[PortRecord]) -> tuple[UnavailableRef, ...]:
+def _unavailable_refs(
+    session_dir: Path, run_id: str, queued: Iterable[QueuedNodeMessage]
+) -> tuple[UnavailableRef, ...]:
     # Stated as they are: a reference whose files are gone is reported, never pointed elsewhere.
     missing: list[UnavailableRef] = []
-    for record in records:
-        for ref in record.message.refs:
+    for item in queued:
+        for ref in item.message.refs:
             path = ref_dir(session_dir, run_id, ref)
             if not path.exists():
                 missing.append(
                     UnavailableRef(
-                        node=record.node,
-                        port=record.port,
-                        version=record.version,
+                        node=item.node_id,
+                        seq=item.seq,
                         producer=ref.producer,
                         producer_instance=ref.producer_instance,
+                        folder=ref.folder,
                         key=ref.key,
                         path=str(path),
                     )

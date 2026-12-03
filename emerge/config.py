@@ -108,36 +108,28 @@ class TurnLimits(_Section):
     max_tool_calls: int | None = Field(default=None, gt=0)
 
 
+class CompactionConfig(_Section):
+    # How every agent's conversation is kept short (agent/context.py, `Compactor`), chosen for cost and speed.
+    # A request whose input would pass at_tokens is compacted first; at most model.limit.context.
+    at_tokens: int = Field(default=60000, gt=0)
+    # The fewest tokens a compaction must free: each one costs a request that misses the provider's cache.
+    min_freed_tokens: int = Field(default=20000, gt=0)
+    # How many of the agent's last replies, each with what came back to it, compaction leaves as they are.
+    keep_steps: int = Field(default=6, gt=0)
+
+
 class AgentConfig(_Section):
-    # How much context the agent may use, chosen for cost and speed; at most model.limit.context.
-    # Compaction starts at max_context_tokens * compact_threshold.
-    max_context_tokens: int = Field(default=100000, gt=0)
-    compact_threshold: float = Field(default=0.8, ge=0, le=1)
+    compaction: CompactionConfig = CompactionConfig()
     max_retries: int = Field(default=3, ge=0)
     limits: TurnLimits = TurnLimits()
     # The permission mode a conversation starts in (agent/permissions.py): "ask" makes a call that acts on
     # the real world wait for the user's approval, "full" runs every call at once. Shift+Tab or /permissions
     # in the TUI switches it for the conversation.
     permission_mode: Literal["ask", "full"] = "ask"
-    # How many images a request of any agent (the main agent, a robot_agent node's) carries: once it would
-    # carry max_images, all but the latest keep_images go as a line naming their file (agent/middleware.py
-    # RecentImages), and the next batch goes the same way at max_images again.
-    max_images: int = Field(default=20, gt=0)
-    keep_images: int = Field(default=5, ge=0)
-
-    @model_validator(mode="after")
-    def _keep_fewer_images_than_max(self) -> "AgentConfig":
-        if self.keep_images >= self.max_images:
-            raise ValueError(
-                f"agent.keep_images ({self.keep_images}) must be below agent.max_images ({self.max_images})"
-            )
-        return self
 
 
 class RuntimeConfig(_Section):
     stop_timeout: float = Field(default=30, gt=0)
-    # Messages kept per output port so a consumer can continue past the one it last saw.
-    port_buffer: int = Field(default=64, gt=0)
 
 
 class WorkspaceConfig(_Section):
@@ -151,9 +143,9 @@ class WorkspaceConfig(_Section):
 
     @model_validator(mode="after")
     def _context_within_model_limit(self) -> "WorkspaceConfig":
-        if self.agent.max_context_tokens > self.model.limit.context:
+        if self.agent.compaction.at_tokens > self.model.limit.context:
             raise ValueError(
-                f"agent.max_context_tokens ({self.agent.max_context_tokens}) is above "
+                f"agent.compaction.at_tokens ({self.agent.compaction.at_tokens}) is above "
                 f"model.limit.context ({self.model.limit.context}), the context window of the model"
             )
         return self
@@ -193,15 +185,6 @@ def _format_errors(error: ValidationError) -> str:
 
 DEFAULT_WORKSPACE = Path.home() / ".emerge" / "workspace"
 
-# Files copied from the template on first-run workspace init: the shared settings, and the global memory,
-# empty. Conversations create their own folders under sessions/ as they start.
-_TEMPLATE_FILES = (
-    "config.json",
-    "AGENTS.md",
-    "USER.md",
-    "memory/MEMORY.md",
-)
-
 
 def _template_dir() -> Path:
     # emerge/workspace_template/ is a sibling of this file inside the package
@@ -209,7 +192,9 @@ def _template_dir() -> Path:
 
 
 def init_workspace(workspace: Path | None = None) -> bool:
-    """Copy the template workspace to the target path if it does not exist.
+    """Copy the template workspace, the whole of emerge/workspace_template/, to the target path if it does not exist:
+    the shared settings, and the global memory with its images. Conversations create their own folders under
+    sessions/ as they start.
 
     Returns True if a new workspace was created, False if it already existed
     (in which case nothing is touched).
@@ -217,13 +202,7 @@ def init_workspace(workspace: Path | None = None) -> bool:
     target = Path(workspace).expanduser().resolve() if workspace else DEFAULT_WORKSPACE
     if target.exists():
         return False
-    target.mkdir(parents=True, exist_ok=True)
-    src = _template_dir()
-    for rel in _TEMPLATE_FILES:
-        s = src / rel
-        d = target / rel
-        d.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(s, d)
+    shutil.copytree(_template_dir(), target)
     return True
 
 

@@ -13,15 +13,13 @@ class EventType(StrEnum):
     NODE_CUSTOM = "node.custom"
     NODE_ASK = "node.ask"
     NODE_ANSWER = "node.answer"
-    # The main agent sent a node a message (MainAgentMessage); recorded so the trace shows it.
-    NODE_MAIN_AGENT_MESSAGE = "node.main_agent_message"
+    # A message reached a node (NodeMessage), or waits for it to start: from the main agent or from a
+    # node connected to it, its `sender` in it.
+    NODE_MESSAGE = "node.message"
+    # A node sent a message to a node connected to it: the NodeMessage, and the node it went `to`.
+    NODE_MESSAGE_SENT = "node.message_sent"
     # A log record of a node's process: what its code logged or printed, and its warnings ({level, logger, message}).
     NODE_LOG = "node.log"
-
-    # A node published on an output; `to` names the inputs reading that output then.
-    PORT_PUBLISHED = "port.published"
-    # A message reached one of a node's inputs: the message, under the input's `port` and its `source`.
-    PORT_RECEIVED = "port.received"
 
     MODEL_STARTED = "model.started"
     # A piece of a reply as it streams in, for showing it live; the reply comes whole in its agent.message.
@@ -37,6 +35,10 @@ class EventType(StrEnum):
     # A message entered an agent's conversation, whole: an input of its turn (`role` user, `text`), or
     # a reply of its model (`role` assistant, `text` and `reasoning`).
     AGENT_MESSAGE = "agent.message"
+    # An agent's history was compacted before a request (agent/context.py): `how` it was (cleared or summarized),
+    # about how many tokens the request held `before`, and about how many of them compaction `freed`. Both are
+    # estimates; what the request then holds, the next model.usage says.
+    AGENT_COMPACTED = "agent.compacted"
 
 
 @dataclass(slots=True)
@@ -48,7 +50,7 @@ class Event:
     # The node instance that produced the event. A replaced node keeps its id, so this is what lets
     # the runtime drop a late event from the instance that was replaced.
     instance_id: str | None = None
-    # Position on the run's graph-wide timeline (see graph.ports.Message), stamped by the bus on what
+    # Position on the run's graph-wide timeline (see graph.messages.NodeMessage), stamped by the bus on what
     # nodes and the main agent say to each other; None on process events such as model tokens.
     content_time: int | None = None
     acts_on_environment: bool | None = None

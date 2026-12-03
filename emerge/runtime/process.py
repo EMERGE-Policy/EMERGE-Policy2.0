@@ -52,15 +52,13 @@ class NodeLaunch:
     locator: dict[str, Any]
     params: dict[str, Any]
     description: str
-    # Every declared input -> {"source": "node.port" | None, "closed": bool, "start": int | None} at
-    # launch; later changes arrive as INPUT messages.
-    inputs: dict[str, dict[str, Any]]
+    # The nodes connected to it at launch, as Peer dicts; later changes arrive as PEERS messages.
+    peers: list[dict[str, Any]]
     # The workspace, and the folder of the conversation the run belongs to.
     workspace: str
     session_dir: str
     # WorkspaceConfig.model_dump(mode="json"); the workspace path travels separately, as above.
     config: dict[str, Any]
-    port_buffer: int
     # Start paused: setup() runs as usual, and run() holds at its first `wait_for_run_permission()`
     # until a resume arrives.
     paused: bool = False

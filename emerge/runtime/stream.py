@@ -5,9 +5,9 @@ TUI, a headless script) reads at its own pace. `StreamHandler` is one more callb
 puts each event on the queue of every subscriber whose modes include it:
 
 - `messages`: model tokens (`model.token`, with `kind` and `part`)
-- `updates`: new port messages and node state changes
-- `values`: a snapshot of the whole run (topology, node states, latest value of every port), as a
-  `stream.values` event, at subscription and after every update
+- `updates`: node state changes and messages sent to nodes
+- `values`: a snapshot of the whole run (topology and node states), as a `stream.values` event, at
+  subscription and after every node state change and graph change
 - `custom`: what nodes push with `ctx.emit_event`
 - `debug`: every event
 """
@@ -29,13 +29,13 @@ VALUES_EVENT = "stream.values"
 
 _TYPES: dict[str, frozenset[str]] = {
     "messages": frozenset({EventType.MODEL_TOKEN}),
-    "updates": frozenset({EventType.PORT_PUBLISHED, EventType.NODE_STATE}),
+    "updates": frozenset({EventType.NODE_STATE, EventType.NODE_MESSAGE}),
     "custom": frozenset({EventType.NODE_CUSTOM}),
 }
 # After these a values subscriber gets a fresh snapshot.
-_CHANGES_VALUES = _TYPES["updates"] | {EventType.GRAPH_PATCHED}
+_CHANGES_VALUES = frozenset({EventType.NODE_STATE, EventType.GRAPH_PATCHED})
 
-# Snapshot of one run: {"graph_version", "graph" (the graph file form), "nodes", "ports"}.
+# Snapshot of one run: {"graph_version", "graph" (the graph file form), "nodes"}.
 ValuesProvider = Callable[[str], Awaitable[dict[str, Any]]]
 
 _END = object()

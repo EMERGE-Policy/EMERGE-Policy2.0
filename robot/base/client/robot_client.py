@@ -2,21 +2,24 @@
 
 A client is made for one body and reads and writes that body's folder only: what the body is, its state and
 observations (poses in its own frame), and its arms' actions. What it hands back is what was asked for, never
-where it lies: an observation's images and depth images come as absolute paths of files, which are never
-rewritten. `locate_pixels` turns pixels of one of those images into points of the body's frame, with the depth
-and the camera's matrices of the same snapshot. `body_names` says which bodies there are.
+where it lies: an observation's images and depth images, files never rewritten, and the meshes of the body's
+grippers come as absolute paths. One of those images leads back to its snapshot: `read_camera` gives the camera that took it as that
+snapshot has it, depth image and matrices included, and `locate_pixels` turns pixels of the image into points of
+the body's frame with them. `body_names` says which bodies there are.
 
 An action says what an arm is to do, not for how long: the driver works out how many ticks it takes.
 
 Reading needs nothing but the conversation and the body. Holding, releasing and sending act on the robot, so
 they need to know who acts: `run` and `node`, written into the body's action.json as the holder of an arm and
-the sender of an action. Every method is one read of the body's folder, or one change to its action.json under
-its lock, and returns at once: nothing here waits for the simulation.
+the sender of an action; so does `held_without_action`, which asks which arms this node holds. Every method is
+one read of the body's folder, or one change to its action.json under its lock, and returns at once: nothing
+here waits for the simulation.
 
     robot = RobotClient(session_dir, "left")                                  # to read
     robot = RobotClient(ctx.session_dir, "left", run=ctx.run_id, node=ctx.node_id)     # to act as well
 
-An environment's client subclasses it and adds helpers for its own actions (`RoboDojoClient.move_joints`).
+An action is sent as an action type of the body's and its parameters, as its body.json describes them
+(`read_body()`).
 
 The rules it keeps whenever it changes action.json:
 
@@ -75,9 +78,18 @@ class RobotClient:
     # -- reading -----------------------------------------------------------------------
 
     def read_body(self) -> dict[str, Any]:
-        """What the body is (body.json): {"base_pose", "arms", "cameras", "actions"}, every arm, camera and action
-        type with the driver's words for it; nothing of the other bodies."""
-        return read_json(body_path(self.folder))
+        """What the body is (body.json): {"base_pose", "arms", "cameras", "actions", "grippers"}, every arm, camera
+        and action type with the driver's words for it; nothing of the other bodies.
+
+        "grippers" gives each arm's gripper part by part, {"mesh", "pose", "opening"} as `GripperPart` describes
+        them, "mesh" the absolute path of the part's mesh file; empty for an arm whose gripper the driver does not
+        describe.
+        """
+        body = read_json(body_path(self.folder))
+        for parts in body["grippers"].values():
+            for part in parts:
+                part["mesh"] = str(self.session_dir / part["mesh"])
+        return body
 
     def read_state(self, tick: int | None = None) -> dict[str, Any] | None:
         """The latest state, or the one of `tick`: {"tick", "arms": {arm: {"joint_positions", "ee_pose",
@@ -105,19 +117,14 @@ class RobotClient:
                     camera["depth"] = str(self.session_dir / camera["depth"])
         return observation
 
-    def locate_pixels(self, image: Path | str, pixels: Sequence[Sequence[float]]) -> dict[str, Any]:
-        """Where pixels of a snapshot's camera image lie in the body's frame, by the depth taken with that image.
+    def read_camera(self, image: Path | str) -> dict[str, Any]:
+        """The camera that took a snapshot's image, as that snapshot's observation has it: {"camera", "image",
+        "depth", "intrinsics", "extrinsics"}, "camera" its name and the rest as `read_observation(tick)` gives
+        them for that snapshot. A wrist camera moves with its arm: its extrinsics are those of when it took the
+        image, never a later snapshot's.
 
-        `image` is the image's absolute path, as `read_observation` gives it: the depth, intrinsics and extrinsics
-        are those of the same camera at the same snapshot, never a later one's. A pixel is [u, v]: column u from
-        the left, row v from the top, fractions allowed. Returns {"camera", "points"}: for each pixel, in order,
-        {"pixel", "point", "depth", "depth_around"}: the point [x, y, z] the depth shows there, metres in the
-        body's frame (that of its end-effector poses), or None where nothing was measured; the depth itself; and
-        the nearest and farthest depth within EDGE_RADIUS pixels, which differ by centimetres where the pixel
-        lies on an edge.
-
-        Raises RobotError when `image` is not a camera image of this body's snapshots, its camera measures no
-        depth, or a pixel is outside it.
+        `image` is the image's absolute path, as `read_observation` gives it. Raises RobotError when it is not a
+        camera image of this body's snapshots.
         """
         path = Path(image).resolve()
         tick = snapshot_tick(self.folder, path)
@@ -126,7 +133,24 @@ class RobotClient:
         camera = next((name for name, entry in cameras.items() if entry["image"] == str(path)), None)
         if camera is None:
             raise RobotError(f"{image} is not a camera image of body {self.body!r}; give one as read_observation gives it")
-        entry = cameras[camera]
+        return {"camera": camera, **cameras[camera]}
+
+    def locate_pixels(self, image: Path | str, pixels: Sequence[Sequence[float]]) -> dict[str, Any]:
+        """Where pixels of a snapshot's camera image lie in the body's frame, by the depth taken with that image.
+
+        `image` is the image's absolute path, as `read_observation` gives it: the depth, intrinsics and extrinsics
+        are those `read_camera` gives for it, the same camera's at the same snapshot. A pixel is [u, v]: column u
+        from the left, row v from the top, fractions allowed. Returns {"camera", "points"}: for each pixel, in
+        order, {"pixel", "point", "depth", "depth_around"}: the point [x, y, z] the depth shows there, metres in
+        the body's frame (that of its end-effector poses), or None where nothing was measured; the depth itself;
+        and the nearest and farthest depth within EDGE_RADIUS pixels, which differ by centimetres where the pixel
+        lies on an edge.
+
+        Raises RobotError when `image` is not a camera image of this body's snapshots, its camera measures no
+        depth, or a pixel is outside it.
+        """
+        entry = self.read_camera(image)
+        camera = entry["camera"]
         if entry["depth"] is None:
             raise RobotError(f"camera {camera!r} measures no depth")
         with np.load(entry["depth"]) as archive:
@@ -162,6 +186,18 @@ class RobotClient:
         self._own_arm(arm)
         action = ActionFile.read(self.folder).arm(arm).action
         return action.to_json() if action is not None else None
+
+    def held_without_action(self) -> list[str]:
+        """The arms of the body this node holds that have no pending or running action, in the body's order.
+
+        The simulation starts no execution while a held arm has no action, so actions sent while this node has
+        such an arm, on this body or another, wait for this node itself. Raises RobotError without a run and a
+        node.
+        """
+        self._acting()
+        holder = Holder(self.run, self.node)
+        return [name for name, arm in ActionFile.read(self.folder).arms.items()
+                if arm.holder == holder and (arm.action is None or not arm.action.unfinished)]
 
     # -- acting -------------------------------------------------------------------------
 

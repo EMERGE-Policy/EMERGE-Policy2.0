@@ -1,21 +1,26 @@
 """The node base class and the interface a node sees at run time.
 
-A node declares its ports and its lifecycle in code; the graph only ever stores its registered
-name. `NodeContext` is the whole surface an implementation gets: the runtime provides it in the
-node process (phase 6), the graph only fixes its shape here.
+A node declares its outcomes, the requests it takes and its lifecycle in code; the graph only ever stores
+its registered name. `NodeContext` is the whole surface an implementation gets: the runtime provides it
+in the node process (phase 6), the graph only fixes its shape here.
+
+A node talks with the rest of the run through messages, each addressed to one node: the main agent can
+send any node one, and two connected nodes (`Connection`) can send each other messages, both ways, and
+nobody else. Every message sent to a node waits in one queue for the node to take it, and one sent
+before the node started waits for it to start.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from emerge.exceptions import NodeError
 from emerge.graph.edge import ANY_OUTCOME
-from emerge.graph.ports import NAME_PATTERN, MainAgentMessage, Message, Port, Ref
+from emerge.graph.messages import NAME_PATTERN, NodeMessage, Peer, Ref
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -58,8 +63,8 @@ class NodeContext(Protocol):
     """What a node may call. Signatures are fixed here; the implementation lands in runtime/.
 
     Anything that sends or receives a message is a coroutine, so a node only has to remember one
-    rule: communication is awaited. `await` means the message was handed to this process's
-    transport, not that any subscriber has read it; messages from one node are stamped in call order.
+    rule: communication is awaited. `await` means the message was delivered or queued for its
+    receiver, not that the receiver has read it; messages from one node are stamped in call order.
     """
 
     node_id: str
@@ -81,73 +86,8 @@ class NodeContext(Protocol):
     # (`AgentLoop(callbacks=ctx.emitter)`): to the main process, stamped with the run, the node and the instance.
     emitter: EventEmitter
 
-    async def get_latest_input_message(self, port: str) -> Message | None:
-        """Newest message on a subscribed input, or None if nothing arrived yet."""
-        ...
-
-    async def wait_for_input_message(
-        self,
-        port: str,
-        newer_than: int | None = None,
-        timeout: float | None = None,
-        where: Callable[[Message], bool] | None = None,
-    ) -> Message:
-        """Wait for a message on `port` with a version above `newer_than` (or the first one).
-
-        With `where`, the first such message it accepts: messages the port still keeps are checked
-        first (all of them when `newer_than` is None), then new ones as they arrive. `where` runs in
-        the node process, one message at a time; the framework never interprets what it checks.
-        Raises WaitTimeout when the timeout expires, InputClosed when the input has closed and holds
-        no such message, and StopRequested when a stop is requested while blocked. If the input is
-        rewired meanwhile, the wait goes on over the new source with what it publishes after the
-        rewiring; what it had published before is not handed out. Each message names its source
-        (`source_node`, `source_port`, `source_instance`); no separate notice of the change is sent.
-        """
-        ...
-
-    async def wait_for_input_messages(
-        self,
-        ports: Sequence[str],
-        *,
-        newer_than: Mapping[str, int] | None = None,
-        match: Callable[[Message], Any] | None = None,
-        timeout: float | None = None,
-    ) -> dict[str, Message]:
-        """Wait until each of `ports` has a message above its cursor and return one per port.
-
-        `newer_than` holds a version cursor per port; ports it leaves out take any message. With
-        `match`, the messages returned are a group whose extracted values are all equal, e.g. the
-        same key on every port, and the earliest such group when there are several; the node can
-        continue from the returned versions. `match` runs in the node process and its values are
-        never interpreted. Raises WaitTimeout and StopRequested like `wait_for_input_message`, and
-        InputClosed once an input has closed and the group can no longer be completed.
-        """
-        ...
-
-    def iter_input_messages(self, port: str) -> AsyncIterator[Message]:
-        """Every message on `port` after the one already consumed, in version order.
-
-        Ends normally only when the input closes, after handing out the messages still left on it.
-        Raises StopRequested when a stop is requested while blocked, like every other wait. A rewired
-        input does not end it: the iteration goes on over the new source, with what that source
-        publishes from the rewiring on, and the messages it had published before are skipped.
-        Messages can be displaced by newer ones, so a gap here does not mean production was skipped.
-        """
-        ...
-
-    async def publish_output_message(
-        self,
-        port: str,
-        *,
-        text: str | None = None,
-        data: Mapping[str, Any] | None = None,
-        refs: Iterable[Ref] = (),
-    ) -> Message:
-        """Publish to an output port; execution assigns the version and stamps the message."""
-        ...
-
     async def report_to_main_agent(self, text: str) -> None:
-        """Send a progress note to the main agent."""
+        """Send a progress note to the main agent. A note does not wake it: it reads the note at its next turn."""
         ...
 
     async def emit_event(self, event: Event | dict[str, Any]) -> None:
@@ -158,22 +98,51 @@ class NodeContext(Protocol):
         """Ask the main agent a question and wait for its answer."""
         ...
 
-    # The two calls below share one queue of messages the main agent sent to this instance; each
-    # message is handed out once. Delivery only: reading them, and acting on them, is the node's call.
+    # Messages sent to this instance, by the main agent and by the nodes connected to it, wait in one
+    # queue, oldest first; the two calls below take from it, each message once. Delivery only: reading
+    # them, and acting on them, is the node's call.
 
-    async def take_main_agent_messages(self) -> tuple[MainAgentMessage, ...]:
-        """Messages from the main agent not taken yet, oldest first; empty when there are none.
+    async def take_messages(self) -> tuple[NodeMessage, ...]:
+        """The messages sent to this node and not taken yet, oldest first; empty when there are none.
 
         Does not wait for new ones, so a node can check at its own boundaries, e.g. in an agent
         loop's boundary hook.
         """
         ...
 
-    async def wait_for_main_agent_message(self, timeout: float | None = None) -> MainAgentMessage:
-        """The next message from the main agent not taken yet.
+    def iter_messages(self) -> AsyncIterator[NodeMessage]:
+        """Every message sent to this node and not taken yet, oldest first, as it comes.
 
-        Raises WaitTimeout when the timeout expires and StopRequested when a stop is requested
-        while blocked.
+        Ends normally once every node connected to it has ended and no message is left: a node working
+        for others stops with them. Raises StopRequested when a stop is requested while blocked.
+        """
+        ...
+
+    async def wait_for_message(self, timeout: float) -> bool:
+        """Wait, `timeout` seconds at most, until a message is waiting to be taken or the nodes connected to this
+        one change (one starts or ends), without taking anything. True when one of them happened, False when the
+        time ran out. Raises StopRequested when a stop is requested while waiting.
+        """
+        ...
+
+    def peers(self) -> tuple[Peer, ...]:
+        """The nodes connected to this one now, in the order they were connected; kept current as the
+        graph changes and as they start and end."""
+        ...
+
+    async def send_message(
+        self,
+        to: str,
+        *,
+        text: str | None = None,
+        data: Mapping[str, Any] | None = None,
+        refs: Iterable[Ref] = (),
+    ) -> NodeMessage:
+        """Send a message to `to`, a node connected to this one, and return it as stamped.
+
+        One sent to a node that has not started waits for it, and reaches it first thing once it runs:
+        what a node hands on to the one that carries on after it. Raises NodeError when `to` is not
+        connected to this node, has ended, or takes requests (`Node.Request`) and `data` is not one.
         """
         ...
 
@@ -187,10 +156,10 @@ class NodeContext(Protocol):
     def ref_dir(self, ref: Ref) -> Path:
         """The directory holding the content `ref` points at.
 
-        It is <session_dir>/runs/<run_id>/nodes/<producer>/<producer_instance>/<port>/<key>/; whether
-        it holds one file or many is the node's choice. A node builds a ref for content it is about to write from
-        its own id, `instance_id`, the output port it publishes on and a key of its choosing, then
-        asks for the directory instead of assembling a path itself.
+        It is <session_dir>/runs/<run_id>/nodes/<producer>/<producer_instance>/<folder>/<key>/; whether
+        it holds one file or many is the node's choice. A node builds a ref for content it is about to
+        write from its own id, `instance_id`, and a folder and key of its choosing, then asks for the
+        directory instead of assembling a path itself.
         """
         ...
 
@@ -209,7 +178,7 @@ class NodeContext(Protocol):
 
 
 class Node:
-    """Subclass this and declare ports, outcomes and lifecycle.
+    """Subclass this and declare outcomes and lifecycle, and the requests it takes if any.
 
     `run()` returning means the node is done; looping inside it means it keeps running. There is no
     separate mode field for the two. The constructor is for cheap assignment only: I/O belongs in
@@ -221,26 +190,26 @@ class Node:
 
     name: str = ""
     description: str = ""
-    inputs: tuple[Port, ...] = ()
-    outputs: tuple[Port, ...] = ()
     acts_on_environment: bool = False
     # How this kind of node can finish, e.g. ("success", "failure", "unclear"). Every registered
     # type declares its own; the base class only leaves the slot. A node ends with `run()` returning
     # one of these, and start edges elsewhere can ask for a specific one.
     outcomes: tuple[str, ...] = ()
     # Live sources the node reads directly (files written outside the framework): name -> note.
-    # Declared so the graph is not blind to inputs; they take no part in wiring or scheduling.
+    # Declared so the graph is not blind to what a node reads; they take no part in scheduling.
     reads: tuple[tuple[str, str], ...] = ()
     Params: ClassVar[type[BaseModel] | None] = None
+    # What a node of this type takes from the nodes connected to it: every message sent to one carries
+    # one of these as its `data`, and the main agent sends it none. The model's description says what
+    # the node does with a request and what it sends back, and its fields' descriptions what each one
+    # is: the nodes connected to it read both. None: it takes no requests, and messages to it are free.
+    Request: ClassVar[type[BaseModel] | None] = None
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         # Declarations are checked as soon as the class exists, so a mistake is reported where it is
         # made. An empty `name` or `outcomes` passes here, for a shared base class that is never
         # placed in a graph; registration refuses both.
-        # Port names may repeat within inputs or outputs; preserve every declaration.
-        cls.inputs = tuple(cls.inputs)
-        cls.outputs = tuple(cls.outputs)
         cls.reads = tuple(cls.reads)
         cls.outcomes = _checked_outcomes(cls)
         _require_unique(cls.name, "read", [name for name, _ in cls.reads])

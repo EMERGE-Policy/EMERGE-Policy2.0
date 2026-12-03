@@ -7,8 +7,7 @@ and every side checks against it.
     {
       "bodies": {
         "left":  {"arms": ["left_arm"], "cameras": ["cam_head", "cam_left_wrist"], "extra": ["instruction"],
-                  "base_pose": [-0.3, -0.45, 0.765, 0.7071, 0, 0, 0.7071],
-                  "allowed_actions": ["move_joints", "move_ee", "set_gripper", "stay"]},
+                  "base_pose": [-0.3, -0.45, 0.765, 0.7071, 0, 0, 0.7071]},
         "right": {...}
       }
     }

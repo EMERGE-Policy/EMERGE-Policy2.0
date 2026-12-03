@@ -2,8 +2,8 @@
 
 Each environment lives in its own folder next to base/ (e.g. robot/robodojo/) and registers its driver here. A
 driver that is not registered can still be named as "module:Class" on the command line. Drivers are imported only
-when loaded, so listing the environments starts no simulator. Only drivers are looked up by name, because a
-simulation is started from the name its launch records; an environment's client is imported by the code that uses it.
+when loaded, so listing the environments starts no simulator. Only drivers are looked up by name: a simulation
+is started from the name its launch records.
 """
 
 from __future__ import annotations

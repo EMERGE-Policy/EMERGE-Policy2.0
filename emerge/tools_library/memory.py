@@ -31,12 +31,13 @@ def make_task_memory_tools(task_memory: TaskMemory) -> list[Tool]:
         """Add an entry to your task memory, optionally with images: a lesson you drew, or something you
         know about your task.
 
-        Your task memory is yours alone and lasts as long as your task. Earlier parts of the conversation
-        may later be shortened; the task memory is kept word for word. Keep in it what you would not want
-        to lose: what worked, what did not and why, the goal and how far you are, facts that took effort to
-        find, a view that will be hidden later. One point per entry, short and able to stand on its own;
-        when something you kept changes, edit its entry instead of adding another. Answers with the whole
-        memory, numbered.
+        Your task memory is yours alone and lasts as long as your task. As the conversation grows, older
+        tool results and images are cleared, down to a note naming each call, and later what came before
+        your last replies is summarized; the task memory is kept word for word. Keep in it what you would not
+        want to lose: what worked, what did not and why, the goal and how far you are, facts that took effort
+        to find, what you saw only in an image, a view that will be hidden later. One point per entry, short
+        and able to stand on its own; when something you kept changes, edit its entry instead of adding
+        another. Answers with the whole memory, numbered.
 
         Args:
             kind: experience for a lesson that makes the next attempt better (e.g. grasping the red cup

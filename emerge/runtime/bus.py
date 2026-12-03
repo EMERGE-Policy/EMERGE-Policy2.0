@@ -2,13 +2,18 @@
 
 Every node process has one duplex pipe to the bus, read and written by background threads on both
 ends so neither event loop ever blocks on it. Everything crossing it is a JSON-ready dict with a
-"kind" (see `Kind`). The bus is the only place that stamps: it gives each published message its
-version, puts every stamped item on the run's one timeline, writes what a reopened session needs to
-Storage, and only then passes it on.
+"kind" (see `Kind`). The bus is the only place that stamps: it puts every stamped item on the run's
+one timeline, writes what a reopened session needs to Storage, and only then passes it on.
+
+A message sent to a node, by the main agent or by a node, is the supervisor's to allow (`deliver`):
+which nodes are connected, which have ended and what requests a node takes is its knowledge. A message
+it refuses goes back to the sender at once, with why, so the sender knows instead of waiting. One the
+bus delivers to a node that has not started waits in Storage until it starts, so it survives the
+session being closed and reopened.
 
 Incoming items are handled one at a time, in arrival order, and every stamp is taken under one lock,
 so timeline numbers increase in the order things reached the bus. What an instance that is no longer
-the current one for its node says (publishes, reports, asks, custom events) is dropped, leaving only a
+the current one for its node says (messages, reports, asks, custom events) is dropped, leaving only a
 `node.stale` trace record; what its process does (log records, its agent's steps) still goes out
 unstamped, so its own log tells how it ended.
 """
@@ -30,7 +35,8 @@ from emerge.callbacks import EventEmitter
 from emerge.events import Event, EventType
 from emerge.exceptions import RuntimeControlError
 from emerge.graph.graph import Graph
-from emerge.graph.ports import MainAgentMessage, Message, Ref
+from emerge.graph.messages import NodeMessage, Peer, Ref
+from emerge.graph.node import MAIN_AGENT_ID
 from emerge.runtime.state import LifecycleState, NodeRuntimeState
 from emerge.storage.base import AskRecord, Storage
 
@@ -43,7 +49,7 @@ logger = logging.getLogger(__name__)
 NODE_STALE = "node.stale"
 
 # Event types a node may push with `emit_event`: its own custom events, and the process events of
-# the agent modules it runs (model client, agent loop, tools). Everything else is the runtime's.
+# the agent modules it runs (model client, agent loop, tools, compaction). Everything else is the runtime's.
 NODE_EVENT_TYPES = frozenset(
     {
         EventType.NODE_CUSTOM,
@@ -54,6 +60,7 @@ NODE_EVENT_TYPES = frozenset(
         EventType.TOOL_STARTED,
         EventType.TOOL_FINISHED,
         EventType.AGENT_MESSAGE,
+        EventType.AGENT_COMPACTED,
     }
 )
 
@@ -63,19 +70,17 @@ class Kind(StrEnum):
 
     # node -> bus
     READY = "ready"  # setup() returned; run() is next
-    PUBLISH = "publish"  # {req, port, text, data, refs}
     REPORT = "report"  # {text}
     EVENT = "event"  # {event: Event.to_dict()}
     ASK = "ask"  # {req, question}; the reply carries {answer}
     SNAPSHOT = "snapshot"  # {data}
-    FETCH = "fetch"  # {req, port}; the reply carries {source, messages}, read from Storage
+    SEND = "send"  # {req, to, text, data, refs}; the reply carries the NodeMessage as stamped
     EXIT = "exit"  # {result, outcome, reason, error, returned}; the last thing sent
     # bus -> node
     CONTROL = "control"  # {op: pause | resume | stop}
-    PORT_MESSAGE = "port_message"  # {port, message}: a message for one of the node's inputs
-    INPUT = "input"  # {port, source, closed, start}: an input was rewired or closed
     REPLY = "reply"  # {req, ok, result, error, stop}
-    MAIN_AGENT_MESSAGE = "main_agent_message"  # {message}
+    MESSAGE = "message"  # {message}: a NodeMessage sent to the node
+    PEERS = "peers"  # {peers}: every node connected to it now, as Peer dicts
     # posted by the reading thread itself once the other end has closed the pipe
     DISCONNECTED = "disconnected"
 
@@ -85,10 +90,8 @@ def reply(req: int, result: Any = None, *, error: str | None = None, stop: bool 
     return {"kind": Kind.REPLY, "req": req, "ok": error is None, "result": result, "error": error, "stop": stop}
 
 
-def input_message(port: str, source: str | None, closed: bool, start: int | None = None) -> dict[str, Any]:
-    # `start`: the input reads what its source publishes after this version. Set on a rewiring to the
-    # new source's latest version at that moment; None reads from the oldest message still kept.
-    return {"kind": Kind.INPUT, "port": port, "source": source, "closed": closed, "start": start}
+def peers_message(peers: Iterable[Peer]) -> dict[str, Any]:
+    return {"kind": Kind.PEERS, "peers": [peer.model_dump(mode="json") for peer in peers]}
 
 
 class Channel:
@@ -147,7 +150,8 @@ class Channel:
 
 
 class LifecycleHandler(Protocol):
-    """What the bus hands to the supervisor: a process got going, said how it ended, or went away."""
+    """What the bus hands to the supervisor: a process got going, said how it ended, or went away, or
+    sent a message, which the supervisor allows or refuses (RuntimeControlError) and then has delivered."""
 
     async def on_node_ready(self, process: NodeProcess) -> None: ...
 
@@ -155,38 +159,40 @@ class LifecycleHandler(Protocol):
 
     async def on_node_disconnected(self, process: NodeProcess) -> None: ...
 
+    async def deliver(
+        self,
+        node_id: str,
+        *,
+        text: str | None = None,
+        data: Mapping[str, Any] | None = None,
+        refs: Iterable[Ref] = (),
+        sender: NodeProcess | None = None,
+    ) -> tuple[NodeRuntimeState, NodeMessage, bool]: ...
+
 
 class MessageBus:
     """Routes, stamps and stores everything between node processes and the main process."""
 
-    def __init__(self, run_id: str, storage: Storage, callbacks: EventEmitter, *, port_buffer: int) -> None:
+    def __init__(self, run_id: str, storage: Storage, callbacks: EventEmitter) -> None:
         self.run_id = run_id
         self.storage = storage
         self.callbacks = callbacks
-        self.port_buffer = port_buffer
         # Kept current by the supervisor; routing and the current-instance check read it.
         self.graph = Graph()
         self.lifecycle: LifecycleHandler | None = None
         self._processes: dict[str, NodeProcess] = {}
         self._inbox: asyncio.Queue[tuple[NodeProcess, dict[str, Any]] | None] = asyncio.Queue()
         self._timeline = asyncio.Lock()
-        # Last version per logical port (node, port). A replacement keeps counting, so a subscriber's
-        # cursor stays valid across it.
-        self._versions: dict[tuple[str, str], int] = {}
-        # Last MainAgentMessage.seq per instance.
-        self._main_seq: dict[str, int] = {}
+        # Last NodeMessage.seq per instance.
+        self._seq: dict[str, int] = {}
         self._asks: dict[str, tuple[NodeProcess, int]] = {}
         self._dispatcher: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
-        # Versions continue from what is stored, so a run carried on after its session was reopened
-        # never hands out a version twice.
-        for record in await self.storage.latest_port_messages(self.run_id):
-            self._versions[(record.node, record.port)] = record.version
-        # Likewise the numbers of messages queued for instances that had not started: an instance
-        # still waiting gets its next one after them.
+        # The numbers of messages queued for instances that had not started continue from what is
+        # stored: an instance still waiting gets its next one after them.
         for queued in await self.storage.queued_node_messages(self.run_id, include_delivered=True):
-            self._main_seq[queued.instance_id] = max(self._main_seq.get(queued.instance_id, 0), queued.seq)
+            self._seq[queued.instance_id] = max(self._seq.get(queued.instance_id, 0), queued.seq)
         self._dispatcher = asyncio.create_task(self._dispatch(), name=f"bus:{self.run_id}")
 
     async def close(self) -> None:
@@ -204,10 +210,10 @@ class MessageBus:
 
     async def attach(self, process: NodeProcess) -> None:
         self._processes[process.instance_id] = process
-        # Main-agent messages sent while the instance was still pending go first, in seq order.
+        # Messages sent while the instance was still pending go first, in seq order.
         queued = await self.storage.queued_node_messages(self.run_id, instance_id=process.instance_id)
         for item in queued:
-            process.send({"kind": Kind.MAIN_AGENT_MESSAGE, "message": item.message.model_dump(mode="json")})
+            process.send({"kind": Kind.MESSAGE, "message": item.message.model_dump(mode="json")})
         if queued:
             await self.storage.mark_node_messages_delivered(self.run_id, process.instance_id)
 
@@ -221,10 +227,6 @@ class MessageBus:
     def current_process(self, node_id: str) -> NodeProcess | None:
         spec = self.graph.node(node_id)
         return None if spec is None else self._processes.get(spec.instance_id)
-
-    def latest_version(self, node_id: str, port: str) -> int:
-        """The version most recently given to a message on output `node_id.port`, 0 before any."""
-        return self._versions.get((node_id, port), 0)
 
     def has_ask(self, ask_id: str) -> bool:
         return ask_id in self._asks
@@ -276,8 +278,9 @@ class MessageBus:
                 },
             )
 
-    async def deliver_main_agent_message(
+    async def deliver(
         self,
+        sender: NodeProcess | None,
         node_id: str,
         instance_id: str,
         acts_on_environment: bool,
@@ -285,27 +288,42 @@ class MessageBus:
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
-    ) -> MainAgentMessage:
-        """Stamp a message from the main agent and hand it to one instance.
+    ) -> NodeMessage:
+        """Stamp a message to one instance, from the main agent (`sender` None) or from a node process, and
+        hand it over: its seq among that instance's messages and its place on the timeline.
 
         An instance that has not started gets it when it starts: until then the message waits in
         Storage, so it survives the session being closed and reopened.
         """
         async with self._timeline:
             content_time = await self.storage.next_content_time(self.run_id)
-            seq = self._main_seq.get(instance_id, 0) + 1
-            message = MainAgentMessage(
-                seq=seq, timestamp=time.time(), content_time=content_time, text=text or "", data=data, refs=tuple(refs)
+            seq = self._seq.get(instance_id, 0) + 1
+            self._seq[instance_id] = seq
+            message = NodeMessage(
+                sender=MAIN_AGENT_ID if sender is None else sender.node_id,
+                seq=seq,
+                timestamp=time.time(),
+                content_time=content_time,
+                text=text or "",
+                data=data,
+                refs=tuple(refs),
             )
-            self._main_seq[instance_id] = seq
             payload = message.model_dump(mode="json")
-            self._emit(EventType.NODE_MAIN_AGENT_MESSAGE, node_id, instance_id, acts_on_environment, content_time, payload)
-            wire = {"kind": Kind.MAIN_AGENT_MESSAGE, "message": payload}
+            self._emit(EventType.NODE_MESSAGE, node_id, instance_id, acts_on_environment, content_time, payload)
+            if sender is not None:
+                self._emit(
+                    EventType.NODE_MESSAGE_SENT,
+                    sender.node_id,
+                    sender.instance_id,
+                    sender.acts_on_environment,
+                    content_time,
+                    {"to": node_id, **payload},
+                )
             process = self._processes.get(instance_id)
             if process is None:
                 await self.storage.queue_node_message(self.run_id, node_id, instance_id, message)
             else:
-                process.send(wire)
+                process.send({"kind": Kind.MESSAGE, "message": payload})
         return message
 
     async def answer_ask(self, ask_id: str, answer: str) -> AskRecord:
@@ -376,7 +394,7 @@ class MessageBus:
                 # A process event reaches nothing downstream: it only goes into the instance's own log.
                 await self._event(process, message)
                 return
-            self.emit_stale(process.node_id, process.instance_id, process.acts_on_environment, kind, port=message.get("port"))
+            self.emit_stale(process.node_id, process.instance_id, process.acts_on_environment, kind)
             if "req" in message:
                 process.send(reply(message["req"], error="this instance has been replaced and is stopping", stop=True))
             return
@@ -387,45 +405,6 @@ class MessageBus:
             if "req" not in message:
                 raise
             process.send(reply(message["req"], error=f"{type(e).__name__}: {e}"))
-
-    async def _publish(self, process: NodeProcess, message: dict[str, Any]) -> None:
-        port = message["port"]
-        key = (process.node_id, port)
-        async with self._timeline:
-            content_time = await self.storage.next_content_time(self.run_id)
-            version = self._versions.get(key, 0) + 1
-            published = Message(
-                source_node=process.node_id,
-                source_instance=process.instance_id,
-                source_port=port,
-                version=version,
-                timestamp=time.time(),
-                content_time=content_time,
-                text=message["text"],
-                data=message["data"],
-                refs=tuple(Ref.model_validate(ref) for ref in message["refs"]),
-            )
-            await self.storage.put_port_message(published, run_id=self.run_id)
-            self._versions[key] = version
-            payload = published.model_dump(mode="json")
-            process.send(reply(message["req"], payload))
-            consumers = self.graph.consumers_of(process.node_id, port)
-            for sub in consumers:
-                target = self.current_process(sub.target_node)
-                if target is not None:
-                    target.send({"kind": Kind.PORT_MESSAGE, "port": sub.target_port, "message": payload})
-            self._emit(
-                EventType.PORT_PUBLISHED,
-                process.node_id,
-                process.instance_id,
-                process.acts_on_environment,
-                content_time,
-                {
-                    "port": port,
-                    **{key: payload[key] for key in ("version", "text", "data", "refs")},
-                    "to": [f"{sub.target_node}.{sub.target_port}" for sub in consumers],
-                },
-            )
 
     async def _report(self, process: NodeProcess, message: dict[str, Any]) -> None:
         async with self._timeline:
@@ -475,31 +454,27 @@ class MessageBus:
         # Overwritten in place and pushed to nobody: the main agent reads it when it looks.
         await self.storage.set_node_snapshot(self.run_id, process.node_id, process.instance_id, message["data"])
 
-    async def _fetch(self, process: NodeProcess, message: dict[str, Any]) -> None:
-        # What an input catches up from: everything its source port still keeps, as stored. The
-        # reply names the source it read, so the node can drop it if the input was rewired meanwhile.
-        sub = self.graph.source_of(process.node_id, message["port"])
-        if sub is None:
-            process.send(reply(message["req"], {"source": None, "messages": []}))
-            return
-        records = await self.storage.port_messages(self.run_id, sub.source_node, sub.source_port)
-        process.send(
-            reply(
-                message["req"],
-                {
-                    "source": f"{sub.source_node}.{sub.source_port}",
-                    "messages": [record.message.model_dump(mode="json") for record in records],
-                },
+    async def _send(self, process: NodeProcess, message: dict[str, Any]) -> None:
+        assert self.lifecycle is not None
+        try:
+            _, sent, _ = await self.lifecycle.deliver(
+                message["to"],
+                text=message["text"],
+                data=message["data"],
+                refs=[Ref.model_validate(ref) for ref in message["refs"]],
+                sender=process,
             )
-        )
+        except RuntimeControlError as e:
+            process.send(reply(message["req"], error=str(e)))
+            return
+        process.send(reply(message["req"], sent.model_dump(mode="json")))
 
     _handlers: dict[str, Callable[[MessageBus, NodeProcess, dict[str, Any]], Any]] = {
-        Kind.PUBLISH: _publish,
         Kind.REPORT: _report,
         Kind.EVENT: _event,
         Kind.ASK: _ask,
         Kind.SNAPSHOT: _snapshot,
-        Kind.FETCH: _fetch,
+        Kind.SEND: _send,
     }
 
     # -- helpers --------------------------------------------------------------

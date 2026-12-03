@@ -1,0 +1,14 @@
+{
+  "services": {
+    "sam3": {
+      "port": 8002,
+      "gpu": "GPU-ea1e8fa8-b05d-79e5-8ba7-25408e0220fa",
+      "checkpoint": "checkpoints/sam3/sam3.pt"
+    },
+    "graspnet": {
+      "port": 8003,
+      "gpu": "GPU-ea1e8fa8-b05d-79e5-8ba7-25408e0220fa",
+      "checkpoint": "checkpoints/graspnet/checkpoint-rs.tar"
+    }
+  }
+}

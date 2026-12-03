@@ -12,9 +12,9 @@ description: EMERGE-Policy 2.0 的开发说明：项目要做成什么、代码�
 EMERGE-Policy 2.0 是一个以 **Graph Engineering** 为核心的多本体（多台异构机器人）协同框架。
 
 - **主 Agent 不直接解任务**。它把用户目标画成一张 Graph，启动它，看 Graph 传回的消息，再分阶段续画或修改这张图。
-- **节点（Node）承载具体功能**，形式不限：Agent、小模型、函数都行。节点负责操作机器人、加工观测、校验结果、在线写代码等。每个节点声明自己的输入、输出和可能的结局（outcome）。主 Agent 还能现场写新的节点类型。
+- **节点（Node）承载具体功能**，形式不限：Agent、小模型、函数都行。节点负责操作机器人、加工观测、校验结果、在线写代码等。每个节点声明自己可能的结局（outcome），收请求的还声明收什么请求（`Request`）。主 Agent 还能现场写新的节点类型。
 - **边有两种**：
-  - 数据边：读别的节点的输出，决定谁能看到什么。
+  - 连接：两个节点互发消息，不分方向，决定谁能看到什么。操作节点经它向替它干活的节点发请求、收回结果，也经它把攒下的情况直接交给接手的节点（对方还没启动，消息就排队等它）。
   - 启动边：等别的节点以指定结局结束才启动，表达先后、等待和按结局分叉。
 - **图只往前长**。结束的节点连同结局永远留在图里，节点不重启；要重做就新增节点。
 - 项目的完整打算、哪些已有、哪些还没拍板：读 `references/vision.md`。
@@ -25,31 +25,37 @@ EMERGE-Policy 2.0 是一个以 **Graph Engineering** 为核心的多本体（多
 emerge/
   config events exceptions callbacks   基础
   models/          模型层：OpenAI responses / chat_completions、Anthropic messages；流式、重试
-  graph/           Node 基类与 NodeContext 协议、端口、边、注册表、校验、patch、图文件 spec
+  graph/           Node 基类与 NodeContext 协议、消息与引用、边、注册表、校验、patch、图文件 spec
   storage/         SQLite，一个对话一个库
   runtime/         supervisor（启停节点）、bus（消息盖章）、节点子进程、改图提交、关闭与接着跑、反馈、转录与节点日志（transcript）
   agent/           通用 Agent 模块：messages、tool、middleware、state、context、loop、skills、permissions、memory
                    主 Agent：agent、session、inbox、control、tools/、prompts/
   tools_library/   共享工具库，任何 agent 都能挑：robot.py、files.py（read_file、glob、grep）、images.py、compute.py、
                    memory.py（单任务 memory 的三个工具，按各 agent 自己的 memory 生成）
-  nodes/           emerge 自带的节点类型，每个对话都注册：robot_agent/（操作本体的节点 Agent：node、agent、tools/、prompts/、skills/）
+  nodes/           emerge 自带的节点类型，每个对话都注册：robot_agent/（操作本体的节点 Agent：node、agent、tools/、prompts/、skills/）、
+                   grasp_preview/（操作节点要时才算抓取、画在图上的普通代码节点：node、gripper）、
+                   verify/（只靠看判断场景里一件事成不成立：node、prompts/）；deps.py（节点里 agent 共用的 deps）
   application.py cli.py   把上面组装成一个应用
-  workspace_template/     新工作区的 config.json、AGENTS.md、USER.md、memory/MEMORY.md（全局 memory，空的）
+  workspace_template/     新工作区整个复制它：config.json、AGENTS.md、USER.md、memory/（全局 memory：ego 动作的示例图和说明）
 robot/             机器人层，和 emerge 平级
   base/            protocol（文件格式、manifest）、client（RobotClient）、simulation（时钟循环、driver 接口、写盘线程）
   robodojo/        RoboDojo 驱动、manifest.json、config.json
-tui/               终端界面，为每个对话启动机器人底层
-third_party/RoboDojo   子模块
+model_services/    模型服务，和 emerge 平级：SAM3、GraspNet 各一个服务进程；protocol、server、client、launch（启停）、
+                   config.json（端口、卡、权重）、<名>_server.py
+tui/               终端界面，为每个对话启动机器人底层，打开时启动模型服务、退出时关掉
+third_party/RoboDojo  third_party/sam3  third_party/graspnet-baseline   子模块
+checkpoints/       模型服务的权重，不进版本管理
 ```
 
 **依赖方向，必须守住：**
 
 - `graph` 不依赖 runtime、storage。
-- `agent` 的通用模块不依赖 runtime、storage、graph，也不依赖主 Agent 的 inbox、control、session。主 Agent 和 robot_agent 节点都用它们组装自己，以后的节点 Agent 也一样。
+- `agent` 的通用模块不依赖 runtime、storage、graph，也不依赖主 Agent 的 inbox、control、session。主 Agent 和 robot_agent、verify 节点都用它们组装自己，以后的节点 Agent 也一样。
 - `nodes` 不 import runtime、storage：节点在自己的进程里只经 `NodeContext` 和运行时打交道。
 - `tools_library` 不 import runtime、graph、storage，因为节点进程要直接加载它。
 - `agent/__init__.py` 延迟导入主 Agent 的名字，导入通用模块时不拖进 runtime。
 - emerge 只通过 `RobotClient` 和对话文件夹下的 `robot/` 文件跟机器人打交道，不碰驱动。
+- `model_services` 不 import emerge、robot、tui；服务进程才导入 torch 和模型包，客户端只导入服务模块拿 `DESCRIPTOR`。emerge 只经它的客户端调模型服务，TUI 只经它的 `ModelServices` 启停。
 
 改 runtime、agent、工具、机器人层之前，读 `references/architecture.md`。
 
@@ -99,6 +105,7 @@ third_party/RoboDojo   子模块
 | 共享工具库的规矩 | `emerge/tools_library/__init__.py` 的模块 docstring |
 | 全局 memory 和单任务 memory | `emerge/agent/memory.py` 的模块 docstring，`references/architecture.md` 的 Memory 一节 |
 | 主 Agent 的提示词 | `emerge/agent/prompts/` |
-| 节点 Agent（robot_agent）的组成和规矩 | `emerge/nodes/robot_agent/` 各模块的 docstring，提示词在它的 `prompts/` |
+| emerge 自带节点（robot_agent、grasp_preview、verify）的组成和规矩 | `emerge/nodes/robot_agent/`、`emerge/nodes/grasp_preview/`、`emerge/nodes/verify/` 各模块的 docstring，提示词在各自的 `prompts/` |
+| 模型服务的协议、启停、每个服务的输入输出格式 | `model_services/` 各模块的 docstring，`references/architecture.md` 的模型服务一节 |
 
 导读里的行号是按 2026-11-21 的代码写的，代码改动后会偏移，以当前代码为准。

@@ -12,7 +12,7 @@ from typing import Any, Generic, TypeVar
 from emerge.models.types import Usage
 
 # What the tools of one agent act on, reached through `TurnContext.deps`: the main agent's is
-# `agent.tools.MainAgentDeps`, the robot agent's `nodes.robot_agent.tools.RobotAgentDeps`. The library's
+# `agent.tools.MainAgentDeps`, an agent's inside a node `nodes.deps.NodeAgentDeps`. The library's
 # tools read only what every agent's has: `tools_library.LibraryDeps`.
 DepsT = TypeVar("DepsT")
 

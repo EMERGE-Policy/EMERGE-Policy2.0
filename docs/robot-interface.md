@@ -1,5 +1,23 @@
 # 机器人底层接口（设计草案）
 
+2026-12-03：RoboDojo 的 `move_ee` 和 ego 动作不再让 cuRobo 的 `plan_path` 挑终点关节。手指侧着指向另一条臂的位姿，`plan_path` 常挑底座转半圈、臂翻到另一侧的解（12-02 完整吐司 v5、v6 各遇到一次，之后附近的位姿都规划不到路；离线复现 3 次里 3 次、3 次里 2 次翻面）。现在驱动让 cuRobo 的逆运动学交出 32 个种子的全部解（`IK_SEEDS`），没有底座转动在 120°（`MAX_BASE_TURN`）以内的就换种子再解，最多 3 次（`IK_TRIES`），关节 1～5 各换到离起点最近的 2π 等价值，取最大关节变化最小的那组，再 `plan_joint` 过去；逆运动学一个解都没有时退回 `plan_path`。终点要底座转超过 120° 或任一关节转超过 π（手腕拧一整圈）的，动作失败，原因说明要绕底座甩过去或把手腕拧一圈。`go_home` 不受这个限制，是脱困的路。原来"`plan_path` 的路径转超过 π 才改用最近解"那条去掉。离线回放 2288 个历史动作：成功率 92.9% → 93.4%，底座转超过 120° 的 7 次 → 0，两种都成功的 2117 个里 2106 个终点不变（6.2）。`go_home` 的说明改成"步骤之间只在脱困时用"，`move_ee` 的失败原因多一种。
+
+2026-12-02 晚：RoboDojo 设夹爪的动作（`set_gripper`，或带 `gripper` 的 `move_ee`、`move_joints`）走完自己的拍数后，停在最后的指令上接着走，等手指停下（一拍里读数变化小于 `FINGERS_STILL` = 0.01：到了开度，或夹在东西上）才结束，最多多走 `FINGERS_WAIT` = 25 拍。原来指令一到位动作就结束，手指还在半路：实测从全开合到 0，动作结束时读数 0.454，再 2 拍才到 0.185；从全合张到 1，结束时 0.621，再约 7 拍才到 0.99；节点拿到的状态和画面里手指没到位，下一个动作也就在手指没夹紧时开始了。臂的说明（`ARM`）写明：抓取点在指尖后约 1.3 cm，两指最多张开约 8.8 cm，全开读数 1，合空读数约 0.19 而不是 0（`gripper_scale` 是 -0.01～0.044 m，手指关节下限是 0，指令越过它是为了压紧中间的东西），夹着东西时两指相距约 (10.8 × 读数 − 2) cm（6.2）。
+
+2026-12-02：录像打开时，`robot/recorder/` 里多了每个相机的最新画面 `<相机>_latest.jpg`，每秒覆盖几次，仿真跑着的时候就能看机器人在干什么（mp4 要等收尾才完整）。
+
+2026-11-30：本体描述加上夹爪的形状，给画夹爪、查夹爪会撞到什么的程序用（emerge 的 `grasp_preview` 节点）。驱动接口新增可选方法 `gripper(arm) -> list[GripperPart]`，默认空（4.1）：夹爪一块块刚体，每块一个网格文件（trimesh 能读的格式，米）、开度为 0 时它在末端坐标系里的位姿 `pose`，和开度从 0 到 1 时它在末端坐标系里移动的距离 `opening`（不动的部分，比如手掌，为零）。底层启动时把网格拷进 `robot/<本体>/gripper/<臂>/`，body.json 多一项 `grippers`：`{臂: [{"mesh", "pose", "opening"}]}`，`mesh` 是相对对话文件夹的路径，驱动没描述的臂是空列表（2.1、2.8、4.6）。`RobotClient.read_body()` 交出时把 `mesh` 换成绝对路径（第 5 节）；`protocol/paths.py` 新增 `gripper_dir`。共享工具 `list_bodies` 交给模型时去掉 `grippers`，网格是给程序用的。RoboDojo 驱动从 X5A.urdf 读出 link6 和 joint7、joint8 带动的两根手指，关节值按 RoboDojo 自己的夹爪控制换算：开度 g 时主关节 = `gripper_scale` 的下限 + g ×（上限 − 下限），从动关节按 mimic 系数跟随；link6 在末端后面 `gripper_bias` 处（6.2）。
+
+2026-11-29：共享工具库交给模型的观测不再带相机的内外参：`read_observation` 和 `send_action` 结束后附带的观测里，每个相机只有 `image`、`depth` 两个路径，加上 `extra`，图片照旧交给模型。内外参每次观测都跟着进历史、之后每次请求重发，是观测文字的大头，模型却很少用：按 tiktoken 的 o200k_base 数，扔瓶子成功案例里 80 次 `send_action` 的返回平均 708 token，去掉内外参后 299。observation.json 照旧存完整的内外参，`locate_pixels` 照旧在内部按图取同一拍的深度和内外参。新增共享工具 `read_camera_geometry(body, image)`，共 9 个：按一张相机图交回拍它那一拍的相机名、内参和外参，不带图，相机不测深度也能查。`RobotClient` 新增 `read_camera(image)`：按图找回拍它的那一拍、那个相机在观测里的记录（`{"camera", "image", "depth", "intrinsics", "extrinsics"}`），不是这个本体快照里的相机图就抛 RobotError；按图找同一拍、校验图属于这个本体只在这里做，`locate_pixels` 和 `read_camera_geometry` 都用它（2.5、第 5、7 节）。
+
+2026-11-28 补充：共享图像工具 `image_process`（包括 `locate_pixels` 生成的标注图）按源图片拍号归档到 `images/<tick>/`，文件名包含调用节点名、时间和随机串。已加工图再次加工沿用拍号，多拍拼图取最新来源拍号，来源都没有拍号时放 `images/unassigned/`（2.1、第 5 节）。
+
+2026-11-28：RoboDojo 驱动的关节路径改成从手臂实测的关节出发（`set_gripper`、`stay` 仍停在上一次的指令上，夹爪仍从上一次的指令出发）；`plan_path` 给出转动超过 π 的路径时，改用逆运动学解换到离起点最近的 2π 等价值、再 `plan_joint` 规划过去；`go_home` 回离起点最近的那个 HOME 等价姿态（6.2）。
+
+2026-11-27 补充：共享工具库的 `send_action` 改为发完等动作结束再返回，像 computer-use 的动作带回截图：交回每条臂的动作怎么结束的（`status`、`result`），加上这个本体同一拍的状态和观测（和 `read_state`、`read_observation` 交出的一样，图片一并交给模型），agent 一次调用就发了动作、看到结果，不再反复调 `read_action` 等。等待在工具这一层，异步轮询，节点一停就取消；`RobotClient` 的方法照旧立即返回。发完时调用者自己还占着没有动作的臂（这个本体或别的本体上），底层要等它，等下去就是等自己，所以立即返回，说动作还没开始。`RobotClient` 新增 `held_without_action()`：这个节点占着、没有 pending 或 running 动作的臂。`read_action` 留给别人发的动作，和这样没开始的动作（第 5 节）。
+
+2026-11-27：RoboDojo 的动作从 4 种扩到 17 种，方案和进度见 `docs/robot-action-plan.md`（6.2）。`move_ee` 改走 RoboDojo 自带的 cuRobo 规划的路径（`plan_path`），绕开桌子，找不到路径就失败；新增 `go_home`（用 cuRobo 的 `plan_joint` 回到写死在驱动里的开局关节 `HOME`，6 个都是 0，夹爪不动；说明里写明只在整个任务做完后用一次）和 12 个 `ego_` 动作（按夹爪自己的方向平移若干厘米，或绕抓取点转若干度；目标从末端的实测位姿算起，再像 `move_ee` 一样规划）。驱动在动作开始时算出一条从上一次指令出发的关节路径，拍数按路径的总行程算，每拍沿路径等距取点；路径是直线时和以前一样（6.2）。驱动不再自己解逆运动学。腕部相机的说明补上画面方向和夹爪方向的对应（6.2）。RoboDojo 的 manifest 去掉 `allowed_actions`，两个本体都能发驱动的全部动作，动作清单只在驱动的 `ACTIONS` 里（2.8、2.9）。删掉没有调用方的 `RoboDojoClient`（`robot/robodojo/client.py`），`robot.robodojo` 只导出 `RoboDojoDriver`；节点用 `RobotClient.send_action` 发 body.json 里列的动作（第 0、5、6、7 节）。实测：规划只管到手腕，cuRobo 的碰撞模型里没有手指，桌面比真实的低 2.5 cm；开局的折叠姿态往下走，PhysX 里臂会和自己碰上。这些情况规划得出、走不到，动作照样报 "Ran"（6.2、6.3）。
+
 2026-11-25：只改 2.1 的目录树，机器人文件不变：工作区多了全局 memory `memory/MEMORY.md`，对话文件夹里的 `memory/` 换成 `global_memory/`（全局 memory 的图的副本）和 `task_memory/`（主 Agent 的单任务 memory）。
 
 2026-11-24 补充：去掉 `robot/base/config.py` 和 `Config`。config.json 只由 `python -m robot` 读：构造驱动、记录启动之前先校验全部键（报错带上文件路径），`log_level`、`driver` 只在启动时用，其余四项作为关键字参数交给 `run_simulation(driver, session_dir, *, poll_interval=0.01, jpeg_quality=95, save_scene=True, record=False)`，取代原来的 `config` 参数；直接调用时只传要改的几项（2.10、4.8）。去掉 `capture.JPEG_QUALITY`，`cut` 的 `jpeg_quality` 改为必填，四项的默认值只写在 `run_simulation` 的签名里。config.json 的格式不变。同日早些时候：驱动注册表 `frontend/registry.py` 只登记驱动：两层的 `ENVIRONMENTS` 改为私有的 `_DRIVERS`，直接是「环境名 → `模块:类`」，比如 `"robodojo": "robot.robodojo.driver:RoboDojoDriver"`；对外只剩 `environment_names()` 和 `load_driver_class(name)`，用法不变，驱动照旧用到时才导入。去掉没有调用方的 `load_client_class()`，`robot`、`robot.base`、`robot.base.frontend` 不再导出它；环境的客户端（比如 `RoboDojoClient`）由用它的代码直接导入（第 7 节）。同日早些时候：`SimulationProcess` 改为 `SimulationProcess(session_dir, launch)`：前端把手上已有的 `Launch` 交给它，它不再读 `launch.json`，子进程 `python -m robot --session` 照旧自己读。子进程对象收为私有，前端只用 `status`、`tick` 和 `stop()`；`status` 交出 `SimulationStatus`，一次查询同时有阶段 `phase`（`starting` / `running` / `exited`）和退出码 `exit_code`（退出后才有），只看 status.json 的修改时间、不打开它；拍号仍由 `tick` 按需读；`stop()` 遇到已经退出的进程直接交出退出码。`robot` 新导出 `SimulationStatus`、`SimulationPhase`。TUI 的启动改为收到配置先 `record_launch` 再直接用这份配置，没收到才 `read_launch` 读一次（4.9）。同日早些时候：读取启动记录的接口改为 `read_launch()`（2.7）。CLI 入口的配置读取和日志设置内联到 `main()`，新建与恢复各自取得 `Launch` 后共用一次驱动加载。新建时先读配置、构造驱动，成功后才写 `launch.json` 并删旧场景；构造失败保留原记录和场景。构造时的 `TypeError` 直接保留 traceback（4.8）。
@@ -8,7 +26,7 @@
 
 ## 0. 一句话
 
-每个对话有自己的一套机器人文件，放在对话文件夹 `sessions/<对话>/robot/` 下。一个底层进程服务一个对话。节点写 `action.json` 占臂、发动作，读 `state.json` 拿本体状态，读 `observation.json` 拿观测。底层只有一个时钟，按"发观测 → 节点决策 → 一起执行 → 全部做完再发观测"的循环推进仿真；"发观测"指在同一拍写出本体状态和观测这两个文件，它们都带拍号。动作只说要做什么，走几拍由驱动按幅度算。底层每走一拍就把整个场景覆盖保存到 `robot/scene`，进程被杀掉后再启动，会从这个文件回到原来的场景。节点不做场景操作；重置场景是 TUI 的事：停掉底层、删掉 `robot/scene`、再启动，世界回到对话开始时的场景。节点用的是所在环境的客户端，它继承 `RobotClient`。
+每个对话有自己的一套机器人文件，放在对话文件夹 `sessions/<对话>/robot/` 下。一个底层进程服务一个对话。节点写 `action.json` 占臂、发动作，读 `state.json` 拿本体状态，读 `observation.json` 拿观测。底层只有一个时钟，按"发观测 → 节点决策 → 一起执行 → 全部做完再发观测"的循环推进仿真；"发观测"指在同一拍写出本体状态和观测这两个文件，它们都带拍号。动作只说要做什么，走几拍由驱动按幅度算。底层每走一拍就把整个场景覆盖保存到 `robot/scene`，进程被杀掉后再启动，会从这个文件回到原来的场景。节点不做场景操作；重置场景是 TUI 的事：停掉底层、删掉 `robot/scene`、再启动，世界回到对话开始时的场景。节点通过 `RobotClient` 读写这些文件。
 
 ## 1. 分工
 
@@ -46,14 +64,17 @@ workspace/
   sessions/
     <对话>/                      对话文件夹，节点的 ctx.session_dir
       .emerge/  trace.jsonl  global_memory/  task_memory/  code/  runs/
+      images/<拍号>/              图像工具生成的标注图、裁剪图、拼图，按源图片拍号归档
+      images/unassigned/          来源都没有拍号的加工图，例如只加工参考图片
       robot/
         status.json              最新一拍的拍号和这一拍的任务回合，所有本体的快照都写完才写（2.11）
         launch.json              这个对话的底层怎么启动：驱动名和驱动配置，配置里写了从哪个场景开始（2.7）
         scene                    整个场景，底层每走一拍覆盖保存；重置时删掉
         simulation.log           底层作为独立进程运行时的输出
-        recorder/                每个相机的录像，一拍一帧；config.json 打开 record 时底层写（2.10）
+        recorder/                每个相机的录像，一拍一帧；还有每个相机的最新画面 <相机>_latest.jpg，每秒覆盖几次，跑着的时候看；config.json 打开 record 时底层写（2.10）
         <本体>/                   每个本体一个文件夹（2.9），比如 left/、right/
-          body.json              本体是什么：臂、相机、动作，各自的说明（2.8）
+          body.json              本体是什么：臂、相机、动作，各自的说明，每条臂夹爪的形状（2.8）
+          gripper/<臂>/           那条臂夹爪各部分的网格，body.json 的 grippers 指向它们（2.8）
           action.json            每条臂：谁在用、当前动作
           history.jsonl          结束了的动作，一行一个；给人 debug，节点不读
           state.json             最新的本体状态
@@ -159,7 +180,7 @@ workspace/
 - **同一拍**：本体状态和观测在同一拍一起拍，两个文件带同一个拍号；图像、深度、臂的状态、相机内外参都来自这一拍。
 - **什么时候上传**：一次执行里所有动作都做完、仿真停下时上传一次。停着期间不重复上传，执行过程中也不上传。底层刚启动时也是停着的，所以启动后马上会上传一次。
 - **拍号**：每走一拍加 1，只增不减，按对话计数。对话第一次启动底层时从 0 开始；之后底层重启，接着上次最后的拍号往下数（上次最后一拍加 1）；重置场景就是重启，拍号也不归零。
-- **按拍号存**：每拍的内容存在 `obs/<拍号>/` 下：`state.json`、`observation.json`、各相机的 `.jpg` 和测深度的相机的 `_depth.npz`，存了就不再覆盖，底层重启也不清。`state.json`、`observation.json` 永远是最新一份的副本。图像路径里带着拍号目录，所以拿着一张图，就能找回和它同一拍的深度、相机内外参（`locate_pixels` 就是这样做的，第 5 节）。
+- **按拍号存**：每拍的内容存在 `obs/<拍号>/` 下：`state.json`、`observation.json`、各相机的 `.jpg` 和测深度的相机的 `_depth.npz`，存了就不再覆盖，底层重启也不清。`state.json`、`observation.json` 永远是最新一份的副本。图像路径里带着拍号目录，所以拿着一张图，就能找回和它同一拍的深度、相机内外参（`RobotClient.read_camera` 就是这样做的，`locate_pixels` 用它，第 5 节）。
 - **写的顺序**：先把 `obs/<拍号>/` 下的文件写全，再换 `observation.json`，最后换 `state.json`。所以 `state.json` 一显示新拍号，这一拍的所有文件都已经就位：要和它配对的观测，就按它的拍号去读 `obs/<拍号>/observation.json`（`read_observation(state["tick"])`）。
 - **约定**：位姿格式是 `[x, y, z, qw, qx, qy, qz]`；末端位姿和相机外参在同一个坐标系里：本体系（驱动给的是世界系，底层发布时换算，见 2.9）。夹爪取实测开度，范围 0~1，1 表示全开。
 - **扩展**：驱动通过 `get_extra()` 往观测里加别的字段，放在 `observation.json` 的 `extra` 下，比如 RoboDojo 的任务指令。
@@ -198,11 +219,20 @@ workspace/
 {
   "base_pose": [-0.3, -0.45, 0.765, 0.7071, 0, 0, 0.7071],
   "arms": {"left_arm": "ARX X5 arm of a RoboDojo dual-arm robot (Isaac Sim): 6 joints, parallel gripper; joint speed limit 5 rad/s. Its end effector is the grasp point between the fingers: ..."},
-  "cameras": {"cam_head": "fixed, above and behind the table", "cam_left_wrist": "on the wrist of left_arm"},
+  "cameras": {"cam_head": "fixed, above and behind the table", "cam_left_wrist": "on the wrist of left_arm, above its gripper, looking along the fingers: ..."},
   "actions": {
-    "move_joints": "joints: 6 angles, rad; gripper: 0..1, optional, left out it keeps its last command. A straight line in joint space from the last command; ...",
+    "move_joints": "joints: 6 angles, rad; gripper: 0..1, optional, left out it keeps its last command. A straight line in joint space from where the arm is, not planned, ...",
     "move_ee": "pose: [x, y, z, qw, qx, qy, qz] of the end effector in this body's frame, metres; ...",
-    "set_gripper": "...", "stay": "..."
+    "go_home": "...", "set_gripper": "...", "stay": "...",
+    "ego_move_forward": "The direction is the gripper's own, unrelated to the body's frame and the world's. cm: how many centimetres, above 0. ...",
+    "...": "..."
+  },
+  "grippers": {
+    "left_arm": [
+      {"mesh": "robot/left/gripper/left_arm/link6.STL", "pose": [-0.145, 0, 0, 1, 0, 0, 0], "opening": [0, 0, 0]},
+      {"mesh": "robot/left/gripper/left_arm/link7.STL", "pose": [-0.0584, 0.0149, -0.0002, 1, 0, 0, 0], "opening": [0, 0.054, 0]},
+      {"mesh": "robot/left/gripper/left_arm/link8.STL", "pose": [-0.0584, -0.0149, -0.0002, 1, 0, 0, 0], "opening": [0, -0.054, 0]}
+    ]
   }
 }
 ```
@@ -213,9 +243,11 @@ workspace/
 | `arms` | manifest 给它的臂，说明取自驱动的 `arms()` | 臂 → 是什么 |
 | `cameras` | manifest 给它的相机，说明取自驱动的 `cameras()` | 相机 → 在哪 |
 | `actions` | manifest 的 `allowed_actions`，没写就是驱动的全部；说明取自驱动的 `actions()` | 动作类型 → 参数、默认值和含义；位姿用本体系 |
+| `grippers` | manifest 给它的臂，形状取自驱动的 `gripper(arm)` | 臂 → 夹爪的各部分：网格（拷到 `gripper/<臂>/` 后相对对话文件夹的路径）、开度为 0 时在末端坐标系里的位姿、开度从 0 到 1 时的移动；驱动没描述时为空列表 |
 
 - 只有这个本体自己的东西，不提别的本体。
 - `actions` 就是这个本体能发的全部动作类型：client 和底层都按它拦下别的（2.9），驱动只会收到它们。
+- `grippers` 是给程序用的（画夹爪、查它会撞到什么），共享工具 `list_bodies` 交给模型时不带它。
 
 ### 2.9 本体隔离（manifest）
 
@@ -224,8 +256,8 @@ workspace/
 ```json
 {
   "bodies": {
-    "left":  {"arms": ["left_arm"],  "cameras": ["cam_head", "cam_left_wrist"], "extra": ["instruction"], "base_pose": [-0.3, -0.45, 0.765, 0.7071, 0, 0, 0.7071], "allowed_actions": ["move_joints", "move_ee", "set_gripper", "stay"]},
-    "right": {"arms": ["right_arm"], "cameras": ["cam_head", "cam_right_wrist"], "extra": ["instruction"], "base_pose": [0.3, -0.45, 0.765, 0.7071, 0, 0, 0.7071], "allowed_actions": ["move_joints", "move_ee", "set_gripper", "stay"]}
+    "left":  {"arms": ["left_arm"],  "cameras": ["cam_head", "cam_left_wrist"], "extra": ["instruction"], "base_pose": [-0.3, -0.45, 0.765, 0.7071, 0, 0, 0.7071]},
+    "right": {"arms": ["right_arm"], "cameras": ["cam_head", "cam_right_wrist"], "extra": ["instruction"], "base_pose": [0.3, -0.45, 0.765, 0.7071, 0, 0, 0.7071]}
   }
 }
 ```
@@ -283,7 +315,7 @@ robot/
 | `save_scene` | `true` | 每走一拍存一次场景；关掉后再启动，是从上一份存下的场景接着跑，不是从停下的地方 |
 | `record` | `false` | 录像：每个相机一个 mp4，一拍一帧，按真实速度播放（帧率是驱动 `tick_seconds()` 的倒数），存在 `robot/recorder/`（见下）。打开后驱动每走一拍都要渲染一次相机，仿真会变慢 |
 
-**录像**：`record` 打开时，底层在起始那一拍和之后每走一拍，都调一次驱动的 `get_images()`，把图拷一份交给录像线程（`simulation/recorder.py`），由每个相机一个 ffmpeg 子进程编成 H.264 的 mp4，时钟不等编码。帧不取自快照：快照只在一次执行结束时发，动作进行中的画面全在这些帧里。一个底层进程录一段，存成 `robot/recorder/<开始录像的时间>_<相机>.mp4`；重置就是重启，所以重置前后各是一段。世界停着等节点时不走拍，视频里没有这段。退出时收尾；ffmpeg 在自己的进程组里，底层被强杀时它读到输入结束，也会把文件写完整。录像只给人看，节点和主 Agent 都不读，`RobotClient` 也不知道它。
+**录像**：`record` 打开时，底层在起始那一拍和之后每走一拍，都调一次驱动的 `get_images()`，把图拷一份交给录像线程（`simulation/recorder.py`），由每个相机一个 ffmpeg 子进程编成 H.264 的 mp4，时钟不等编码。mp4 要等收尾才完整，跑着的时候看不了，所以录像线程同时把每个相机的最新一帧覆盖写到 `robot/recorder/<相机>_latest.jpg`，两次之间至少隔 0.25 秒；先写到旁边再改名替换，打开的人看到的总是一张完整的图。帧不取自快照：快照只在一次执行结束时发，动作进行中的画面全在这些帧里。一个底层进程录一段，存成 `robot/recorder/<开始录像的时间>_<相机>.mp4`；重置就是重启，所以重置前后各是一段。世界停着等节点时不走拍，视频里没有这段。退出时收尾；ffmpeg 在自己的进程组里，底层被强杀时它读到输入结束，也会把文件写完整。录像只给人看，节点和主 Agent 都不读，`RobotClient` 也不知道它。
 
 ### 2.11 status.json（拍号和任务回合）
 
@@ -375,6 +407,12 @@ class ActionSpec:
     text: str                      # 参数、默认值和含义，原样写进 body.json；位姿按本体系写
     poses: tuple[str, ...] = ()    # 哪些参数是位姿：底层把它们从本体系换算成世界系，再交给 execute_action
 
+@dataclass(frozen=True)
+class GripperPart:
+    mesh: Path                     # 这块的网格文件，trimesh 能读的格式，米
+    pose: tuple[float, ...]        # 开度为 0 时，网格坐标系在末端坐标系里的位姿 [x, y, z, qw, qx, qy, qz]
+    opening: tuple[float, float, float] = (0.0, 0.0, 0.0)  # 开度从 0 到 1 时它在末端坐标系里移动多远，按比例；不动的为零
+
 class RobotDriver(ABC):
 
     @abstractmethod
@@ -388,6 +426,9 @@ class RobotDriver(ABC):
     @abstractmethod
     def actions(self) -> dict[str, ActionSpec]:
         """execute_action 能做的所有动作类型。"""
+
+    def gripper(self, arm: str) -> list[GripperPart]:
+        """这条臂的夹爪，一块块刚体，随末端一起动；驱动不描述时为空（默认）。"""
 
     @abstractmethod
     def manifest(self) -> Manifest:
@@ -535,7 +576,7 @@ class RobotDriver(ABC):
     robot/scene 存在：load_scene(robot/scene)，接着上次跑；不存在（第一次启动、重置之后）：就从这个场景开始
     manifest()、arms()、cameras()、actions() 核对
     拍号：取 status.json 和各本体 obs/ 下最大的拍号加 1，都没有就是 0
-    按 manifest 给每个本体写 body.json
+    按 manifest 给每个本体写 body.json；gripper(arm) 给出的网格拷进本体文件夹的 gripper/<臂>/
     各本体 action.json 的臂按 manifest 重排；上次留下的、没做完的动作记为 failed，所有 holder 清空
     上传观测
     开着录像：按 1 / tick_seconds() 的帧率开录，get_images() 作为第一帧交给录像线程
@@ -671,10 +712,10 @@ RoboDojo 的实现是 `scenes(env_cfg="arx_x5", layout_seed=0)`，扫描 `Assets
 
 `RobotClient` 是节点用的接口：读本体、占臂、放臂、发动作、读本体状态和观测，对节点来说就是一组可以直接调用的工具。它是一个具体的类，只做一件事：读写对话文件夹下 `robot/<本体>/` 里的文件，和 `run_simulation` 交流。
 
-- 每个环境的客户端继承它，加上按自己动作集写好的方法（比如 RoboDojo 的 `move_joints(arm, joints, gripper=None)`、`set_gripper(arm, opening)`，返回动作 id），节点就不用手拼 `{"action_type": ..., "parameters": {...}}`。动作只给目标，不给拍数。
+- 动作用 `send_action` 发，`{臂: {"action_type": ..., "parameters": {...}}}`：动作类型和参数照本体 body.json 的 `actions`（2.8）。动作只说做什么，不给拍数。
 - 以后接真机，改的是仿真这一侧：在 `robot/` 下新建一个环境文件夹，写一个新的驱动，照样读写这个文件夹，节点这一侧不用改。
 
-所有方法都立即返回，不会在里面等：每个方法就是读一次本体文件夹，或者在锁下改一次它的 action.json。需要等的话，由节点自己轮询（节点的规则由用户写）。下面是它的方法：
+所有方法都立即返回，不会在里面等：每个方法就是读一次本体文件夹，或者在锁下改一次它的 action.json。要等动作结束，由用它的一方自己轮询；emerge 的共享工具 `send_action` 就在工具里等（见本节末）。下面是它的方法：
 
 ```python
 def body_names(session_dir: Path | str) -> list[str]:
@@ -689,7 +730,8 @@ class RobotClient:
 
     # 本体
     def read_body(self) -> dict:
-        """这个本体是什么（body.json）：{"base_pose", "arms", "cameras", "actions"}，不含别的本体。"""
+        """这个本体是什么（body.json）：{"base_pose", "arms", "cameras", "actions", "grippers"}，不含别的本体。
+        grippers 里每块的 "mesh" 换成绝对路径。"""
 
     # 臂
     def hold(self, arm: str) -> None:
@@ -711,6 +753,10 @@ class RobotClient:
         """这条臂当前的动作（或最近做完的那个），包括状态、结果等。没有过动作时返回 None。
         以前的动作在本体的 history.jsonl 里，是给人 debug 的，节点不读。"""
 
+    def held_without_action(self) -> list[str]:
+        """这个本体上这个节点占着、却没有 pending 或 running 动作的臂，按本体里的顺序。要给 run 和 node，没给抛 RobotError。
+        有这样的臂时（不论在这个本体还是别的本体上），底层不开始下一次执行，这个节点发的动作就在等它自己。"""
+
     # 本体状态和观测
     def read_state(self, tick: int | None = None) -> dict | None:
         """读本体状态：不给 tick 就读最新一份（state.json），给了就读 obs/<tick>/state.json。
@@ -721,10 +767,16 @@ class RobotClient:
         没有这一份时返回 None。交出去的图像和深度路径是文件的绝对路径（文件里存的是相对对话文件夹的路径）；
         不测深度的相机，depth 是 None。"""
 
+    def read_camera(self, image: Path | str) -> dict:
+        """拍下一张快照图的相机，照那一拍的观测记录交出：{"camera", "image", "depth", "intrinsics", "extrinsics"}，
+        camera 是相机名，其余和 read_observation(那一拍) 里这个相机的一样（路径是绝对路径）。腕部相机跟着臂动，
+        外参是拍这张图时的，不会拿后来的一拍顶替。image 是 read_observation 交出的图像绝对路径；
+        不是这个本体快照里的相机图（别的本体的图、深度文件、加工过的图都不是），抛 RobotError。"""
+
     def locate_pixels(self, image: Path | str, pixels: Sequence[Sequence[float]]) -> dict:
         """一张快照图上的像素 [u, v]（u 从左数的列，v 从上数的行，可以带小数），按深度换成本体系的点（2.4）。
-        image 是 read_observation 交出的图像绝对路径；用的深度和相机内外参都取自这张图所在的那一拍、同一个相机，
-        不会拿后来的深度去解释旧图。返回 {"camera", "points"}：points 按像素的顺序，每个是
+        image 是 read_observation 交出的图像绝对路径；用的深度和相机内外参是 read_camera 按这张图找回的，
+        同一拍、同一个相机，不会拿后来的深度去解释旧图。返回 {"camera", "points"}：points 按像素的顺序，每个是
         {"pixel", "point", "depth", "depth_around"}：point 是本体系的 [x, y, z]（米，和末端位姿同一坐标系），
         没测到深度时是 None；depth_around 是周围 EDGE_RADIUS（3）个像素内最近和最远的深度，两者差几厘米说明像素在边缘上。
         image 不是这个本体快照里的相机图、相机不测深度、像素在图外，抛 RobotError。"""
@@ -738,12 +790,14 @@ class BodyViolation(RobotError): ... # 不是这个本体的臂，或它不能�
 
 节点能做的就是上面这些：读本体、占臂、放臂、发动作、读本体状态和观测。场景的保存和恢复由底层自己做，重置由 TUI 做（2.7），节点都碰不到。
 
-emerge 里的 agent（主 agent 和 agent 节点都一样）不直接写这些调用，而是用共享工具库 `emerge/tools_library/robot.py` 的 8 个工具：`list_bodies`、`read_state`、`read_observation`、`locate_pixels`、`read_action`、`hold`、`release`、`send_action`。agent 不和拍号打交道：工具参数里没有 step、tick、ticks，`read_state`、`read_observation` 只读最新一份，交出去时去掉 `tick`。每个工具调用都新建一个 `RobotClient`：读的工具只给 `session_dir` 和本体，`read_observation` 把每个相机的图像和深度路径换成相对对话文件夹的路径写进 JSON，同时把图片（只有 RGB）交给模型；`locate_pixels(body, image, pixels)` 收的是 `read_observation` 给的图像路径，把算出的点交给模型，同时用 `image_process` 在那张图上给每个像素画一个带编号的方框，把画好的图也交给模型，让它核对点得对不对；`hold`、`release`、`send_action` 以调用者 deps 里的 `run_id`、`node_id` 作为 run 和 node。主 agent 的 node 是 `emerge/graph/node.py` 的 `MAIN_AGENT_ID = "main_agent"`，图校验不许节点用这个 id。`send_action` 标了 `needs_approval`：在会先问用户的 agent 里（比如 TUI 的 `ask` 模式），要等用户批准才发。
+emerge 里的 agent（主 agent 和 agent 节点都一样）不直接写这些调用，而是用共享工具库 `emerge/tools_library/robot.py` 的 9 个工具：`list_bodies`、`read_state`、`read_observation`、`locate_pixels`、`read_camera_geometry`、`read_action`、`hold`、`release`、`send_action`。agent 不和拍号打交道：工具参数里没有 step、tick、ticks，`read_state`、`read_observation` 只读最新一份，交出去时去掉 `tick`。每个工具调用都新建一个 `RobotClient`：读的工具只给 `session_dir` 和本体，`read_observation` 交出每个相机的图像和深度路径（换成相对对话文件夹的路径）和 `extra`，不带 `tick`，也不带相机的内外参，同时把图片（只有 RGB）交给模型：内外参每次观测都跟着进历史、之后每次请求重发，模型却很少用；`locate_pixels(body, image, pixels)` 收的是 `read_observation` 给的图像路径，把算出的点交给模型，同时用 `image_process` 在那张图上给每个像素画一个带编号的方框，把画好的图也交给模型，让它核对点得对不对；`read_camera_geometry(body, image)` 收同样的图像路径，交回 `RobotClient.read_camera` 找到的相机名、内参、外参（`{"camera", "intrinsics", "extrinsics"}`），不带图，相机不测深度也能查；它的说明写明找点、抓东西直接用 `locate_pixels`，要矩阵本身（相机在哪、朝哪，选视角，把点投到图上等计算）时才用它；`hold`、`release`、`send_action` 以调用者 deps 里的 `run_id`、`node_id` 作为 run 和 node。`send_action` 发完就在工具里等：异步轮询 `read_action`，节点一停就取消；等这次发的动作都结束，交回每条臂的 `status`、`result`，加上这个本体同一拍的状态和观测（和 `read_state`、`read_observation` 交出的一样，图片一并交给模型），agent 一次调用就发了动作、看到结果。发完时调用者还占着没有动作的臂（`held_without_action`，这个本体或别的本体上），底层要等它，等下去就是等自己：这时立即返回，说动作还没开始；给那条臂发了动作（那一次会等全部结束）或者放开它，动作才开始。`read_action` 用来看别人发的动作，或者这样没开始的动作。主 agent 的 node 是 `emerge/graph/node.py` 的 `MAIN_AGENT_ID = "main_agent"`，图校验不许节点用这个 id。`send_action` 标了 `needs_approval`：在会先问用户的 agent 里（比如 TUI 的 `ask` 模式），要等用户批准才发。
+
+图像工具的输出统一写到 `images/<tick>/<node_id>-<时间>-<随机串>.png`。拍号从源相机图的快照路径取得，已加工图再次加工时沿用其目录的拍号；多拍拼图取最新来源拍号，来源都没有拍号的放 `images/unassigned/`。`locate_pixels` 的标注图也遵循这套规则，由 `image_process` 一处负责落盘；工具结果仍给出可以直接读取的相对路径。
 
 节点里大概这样用：
 
 ```python
-from robot import RobotClient    # 或换成环境自己的客户端，比如 RoboDojoClient
+from robot import RobotClient
 
 robot = RobotClient(ctx.session_dir, "left", run=ctx.run_id, node=ctx.node_id)    # 文件在 ctx.session_dir / "robot" / "left"；只读时 RobotClient(ctx.session_dir, "left")
 robot.hold("left_arm")
@@ -762,7 +816,7 @@ robot.release("left_arm")
 
 ## 6. 接 RoboDojo（已接通）
 
-代码在 `robot/robodojo/`：`RoboDojoDriver`（驱动）、`RoboDojoClient`（客户端），注册名 `robodojo`。RoboDojo 本身一行没改。
+代码在 `robot/robodojo/`：`RoboDojoDriver`（驱动），注册名 `robodojo`。RoboDojo 本身一行没改。
 
 ### 6.1 怎么跑起来
 
@@ -774,26 +828,36 @@ python -m robot --session <对话文件夹> --driver robodojo --config robodojo.
 
 - `robodojo.json`（驱动配置）：`{"task": "stack_bowls", "layout_id": 0, "device_id": 5}`。`task` 和 `layout_id` 就是从哪个场景开始：`layout_id` 指 `Assets/Eval_Layout/RoboDojo/<env_cfg>/<layout_seed>/stack_bowls_<layout_id>.json` 这个评测布局，默认 0。其余可选项：`env_cfg`（默认 `arx_x5`）、`layout_seed`（评测布局集，默认 0）、`step_lim`（这一回合的步数上限，见下）、`finish_on_episode_end`（RoboDojo 判回合结束时底层退出，默认 true）、`headless`（默认 true）、`max_joint_delta_per_tick`、`max_gripper_delta_per_tick`（每拍指令最多变多少，默认 0.034906585 rad 和 0.1，见 6.2）。录像不是驱动的选项，在 `config.json` 里开（2.10）。
 - **步数上限**：不写 `step_lim`，就沿用 RoboDojo 为这个任务定的上限（任务构造时自己设的 `env.step_lim`，比如 `stack_bowls_random` 800 步、`stack_blocks` 550 步）；写了才覆盖。按这个顺序取：对话 `launch.json` 的 `step_lim` → 环境 `config.json` 的 `driver.step_lim` → 任务自带的上限。哪一处省略或写 `null` 都算没写，不表示不限步数；环境 `config.json` 默认不写这一项。驱动拿到值才覆盖 `env.step_lim`，步数检查照旧由 RoboDojo 自己在 `take_action` 后做，不另加限制。例：两处都没写，`stack_bowls_random` 是 800；`config.json` 写 2000、`launch.json` 没写，是 2000；`launch.json` 再写 3000，是 3000。status.json 的 `step_limit` 显示的就是这个生效值（2.11）。`step_lim` 沿用 RoboDojo 的名字；它和 status.json 的 `steps` 都是对 `take_action` 的计数，和拍号是两回事。
-- 启动约 1 分钟（Isaac Sim 约 15 秒，建场景、cuRobo 编译内核占其余时间）；之后每拍约 140 ms（含每拍存一次场景）。
+- 启动约 1 分钟（Isaac Sim 约 15 秒，建场景、cuRobo 编译内核占其余时间）；之后每拍约 140 ms（含每拍存一次场景）。要规划路径的动作在开始的那一拍多花一次规划，约 0.07 s，找不到路径时约 0.1～0.2 s。
 
 ### 6.2 驱动怎么做
 
 - **建环境**：照 RoboDojo `src/eval_client/main.py` 的做法拼配置、调 `create_eval_env`，只服务一个环境（`num_envs=1`）。策略服务器的客户端换成一个什么都不发的替身（RoboDojo 重置时会调它）。
 - **摆好布局、登记成功条件**：`start()` 最后按配置的 `layout_id` 调 `env.reset(seed=[layout_id])` 摆出布局（任务没有这个布局就报 `RobotError`），再照 `run_eval()` 开头调 `run_reward()`、`get_score()`（任务的这两个方法登记成功条件和评分规则，只在这里调一次）。不登记的话 RoboDojo 把"没有检查项"算成功，第一拍就结束回合。
 - **一拍**：两条臂的目标拼成 `left/right_arm_joint_state`、`left/right_ee_joint_state` 四个键，调一次 `env.take_action`，是仿真里的 0.04 秒（驱动的 `TICK`，`tick_seconds()` 返回的就是它）。没有动作的臂沿用上一次的指令（还没下过指令时用当前实测值）。
-- **臂、相机和动作是什么**：只写在驱动的 `ARMS`、`CAMERAS`、`ACTIONS` 里，底层原样写进每个本体的 body.json（2.8），这里不再抄。`cameras()` 按环境实际有的相机从 `CAMERAS` 取说明，缺说明的相机在启动时直接报错。动作有 `move_joints`、`move_ee`、`set_gripper`、`stay` 四种，都在关节空间里匀速插值（`move_ee` 开始时解一次逆运动学），`RoboDojoClient` 各有一个同名方法，都只收目标、返回动作 id。
-- **一个动作走几拍**：驱动在动作开始的那一拍算，节点不填。动作控制的部分（关节；给了 `gripper` 或是 `set_gripper` 时的夹爪）从上一次的指令出发（还没下过指令时就是实测值），直线插值到目标；没控制的部分停在上一次的指令上。拍数 N 取
+- **臂、相机和动作是什么**：只写在驱动的 `ARMS`、`CAMERAS`、`ACTIONS` 里，底层原样写进每个本体的 body.json（2.8），这里不再抄。`cameras()` 按环境实际有的相机从 `CAMERAS` 取说明，缺说明的相机在启动时直接报错。动作有 17 种：`move_joints`、`move_ee`、`go_home`、`set_gripper`、`stay`，和 12 个 `ego_` 动作（`ego_move_forward` / `backward` / `left` / `right` / `up` / `down` 填厘米 `cm`，`ego_turn_left` / `right`、`ego_tilt_up` / `down`、`ego_twist_left` / `right` 填度数 `degrees`，都只收正数）。腕部相机的说明写明它在夹爪上方、顺着手指看：画面的左边是夹爪自己的左边，画面的上方大致是夹爪自己的上方。
+- **夹爪的形状**（`gripper(arm)`）：从 RoboDojo 机器人对象的 `urdf_path`（X5A.urdf）读。手掌是末端连杆 link6，在末端后面 `gripper_bias`（0.145 m）处；两根手指是 `gripper_joints_name`（joint7、joint8）这两个平移关节带动的 link7、link8，位姿按关节的 origin 和 axis 算。关节值按 RoboDojo 自己的夹爪控制换算：开度 g 时主关节（`gripper_move.base`）= `gripper_scale` 下限 + g ×（上限 − 下限）（`sign` 为 −1 时反过来），从动关节按 `gripper_move.mimic` 的系数和偏移跟随。X5 的手指网格沿末端的 x 长 8.6 cm，指尖在末端前 1.3 cm；全开时两指内侧相距 8.9 cm。
+- **动作走哪条路**：动作开始的那一拍，驱动算出一条从手臂实测关节出发的关节路径。从实测出发而不从上一次的指令出发：臂被东西挡住、停在半路时，上一次的指令不在它站的地方，从指令出发的路径会接着往挡住它的东西上推（实测：交瓶子时左臂停在离目标 36 cm 处，再发同一个目标 0.6 秒就报完成，臂一动不动）。
+  - `move_joints` 是到目标关节的直线，不规划；`set_gripper`、`stay` 关节停在上一次的指令上。
+  - `move_ee` 把目标从抓取中心退回 `link6`、减去环境原点、换到臂的基座系，让 RoboDojo 规划器的逆运动学（`planner.ik_solver.solve_pose`，`return_seeds=32`）交出全部解，取离实测关节最近的那组（关节 1～5 先换到最近的 2π 等价值），再 `planner.plan_joint` 过去；逆运动学没解时退回 `planner.plan_path(实测关节, 目标, real_robot_pose=臂的基座位姿)`。终点要底座转超过 120° 或任一关节转超过 π 的，动作失败。规划器是 RoboDojo 为 X5 建的那一个，两条臂共用，碰撞世界里只有桌子。
+  - `go_home` 调 `planner.plan_joint(实测关节, HOME 换到离实测最近的 2π 等价值)`，和 HOME 是同一个姿态（RoboDojo 的回原位判定比的是末端位姿，不看关节值）。`HOME` 是写死在驱动里的开局关节，6 个都是 0（`x5.py:24`；实测各布局开局都是 0，见 6.3）。
+  - ego 动作的目标是末端的实测位姿右乘夹爪系里的一步：平移沿夹爪的一根轴走 `cm` 厘米，转动绕过抓取点的一根轴转 `degrees` 度，再像 `move_ee` 一样规划。前 = +x，左 = +y，上 = +z（腕部相机那一侧）；`ego_turn_left` 绕 +z，`ego_tilt_up` 绕 −y，`ego_twist_left` 绕 −x，反向的动作反过来。目标从实测位姿算，和 agent 读到的状态、腕部画面一致；路径也从实测关节出发。
+  - 规划失败，动作立即以 `Failed:` 结束，臂不动。
+  - 规划只管到手腕：cuRobo 的碰撞模型里没有手指，桌面也比真实的低 2.5 cm（见 6.3）。让手指伸进桌面的目标照样能规划出来，走的时候指尖碰到桌面，臂停在那里，动作照样报 "Ran"。实测：手指朝下、抓取点发到 z = 0.70 m，夹爪停在 0.779 m，姿态偏了 13°。从开局的折叠姿态往下走也一样：cuRobo 认为能走，PhysX 里臂和自己碰上，往下 3 cm 停在差 34 mm 的地方。
+  - 不用 `solve_ik` 加直线：它只给一个解，有时离当前关节很远。实测从开局往后 3 cm，8 次里 3 次给出要转 9.6、3.1、9.5 rad 的解，直线走过去会扫过桌子和臂自己；`plan_path` 对同一个目标直接失败。`plan_path` 自己也会绕：X5 的关节 1～5 限位是 ±10 rad（`X5A.urdf`），同一个位姿有好几组差 2π 的解，它不总是停在离起点最近的那组。2026-11-28 离线重放此前全部会话里的 1978 次 `move_ee` 和 ego 动作：7 次路径转超过 π，最多 9.4 rad（一个 15° 的 `ego_turn_right`），臂绕着底座甩一圈多，撞上另一条臂或桌上的东西。2026-11-28 起的做法是 `plan_path` 的路径转超过 π 时改用逆运动学最近解。2026-12-03 发现这还不够：`plan_path` 挑终点看的是它自己的代价，手指侧着指向另一条臂的位姿，它常挑底座转半圈的解（转 2.9 rad，没超过 π，拦不住）；兜底用的 `solve_ik_to_joint` 只给它认为最好的一个解，也可能是翻过去的（v5 那次实际走到的关节和这个解几乎一样）。所以改成上面那样，由驱动在全部逆运动学解里挑最近的。离线回放 2288 个动作（含 12-02 的 326 个）：成功率 92.9% → 93.4%，底座转超过 120° 的 7 次 → 0，两种都成功的 2117 个里 2106 个终点不变。脚本和结果在 `/data/yuqingchi/tmp/emerge-curobo/`（`flip_repro.py`、`replay_nearest.py`）。
+- **一个动作走几拍**：驱动在动作开始的那一拍算，节点不填。关节指令沿上面那条路径走（从实测关节出发）；夹爪（`move_joints`、`move_ee` 给了 `gripper`，或是 `set_gripper`）从上一次的指令直线插值到目标；没控制的部分停在上一次的指令上。还没下过指令时，上一次的指令就是实测值。路径的总行程 S 和拍数 N 取
 
   ```
-  N = max(1, ceil(max_i |q目标_i − q上次_i| / max_joint_delta_per_tick),
+  S = Σ_k max_i |q(k+1)_i − q(k)_i|
+  N = max(1, ceil(S / max_joint_delta_per_tick),
              ceil(|g目标 − g上次| / max_gripper_delta_per_tick))
   ```
 
-  q_i 是第 i 个关节的角度指令（rad），g 是夹爪开度指令（0 闭合到 1 全开），ceil 向上取整；没控制的部分差为 0，不影响 N。起点用上一次的指令而不用实测值，是为了让指令逐拍连续、不跳：夹爪夹着东西时实测开度停在物体宽度（比如 0.53），指令却是 0，从实测值出发，第一拍的指令就会跳回 0.48，等于先松手（实测：带 `gripper=0` 抬起 10 cm，方块在第一拍滑了 4.7 mm；从上一次的指令出发不滑）。例：关节最大要转 0.5 rad、夹爪从 1 关到 0，按默认上限 0.0349 rad（2°）和 0.1，关节要 ceil(14.3) = 15 拍、夹爪要 10 拍，取 15 拍；`stay` 和零幅度的动作都是 1 拍。所有部分在同一拍走完，每拍指令的变化不超过上限。两个上限在 `config.json` 的 `driver` 里（`max_joint_delta_per_tick` 默认 0.034906585，`max_gripper_delta_per_tick` 默认 0.1），构造驱动时检查，必须是有限的正数。它们限的是指令，不是真实的运动速度：走满 N 拍动作就结束，臂可能还没到（比如夹爪合上后实测还在收敛，或者被东西挡住），结果一句话只说跑完了（`"Ran move_ee on left_arm."`），到没到看之后的本体状态和观测。拍数只记在驱动的 DEBUG 日志里。
+  q(k)_i 是路径上第 k 个点第 i 个关节的角度（rad）：每一段取变化最大的那个关节，累加起来就是 S，直线时 S = max_i |q目标_i − q实测_i|。g 是夹爪开度指令（0 闭合到 1 全开），ceil 向上取整；夹爪没控制时差为 0，不影响 N。第 n 拍的关节指令取路径上行程走到 S·n/N 的那一点，所以每拍每个关节的指令变化都不超过 max_joint_delta_per_tick；直线时就是匀速插值。夹爪的起点用上一次的指令而不用实测值，是为了不松手：夹爪夹着东西时实测开度停在物体宽度（比如 0.53），指令却是 0，从实测值出发，第一拍的指令就会跳回 0.48，等于先松手（实测：带 `gripper=0` 抬起 10 cm，方块在第一拍滑了 4.7 mm；从上一次的指令出发不滑）。例：关节最大要转 0.5 rad、夹爪从 1 关到 0，按默认上限 0.0349 rad（2°）和 0.1，关节要 ceil(14.3) = 15 拍、夹爪要 10 拍，取 15 拍；`stay` 和零幅度的动作都是 1 拍。所有部分在同一拍走完，每拍指令的变化不超过上限。两个上限在 `config.json` 的 `driver` 里（`max_joint_delta_per_tick` 默认 0.034906585，`max_gripper_delta_per_tick` 默认 0.1），构造驱动时检查，必须是有限的正数。它们限的是指令，不是真实的运动速度：走满 N 拍动作就结束，臂可能还没到（比如被东西挡住）；设夹爪的动作例外，走满 N 拍后停在最后的指令上，等手指停下（一拍里读数变化小于 `FINGERS_STILL` = 0.01）才结束，最多再走 `FINGERS_WAIT` = 25 拍，因为手指跟在指令后面好几拍（从全开合到 0，指令到位时手指才走一半，再 2 拍停下；张开要再约 7 拍）。结果一句话只说跑完了（`"Ran move_ee on left_arm."`），到没到看之后的本体状态和观测。拍数只记在驱动的 DEBUG 日志里。
 
-- **观测**：关节 `rm.get_joint`，夹爪取 `rm.get_end_effector_real_val` 的实测值，按 `gripper_scale` 归一化并截到 0~1。图像和深度取同一次 `env.get_obs()` 的 `vision.<相机>.color` 和 `vision.<相机>.depth`。`take_action` 只推物理、不渲染，`get_obs()` 先把相机渲到当前状态再取数；驱动把这次观测留着，直到世界再动（`execute_action`、`load_scene`）才作废，所以一拍只渲一次：快照的图像和深度、开着录像时这一拍的帧，用的都是这一次。内参取 `camera_manager`，外参取 `camera_manager` 再右乘 `diag(1, −1, −1, 1)`：RoboDojo 的相机按 USD 摆（x 右、y 上、朝 −z 看），换成 OpenCV 光学系才和内参对得上（实测：三个相机把桌面像素反投影，换算后 z = 0.7652～0.7655 m，桌面在 0.765 m；不换算是 1.18 m、1.85 m）。`get_extra` 只给任务指令：`{"instruction"}`；步数在 status.json 里（见下面的"任务回合"）。
+- **观测**：关节 `rm.get_joint`，夹爪取 `rm.get_end_effector_real_val` 的实测值，按 `gripper_scale` 归一化并截到 0~1。`gripper_scale` 是 -0.01～0.044 m，而手指关节的下限是 0（X5A.urdf），所以两指合拢、中间没东西时读数是 0.185，不是 0：指令 0 越过两指相碰的位置 1 cm，是为了让手指压紧中间的东西。图像和深度取同一次 `env.get_obs()` 的 `vision.<相机>.color` 和 `vision.<相机>.depth`。`take_action` 只推物理、不渲染，`get_obs()` 先把相机渲到当前状态再取数；驱动把这次观测留着，直到世界再动（`execute_action`、`load_scene`）才作废，所以一拍只渲一次：快照的图像和深度、开着录像时这一拍的帧，用的都是这一次。内参取 `camera_manager`，外参取 `camera_manager` 再右乘 `diag(1, −1, −1, 1)`：RoboDojo 的相机按 USD 摆（x 右、y 上、朝 −z 看），换成 OpenCV 光学系才和内参对得上（实测：三个相机把桌面像素反投影，换算后 z = 0.7652～0.7655 m，桌面在 0.765 m；不换算是 1.18 m、1.85 m）。`get_extra` 只给任务指令：`{"instruction"}`；步数在 status.json 里（见下面的"任务回合"）。
 - **深度**：`arx_x5` 默认不开深度，相机配置里每个相机的 `distance_to_image_plane` 标注器也是注释掉的。驱动在 `start()` 读进配置后在内存里打开：`observation.vision.depth = true`（`approximate_depth` 关掉），给每个相机加上 `distance_to_image_plane_capture` 标注器。RoboDojo 的文件不改。
-- **末端**：末端是夹爪的抓取中心，在 `link6`（RoboDojo 报位姿、解逆运动学用的 link）沿它的 x 轴前方 `gripper_bias` 处，这个数取自 RoboDojo 的机器人配置，X5 是 0.145 m。`get_ee_pose` 返回 `link6` 位姿往前挪这一段；`move_ee` 解逆运动学前先退回 `link6`。末端坐标系：x 从手腕穿过两指向外，y 是两指开合的方向，z = x × y，写在 `ARM` 的说明里。实测：两指指尖的中点在 `link6` 系里是 (0.1576, 0, −0.0001) m，各种姿态下都不变，抓取中心比指尖靠后约 1.3 cm。
+- **末端**：末端是夹爪的抓取中心，在 `link6`（RoboDojo 报位姿、规划用的 link）沿它的 x 轴前方 `gripper_bias` 处，这个数取自 RoboDojo 的机器人配置，X5 是 0.145 m。`get_ee_pose` 返回 `link6` 位姿往前挪这一段；规划前把目标退回 `link6`。末端坐标系：x 从手腕穿过两指向外，y 是两指开合的方向，z = x × y，写在 `ARM` 的说明里。实测：两指指尖的中点在 `link6` 系里是 (0.1576, 0, −0.0001) m，各种姿态下都不变，抓取中心比指尖靠后约 1.3 cm。
 - **录像**：由底层做（2.10），驱动只管把图交出来。RoboDojo 自己每调一次 `get_obs()` 就往它的回合视频里追加一帧，写在它的 `eval_result/` 下，只在 `run_eval()` 里收尾；驱动不调 `run_eval()`，所以在 `start()` 里把这个追加关掉，不留半截的临时视频。
 - **任务回合**（status.json，2.11）：都在拍快照时读，和本体状态、观测同一拍；读的是上一次 `take_action` 末尾 `is_episode_end()` 算好的结果，读本身不改任何东西。
   - `steps` 是 `env.take_action_cnt[0]`；`step_limit` 是此刻生效的 `env.step_lim`，读环境，不读配置文件。
@@ -817,7 +881,7 @@ python -m robot --session <对话文件夹> --driver robodojo --config robodojo.
 | obs 里的末端位姿相对环境原点，相机外参却是世界系，驱动要统一成一个坐标系 | `env/robot_manager/robot_manager.py:131`、`env/camera_manager/camera_manager.py:469` |
 | 相机外参是相机 xform 的世界位姿，相机相对 xform 不转，所以是 USD 的相机约定（x 右、y 上、朝 −z 看）；内参是 OpenCV 的像素约定，`cx = 宽/2` | `env/camera_manager/camera_manager.py:454`、`env/camera_manager/camera_manager.py:469`、`env_cfg/camera/template.py` |
 | 深度要开两处：`env_cfg/arx_x5.yml` 的 `observation.vision.depth`，和 `env_cfg/camera/camera_config.yml` 里每个相机的 `distance_to_image_plane` 标注器（默认注释掉） | `env/observation_manager/obs_manager.py:141`、`env/camera_manager/capture/tiled_capture_manager.py:86` |
-| 末端位姿和逆运动学都是 `link6`（法兰），两指沿 `link6` 的 y 轴开合，抓取中心在它的 x 轴前方 `gripper_bias` = 0.145 m | `Assets/Robots/x5/robot_config.yml`、`Assets/Robots/x5/X5A.urdf`（`joint7`、`joint8`） |
+| 末端位姿和规划都是 `link6`（法兰），两指沿 `link6` 的 y 轴开合，抓取中心在它的 x 轴前方 `gripper_bias` = 0.145 m | `Assets/Robots/x5/robot_config.yml`、`Assets/Robots/x5/X5A.urdf`（`joint7`、`joint8`） |
 | `take_action` 只推物理、不渲染（`step()` 里是 `sim_step(render=False)`），相机的图停在上一次渲染；`get_obs()` 先用 `render_for_capture()` 把相机渲到当前状态再取数 | `eval_env.py:642`、`env/observation_manager/obs_manager.py:81` |
 | `get_obs()` 只渲染、不推进物理，但会往回合视频里追加一帧；视频只在 `run_eval` 里由 `save_video` 收尾，`reset` 和 `close` 会把没收尾的丢掉 | `eval_env.py:269`、`eval_env.py:921`、`eval_env.py:199`、`eval_env.py:224` |
 | 任务成功、失败或步数用完时回合结束；每次 `take_action` 之后都会自动检查 | `eval_env.py:465`、`eval_env.py:841` |
@@ -826,6 +890,12 @@ python -m robot --session <对话文件夹> --driver robodojo --config robodojo.
 | 每个任务在构造时自己设 `self.step_lim`（`stack_bowls_random` 800，`stack_blocks` 550） | `task/RoboDojo/tasks/stack_bowls_random.py:9`、`task/RoboDojo/tasks/stack_blocks.py:19` |
 | 两个同名的 `get_score`：任务的 `get_score()` 登记评分规则；评分管理器的 `get_score()` 读结果，交出 `get_reward()` 缓存的分数（0～100），没有缓存时现算、不改状态 | `task/RoboDojo/tasks/stack_bowls_random.py:36`、`env/reward_manager/reward_manager.py:650`、`reward_manager.py:527` |
 | 两条臂共用一个 CuRobo 规划器，碰撞世界里只有桌子 | `robot_manager.py:51`、`env/planner_manager/curobo_planner.py:425` |
+| `plan_path` 的目标是 `link6` 相对环境原点的位姿，`real_robot_pose` 是臂的基座位姿，用来换到规划器的坐标系；`plan_joint` 收起止关节；两者都返回 `{"status": "Success" / "Fail", "position": 路径上每个点的 6 个关节}` | `env/planner_manager/curobo_planner.py:153`、`curobo_planner.py:205` |
+| cuRobo 的碰撞模型只有 `base_link`、`link1`～`link6`、`camera_base`、`camera`，没有手指（`link7`、`link8`）；`link6` 的碰撞球沿它的 x 轴只到 0.09 m，指尖在 0.158 m。规划器的桌面顶在 0.74 m（`table_height=0.74`），真实桌面在 0.765 m | `Assets/Robots/x5/curobo.yml`（`collision_link_names`、`collision_spheres`）、`env/robot_manager/robot_manager.py:539` |
+| 开局姿态（关节全 0）下往夹爪的下方走，要关节 3 往负方向转；Isaac 里关节 1～5 的限位是 ±10 rad，挡住它的是臂自己（PhysX 打开了自碰撞），cuRobo 的碰撞球没算到。实测往下 3 cm：规划要关节 3 到 −0.110，实际停在 −0.036 | `env/robot_manager/robot_config/x5.py:15`（`enabled_self_collisions=True`） |
+| `solve_ik` 只返回一个解（`return_seeds=1`），可能离当前关节很远；`plan_path` 先解 32 个逆运动学解、再优化轨迹，找不到无碰撞的路径时返回 `Fail` | `curobo_planner.py:337`、`curobo_planner.py:153`、`third_party/curobo/curobo/_src/motion/motion_planner.py:233` |
+| 臂的初始关节 6 个都是 0；所有任务都用同一份机器人配置（`arx_x5` → `dual_x5`），任务代码不改它。实测 stack_bowls 布局 0～5、stack_blocks 布局 0～3，开局两条臂都是 0（\|q\| < 3e-12） | `env/robot_manager/robot_config/x5.py:24`、`env_cfg/robot/dual_x5.yml` |
+| 54 个任务里 47 个把"两臂回到原位"写进成功条件（`all_robot_back_to_origin` / `is_robot_back_to_origin`）：末端位置每个方向和原点差不超过 0.15 m、姿态差不超过 20°，原点是回合开始时末端的实测位姿 | `env/reward_manager/reward_manager.py:829`、`env/reward_manager/func_parser.py:1631` |
 | 左臂基座在 (-0.3, -0.45, 0.765)，右臂在 (0.3, -0.45, 0.765)；关节速度上限 5 rad/s | `env_cfg/robot/dual_x5.yml`、`env/robot_manager/robot_config/x5.py:41` |
 | 同一任务内换布局用 `env.reset(seed=[i])`；换任务要重启 Isaac 进程 | `src/eval_client/main.py` |
 | 布局文件 `Assets/Eval_Layout/<基准>/<配置>/<种子>/<任务>_<编号>.json` 记录物体的初始摆放。`env.reset(seed=[编号])` 按这个文件重建场景，臂回到初始姿态 | `env/seed_manager/seed_manager.py`、`src/eval_client/eval_env.py:208` |
@@ -856,7 +926,7 @@ robot/
       actions.py              action.json：Holder、Action、Arm、ActionFile（read/edit）；动作的生命周期 Status、status_of
       snapshots.py            state.json、observation.json、status.json：State、Observation、Snapshot、Episode、EndReason；publish、publish_all 的写入顺序；next_tick
     client/                   节点这一侧
-      robot_client.py         RobotClient：节点用的接口，读本体、占臂、发动作、读状态和观测、把像素按深度换成点（locate_pixels）；环境的客户端继承它；body_names
+      robot_client.py         RobotClient：节点用的接口，读本体、占臂、发动作、读状态和观测、按图找回拍它的相机（read_camera）、把像素按深度换成点（locate_pixels）；body_names
     simulation/               仿真这一侧
       driver.py               RobotDriver：抽象类，每个环境继承它；SceneChoice、ActionSpec
       capture.py              快照：take 在仿真线程从驱动取数据、拷一份（其中的图由 take_images 取，录像每拍也用它）；cut 在写盘线程按 manifest 切成各本体的一份，numpy 转成 list，图像编成 JPEG，深度存成 .npz
@@ -866,14 +936,13 @@ robot/
     frontend/                 前端（TUI）这一侧
       registry.py             环境注册表：环境名 → 驱动类（`模块:类`，用到时才导入）；也接受直接写 `模块:类`
       launch.py               对话的底层怎么启动（launch.json，record_launch 从头开始，也用来重置），作为子进程运行（SimulationProcess、SimulationStatus）
-  robodojo/                   RoboDojo 环境：RoboDojoDriver(RobotDriver)、RoboDojoClient(RobotClient)、手写的 manifest.json、config.json
+  robodojo/                   RoboDojo 环境：RoboDojoDriver(RobotDriver)、手写的 manifest.json、config.json
 ```
 
 - `third_party/RoboDojo` 是 submodule；它的子模块和资产都已拉好，见上。
 
 ## 8. 先不做的
 
-- 动作集（暂不确定）。
 - 排队、动作历史。
 
 ## 9. 待定

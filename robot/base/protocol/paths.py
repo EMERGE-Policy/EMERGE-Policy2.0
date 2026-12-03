@@ -9,12 +9,17 @@ own, and a node of a body reads and writes only there:
     scene                           the whole scene, saved over after every tick     simulation
     recorder/<start>_<camera>.mp4   each camera's video, a frame every tick, when    simulation
                                     the config records
+    recorder/<camera>_latest.jpg    each camera's latest image, written over a few   simulation
+                                    times a second while it records, to watch live
     launch.json                     which driver serves this conversation, and its   front end
                                     config: the scene the world starts as included
     simulation.log                  the simulation's output, as a process of its own front end
 
     <body>/                         one body's folder (`body_dir`): all a node of that body sees
-        body.json                   what the body is: its arms, cameras, actions     simulation, at start
+        body.json                   what the body is: its arms, cameras, actions,    simulation, at start
+                                    the shape of each arm's gripper
+        gripper/<arm>/<mesh>        the meshes of the arm's gripper, as body.json    simulation, at start
+                                    places them
         action.json                 per arm: who holds it, its current action        its node and simulation
         history.jsonl               every action that ended, one per line; debugging simulation
         state.json                  the latest state of its arms                     simulation
@@ -55,12 +60,21 @@ def body_path(folder: Path) -> Path:
     """body.json of a body's folder: what that body is, and nothing of the others.
 
         {"base_pose": [x, y, z, qw, qx, qy, qz] or null,
-         "arms": {arm: what it is}, "cameras": {camera: where it is}, "actions": {action type: how to send it}}
+         "arms": {arm: what it is}, "cameras": {camera: where it is}, "actions": {action type: how to send it},
+         "grippers": {arm: [{"mesh", "pose", "opening"}, ...]}}
 
     The simulation writes it at start: the arms, cameras and action types the manifest gives the body, each with
-    the driver's words for it. It is the one place a body is described; whoever reads what a body is reads this.
+    the driver's words for it, and each arm's gripper part by part (`GripperPart`), its mesh copied into the
+    body's folder (`gripper_dir`) and named by its path relative to the conversation's folder; an arm the driver
+    does not describe a gripper of has none. It is the one place a body is described; whoever reads what a body is
+    reads this.
     """
     return folder / "body.json"
+
+
+def gripper_dir(folder: Path, arm: str) -> Path:
+    """The folder of a body's folder that holds the meshes of `arm`'s gripper."""
+    return folder / "gripper" / arm
 
 
 # -- changed by both sides ----------------------------------------------------------
@@ -136,6 +150,12 @@ def video_path(folder: Path, started: datetime, camera: str) -> Path:
     """The video of `camera` kept by the simulation that started recording at `started`: one per simulation, so a
     simulation started again does not write over the earlier ones."""
     return recorder_dir(folder) / f"{started:%Y-%m-%d_%H-%M-%S}_{camera}.mp4"
+
+
+def latest_image_path(folder: Path, camera: str) -> Path:
+    """`camera`'s latest image while the simulation records: written over a few times a second, to watch the robot
+    live; a video is whole only once its simulation closes it."""
+    return recorder_dir(folder) / f"{camera}_latest.jpg"
 
 
 # -- the front end's -------------------------------------------------------------------

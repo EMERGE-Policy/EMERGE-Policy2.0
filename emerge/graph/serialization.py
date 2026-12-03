@@ -15,14 +15,15 @@ from emerge.exceptions import GraphValidationError
 from emerge.graph.edge import StartEdge, start_edges_from_after
 from emerge.graph.graph import Graph
 from emerge.graph.patch import GraphPatch
-from emerge.graph.ports import thaw
+from emerge.graph.messages import thaw
 
 # 2 added node instances, pinned code versions and the replacement history; 3 replaced `after` with
-# start edges and added the instance description. Older data still loads: `after` becomes the start
-# edge it always meant (each listed node done), and a version 1 node becomes the first instance of
-# its id, with no pinned code and no history.
-SCHEMA_VERSION = 3
-_READABLE = frozenset({1, 2, 3})
+# start edges and added the instance description; 4 added the connections between nodes; 5 took out
+# the subscriptions between ports. Older data still loads: `after` becomes the start edge it always
+# meant (each listed node done), a version 1 node becomes the first instance of its id, with no pinned
+# code and no history, a graph from before 4 has no connections, and subscriptions are left behind.
+SCHEMA_VERSION = 5
+_READABLE = frozenset({1, 2, 3, 4, 5})
 
 
 def graph_to_dict(graph: Graph) -> dict[str, Any]:
@@ -41,15 +42,7 @@ def graph_to_dict(graph: Graph) -> dict[str, Any]:
             }
             for node in graph.nodes
         ],
-        "subscriptions": [
-            {
-                "source_node": sub.source_node,
-                "source_port": sub.source_port,
-                "target_node": sub.target_node,
-                "target_port": sub.target_port,
-            }
-            for sub in graph.subscriptions
-        ],
+        "connections": [connection.model_dump() for connection in graph.connections],
         "replacements": [record.model_dump() for record in graph.replacements],
     }
 
@@ -61,7 +54,7 @@ def graph_from_dict(data: dict[str, Any]) -> Graph:
             {
                 "version": data.get("version", 0),
                 "nodes": tuple(_upgrade(node, schema) for node in data.get("nodes", ())),
-                "subscriptions": tuple(data.get("subscriptions", ())),
+                "connections": tuple(data.get("connections", ())),
                 "replacements": tuple(data.get("replacements", ())),
             }
         )
@@ -93,8 +86,7 @@ def patch_to_dict(patch: GraphPatch) -> dict[str, Any]:
                 "start_edges": [_edge_to_dict(edge) for edge in edit.start_edges],
                 "description": edit.description,
                 "code": edit.code,
-                "source": edit.source,
-                "target": edit.target,
+                "peer": edit.peer,
             }
             for edit in patch.edits
         ],

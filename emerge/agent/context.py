@@ -3,35 +3,61 @@ history.
 
 Everything here exists to keep the request prefix stable: the preamble (the system text, then the global
 memory) and the tool list are built once and reused, history is only appended to, and compaction is the
-single operation that changes what came before. What a request sends of the history changes in one other
-place: `RecentImages` (agent/middleware.py) takes older images out, in batches so the prefix holds between them.
+single operation that changes what came before.
+
+Compaction keeps every agent's requests short, the same way for all of them (`Compactor`). A step is one reply
+of the agent with what came back to it: its tool calls' results and the messages that arrived before its next
+reply. Once a request would pass `at_tokens`, compaction rewrites what lies before the last `keep_steps` steps,
+in the first of two ways that frees at least `min_freed_tokens`:
+
+    clearing     each tool result is cut down to what its tool keeps of an old result (`Tool.old_result`), below
+                 a note naming the call, and each image of a message becomes its path in that message's text:
+                 what an agent looked at can be looked at again, and its own words and calls all stay
+    summarizing  everything up to there becomes one message: the history's opening message (the task as it was
+                 given) word for word, then a summary the model writes, then the task memory
+
+Clearing comes first because it costs no model call and loses nothing the agent said or asked for; a summary
+reads well but drops what it leaves out, and is written only once clearing has nothing left to free. The summary
+is asked for with the very request the agent was about to send, a request for it at the end and tools turned
+off, so it reuses the provider's cache of the whole conversation. Either way the rewritten prefix is sent
+afresh once, missing the cache; the minimum keeps that cost worth it. The preamble and the tool list are never
+touched.
 """
 
-import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Literal
 
 from emerge.agent.memory import TaskMemory
-from emerge.agent.messages import History, Turn
+from emerge.agent.messages import History
 from emerge.agent.state import TurnContext
+from emerge.agent.tool import Toolset
+from emerge.config import CompactionConfig
 from emerge.exceptions import ModelError
 from emerge.models.client import ModelClient
-from emerge.models.types import Message, ModelRequest, ModelResponse, StreamDone, ToolSpec
+from emerge.models.types import ImagePart, Message, ModelRequest, ModelResponse, Part, StreamDone, TextPart, ToolSpec
 from emerge.models.usage import estimate_tokens
 
 Instruction = str | Callable[[], str]
 
 COMPACT_PROMPT = Path(__file__).resolve().parent / "prompts" / "compact.md"
 SUMMARY_PREFIX = "[Earlier conversation, compacted]\n\n"
+# How a cleared tool result starts: it is not cleared again.
+CLEARED = "[Cleared to save room: "
+# The fewest tokens clearing one message must free: a smaller one is left as it is.
+_WORTH_CLEARING = 50
+
+# What one compaction did.
+Compaction = Literal["cleared", "summarized"]
 
 
 class ContextBuilder:
     """Builds the preamble every request starts with: the system text, combined from ordered instruction
     fragments, then the message of the global memory (agent/memory.py), when there is one.
 
-    The preamble is cached: it is built on first use and rebuilt only after compaction, when files such as
-    AGENTS.md or the global memory may have changed. `preamble` starts from one built earlier instead, e.g.
-    the one a reopened conversation was sent with, which stays in use until the next compaction.
+    The preamble is cached: it is built on first use and rebuilt only after a compaction summary, when files such
+    as AGENTS.md or the global memory may have changed. `preamble` starts from one built earlier instead, e.g.
+    the one a reopened conversation was sent with, which stays in use until the next summary.
     """
 
     def __init__(
@@ -117,43 +143,32 @@ class RequestBuilder:
 
 
 class Compactor:
-    """Replaces older turns with one summary so the request fits the context budget.
+    """Keeps an agent's requests under `settings.at_tokens` by rewriting its history (module docstring).
 
-    The summary is followed by the agent's whole task memory, word for word with its images, so what the
-    agent kept survives every compaction as it was (agent/memory.py). Kept turns stay whole; Anthropic
-    thinking blocks are removed from them because a thinking block's signature no longer matches once the
-    text before it has been rewritten.
+    `tools` are the agent's, for what each keeps of an old result; `task_memory` is the agent's, when it has
+    one, and follows a summary word for word, images included. A summary request goes through `client`, which
+    marks its events `compaction`. The exact size of the last request is kept to size the next one.
     """
 
     def __init__(
         self,
         client: ModelClient,
         context: ContextBuilder,
+        tools: Toolset,
+        settings: CompactionConfig,
         *,
-        task_memory: TaskMemory,
-        max_context_tokens: int,
-        compact_threshold: float = 0.8,
-        keep_ratio: float = 0.5,
-        prompt: str | None = None,
-        stream: bool = True,
+        task_memory: TaskMemory | None,
     ) -> None:
-        self.client = client
+        self.client = client.for_side("compaction")
         self.context = context
+        self.tools = tools
+        self.settings = settings
         self.task_memory = task_memory
-        self.max_context_tokens = max_context_tokens
-        self.compact_threshold = compact_threshold
-        self.keep_ratio = keep_ratio
-        self.prompt = prompt if prompt is not None else COMPACT_PROMPT.read_text(encoding="utf-8")
-        self.stream = stream
         # Exact count for the prefix as it stood at the last request: (messages sent, input tokens).
         self._measured: tuple[int, int] | None = None
 
-    @property
-    def budget(self) -> int:
-        return int(self.max_context_tokens * self.compact_threshold)
-
     def over_budget(self, request: ModelRequest) -> bool:
-        return self.estimate_input_tokens(request) > self.budget
+        return self.estimate_input_tokens(request) > self.settings.at_tokens
 
     def estimate_input_tokens(self, request: ModelRequest) -> int:
         """Exact count for the last measured prefix, plus an estimate for what was appended since."""
@@ -176,43 +191,76 @@ class Compactor:
         """The measured prefix was rewritten or rolled back; its count cannot size a later request."""
         self._measured = None
 
-    async def compact(self, history: History, ctx: TurnContext | None = None) -> bool:
-        """Summarize the oldest turns in place. Returns whether anything was compacted."""
-        turns = history.turns
-        if len(turns) <= 1:
-            return False
-        keep_budget = max(1, int(self.budget * self.keep_ratio))
-        index = len(turns)
-        kept = 0
-        while index > 0:
-            size = estimate_tokens(turns[index - 1].messages)
-            if index < len(turns) and kept + size > keep_budget:
-                break
-            kept += size
-            index -= 1
-        if index == 0:
-            index = 1
-        if index == 1 and turns[0].summary:
-            # Only the previous summary would be folded, which barely shrinks anything and would cost
-            # a model call on every request while the newest turn alone exceeds the keep budget.
-            return False
-        summary = await self._summarize(turns[:index], ctx)
+    async def compact(self, history: History, request: ModelRequest, ctx: TurnContext) -> tuple[Compaction, int] | None:
+        """Rewrite what lies before the last `keep_steps` steps of `history`, clearing it or else summarizing it,
+        whichever frees at least `min_freed_tokens` first; `request` is the one about to be sent from it. Returns
+        what was done and about how many tokens it took out, None when neither frees enough."""
+        messages = history.flatten_messages()
+        replies = [index for index, message in enumerate(messages) if message.role == "assistant"]
+        if len(replies) <= self.settings.keep_steps:
+            return None
+        stop = replies[-self.settings.keep_steps]
+        first = history.turns[0]
+        # A summary is left as it is: the task memory in it is kept word for word, images included.
+        cleared = self._cleared(messages[:stop], start=1 if first.summary else 0)
+        freed = sum(estimate_tokens([messages[index]]) - estimate_tokens([new]) for index, new in cleared.items())
+        if freed >= self.settings.min_freed_tokens:
+            history.replace_messages(cleared)
+            self.forget_usage()
+            return "cleared", freed
+        # The opening stays word for word; everything else before `stop` is what a summary would free.
+        if estimate_tokens(messages[1:stop]) < self.settings.min_freed_tokens:
+            return None
+        prompt = COMPACT_PROMPT.read_text(encoding="utf-8").replace("{keep_steps}", str(self.settings.keep_steps))
+        messages_asked = [*request.messages, Message.user(prompt)]
+        response = await call_model(
+            self.client, request.model_copy(update={"messages": messages_asked, "tool_choice": "none"})
+        )
+        ctx.record_usage(response.usage)
+        summary = response.message.text.strip()
         if not summary:
-            return False
+            return None
+        # A summary's first part is the opening it kept.
+        opening = first.messages[0].content[0] if first.summary else TextPart(text=messages[0].text)
         memory = self.task_memory
-        history.compact(index, Message.user(f"{SUMMARY_PREFIX}{summary}\n\n{memory.render()}", memory.images()))
-        # The prefix was rewritten, so the exact count and the cached preamble are both stale.
+        parts: list[Part] = [opening, TextPart(text=f"{SUMMARY_PREFIX}{summary}")]
+        if memory is not None:
+            parts += [TextPart(text=f"\n\n{memory.render()}"), *(ImagePart(path=path) for path in memory.images())]
+        compacted = Message(role="user", content=parts)
+        history.summarize(stop, compacted)
+        # The preamble is read again: files such as AGENTS.md or the global memory may have changed.
         self.forget_usage()
         self.context.rebuild_preamble()
-        return True
+        return "summarized", estimate_tokens(messages[:stop]) - estimate_tokens([compacted])
 
-    async def _summarize(self, turns: list[Turn], ctx: TurnContext | None) -> str:
-        text = transcript([message for turn in turns for message in turn.messages])
-        request = ModelRequest(messages=[Message.user(self.prompt.replace("{conversation}", text))])
-        response = await call_model(self.client, request, stream=self.stream)
-        if ctx is not None:
-            ctx.record_usage(response.usage)
-        return response.message.text.strip()
+    def _cleared(self, messages: Sequence[Message], *, start: int) -> dict[int, Message]:
+        """The messages from `start` on that clearing rewrites, by index, each as it becomes: a tool result as what
+        its tool keeps of an old one below a note naming the call, any other message with its images turned into
+        their paths."""
+        calls = {call.id: call for message in messages for call in message.tool_calls}
+        cleared: dict[int, Message] = {}
+        for index, message in enumerate(messages[start:], start=start):
+            images = [part.path for part in message.images]
+            listed = f"; its images: {', '.join(images)}" if images else ""
+            if message.role == "tool" and not message.text.startswith(CLEARED):
+                call = calls[message.tool_call_id]
+                new = Message.tool(message.tool_call_id, f"{CLEARED}what this {call.name} call returned{listed}]")
+                # Only a result worth clearing reaches its tool's old_result: a short one (an error, a note) is left.
+                if estimate_tokens([message]) - estimate_tokens([new]) < _WORTH_CLEARING:
+                    continue
+                tool = self.tools.get(call.name)
+                if tool is not None and tool.old_result is not None:
+                    kept = tool.old_result(call.arguments, message.text)
+                    text = f"{CLEARED}the rest of what this {call.name} call returned{listed}]\n{kept}"
+                    new = Message.tool(message.tool_call_id, text)
+            elif message.role == "user" and images:
+                note = TextPart(text=f"\n[Its images, cleared to save room: {', '.join(images)}]")
+                parts = [part for part in message.content if not isinstance(part, ImagePart)]
+                new = message.model_copy(update={"content": [*parts, note]})
+            else:
+                continue
+            cleared[index] = new
+        return cleared
 
 
 async def call_model(client: ModelClient, request: ModelRequest, *, stream: bool = True) -> ModelResponse:
@@ -226,25 +274,3 @@ async def call_model(client: ModelClient, request: ModelRequest, *, stream: bool
     if response is None:
         raise ModelError("model stream ended without a response")
     return response
-
-
-def transcript(messages: list[Message]) -> str:
-    """Plain-text rendering of messages for the compaction prompt; images become their paths."""
-    lines: list[str] = []
-    for message in messages:
-        if message.role == "system":
-            continue
-        text = message.text.strip()
-        images = [f"[image: {part.path}]" for part in message.images]
-        if message.role == "assistant":
-            if text:
-                lines.append(f"assistant: {text}")
-            for call in message.tool_calls:
-                arguments = json.dumps(call.arguments, ensure_ascii=False)
-                lines.append(f"assistant calls {call.name}({arguments})")
-        elif message.role == "tool":
-            lines.append(f"tool result: {text}" if text else "tool result: (empty)")
-        else:
-            lines.append(f"user: {text}" if text else "user:")
-        lines.extend(images)
-    return "\n".join(lines)

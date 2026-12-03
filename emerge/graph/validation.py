@@ -1,7 +1,7 @@
 """Structural checks over a graph, returning issues instead of raising.
 
-Errors block a graph; warnings do not. Every issue names a code and where it was found, so callers
-can report it, and `builder` / `patch` can turn errors into a GraphValidationError.
+Every issue blocks the graph. Each names a code and where it was found, so callers can report it, and
+`builder` / `patch` can turn the issues into a GraphValidationError.
 """
 
 from __future__ import annotations
@@ -13,12 +13,11 @@ from typing import TYPE_CHECKING, Any, Protocol
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from emerge.exceptions import GraphValidationError
-from emerge.graph.edge import Subscription
+from emerge.graph.edge import Connection
 from emerge.graph.graph import Graph
 from emerge.graph.node import MAIN_AGENT_ID
 
 if TYPE_CHECKING:
-    from emerge.graph.ports import Port
     from emerge.graph.registry import NodeEntry
 
 
@@ -26,8 +25,12 @@ class IssueCode(StrEnum):
     UNKNOWN_TYPE = "UNKNOWN_TYPE"
     UNKNOWN_CODE_VERSION = "UNKNOWN_CODE_VERSION"
     PARAM_INVALID = "PARAM_INVALID"
-    ENDPOINT_MISSING = "ENDPOINT_MISSING"
-    INPUT_MULTIPLE_SOURCES = "INPUT_MULTIPLE_SOURCES"
+    # A connection naming a node that is not in the graph.
+    CONNECTION_UNKNOWN_NODE = "CONNECTION_UNKNOWN_NODE"
+    # A node connected to itself.
+    CONNECTION_SELF = "CONNECTION_SELF"
+    # One pair of nodes connected twice, written on the same node or on each of the two.
+    CONNECTION_DUPLICATE = "CONNECTION_DUPLICATE"
     START_UNKNOWN_NODE = "START_UNKNOWN_NODE"
     START_UNKNOWN_OUTCOME = "START_UNKNOWN_OUTCOME"
     START_EDGE_EMPTY = "START_EDGE_EMPTY"
@@ -38,17 +41,6 @@ class IssueCode(StrEnum):
     # A node taking the id the main agent goes by (graph/node.py MAIN_AGENT_ID).
     RESERVED_ID = "RESERVED_ID"
     DUPLICATE_INSTANCE = "DUPLICATE_INSTANCE"
-    # A replacement left a kept subscription with mismatched type tags; raised by patch.apply.
-    REPLACEMENT_PORT_MISMATCH = "REPLACEMENT_PORT_MISMATCH"
-    TYPE_TAG_MISMATCH = "TYPE_TAG_MISMATCH"
-
-
-class Severity(StrEnum):
-    ERROR = "error"
-    WARNING = "warning"
-
-
-_WARNINGS = frozenset({IssueCode.TYPE_TAG_MISMATCH})
 
 
 class Issue(BaseModel):
@@ -57,14 +49,9 @@ class Issue(BaseModel):
     code: IssueCode
     message: str
     node: str | None = None
-    port: str | None = None
-    subscription: Subscription | None = None
+    connection: Connection | None = None
     # Closed path for START_CYCLE, e.g. ("a", "b", "a").
     path: tuple[str, ...] = ()
-
-    @property
-    def severity(self) -> Severity:
-        return Severity.WARNING if self.code in _WARNINGS else Severity.ERROR
 
 
 class ValidationResult(BaseModel):
@@ -73,22 +60,13 @@ class ValidationResult(BaseModel):
     issues: tuple[Issue, ...] = ()
 
     @property
-    def errors(self) -> tuple[Issue, ...]:
-        return tuple(issue for issue in self.issues if issue.severity is Severity.ERROR)
-
-    @property
-    def warnings(self) -> tuple[Issue, ...]:
-        return tuple(issue for issue in self.issues if issue.severity is Severity.WARNING)
-
-    @property
     def ok(self) -> bool:
-        return not self.errors
+        return not self.issues
 
     def raise_if_invalid(self) -> None:
-        errors = self.errors
-        if errors:
-            detail = "\n".join(f"  {issue.code}: {issue.message}" for issue in errors)
-            raise GraphValidationError(f"graph has {len(errors)} error(s):\n{detail}")
+        if self.issues:
+            detail = "\n".join(f"  {issue.code}: {issue.message}" for issue in self.issues)
+            raise GraphValidationError(f"graph has {len(self.issues)} error(s):\n{detail}")
 
 
 class Catalog(Protocol):
@@ -121,7 +99,7 @@ def validate(graph: Graph, catalog: Catalog) -> ValidationResult:
             continue
         issues += _params(node.id, node.params, entry)
 
-    issues += _subscriptions(graph, types)
+    issues += _connections(graph)
     issues += _start_edges(graph, types)
     return ValidationResult(issues=tuple(issues))
 
@@ -182,56 +160,42 @@ def _params(node_id: str, params: Mapping[str, Any], entry: "NodeEntry") -> list
     return []
 
 
-def _subscriptions(graph: Graph, types: dict[str, "NodeEntry | None"]) -> list[Issue]:
+def _connections(graph: Graph) -> list[Issue]:
     issues: list[Issue] = []
-    used_inputs: set[tuple[str, str]] = set()
-    for sub in graph.subscriptions:
-        source = _port(types.get(sub.source_node), sub.source_port, output=True)
-        target = _port(types.get(sub.target_node), sub.target_port, output=False)
-        # An unknown type already failed UNKNOWN_TYPE; its ports are unknowable, not missing.
-        if sub.source_node not in types:
-            issues.append(_missing_endpoint(sub, f"source node {sub.source_node!r} is not in the graph"))
-        elif source is None and types[sub.source_node] is not None:
-            issues.append(_missing_endpoint(sub, f"node {sub.source_node!r} has no output port {sub.source_port!r}"))
-        if sub.target_node not in types:
-            issues.append(_missing_endpoint(sub, f"target node {sub.target_node!r} is not in the graph"))
-        elif target is None and types[sub.target_node] is not None:
-            issues.append(_missing_endpoint(sub, f"node {sub.target_node!r} has no input port {sub.target_port!r}"))
-        key = (sub.target_node, sub.target_port)
-        if key in used_inputs:
+    known = set(graph.node_ids())
+    for index, connection in enumerate(graph.connections):
+        for node_id in (connection.node, connection.peer):
+            if node_id not in known:
+                issues.append(
+                    Issue(
+                        code=IssueCode.CONNECTION_UNKNOWN_NODE,
+                        message=(
+                            f"connection {connection.node} - {connection.peer}: node {node_id!r} is not in the graph"
+                        ),
+                        connection=connection,
+                    )
+                )
+        if connection.node == connection.peer:
             issues.append(
                 Issue(
-                    code=IssueCode.INPUT_MULTIPLE_SOURCES,
-                    message=f"input {sub.target_node}.{sub.target_port} already has a source",
-                    node=sub.target_node,
-                    port=sub.target_port,
-                    subscription=sub,
+                    code=IssueCode.CONNECTION_SELF,
+                    message=f"node {connection.node!r} is connected to itself",
+                    node=connection.node,
+                    connection=connection,
                 )
             )
-        used_inputs.add(key)
-        if source is not None and target is not None and source.type_tag != target.type_tag:
+        elif any(earlier.joins(connection.node, connection.peer) for earlier in graph.connections[:index]):
             issues.append(
                 Issue(
-                    code=IssueCode.TYPE_TAG_MISMATCH,
+                    code=IssueCode.CONNECTION_DUPLICATE,
                     message=(
-                        f"{sub.source_node}.{sub.source_port} produces {source.type_tag!r} "
-                        f"but {sub.target_node}.{sub.target_port} expects {target.type_tag!r}"
+                        f"nodes {connection.node!r} and {connection.peer!r} are connected more than once; write it once"
                     ),
-                    subscription=sub,
+                    node=connection.node,
+                    connection=connection,
                 )
             )
     return issues
-
-
-def _missing_endpoint(sub: Subscription, message: str) -> Issue:
-    return Issue(code=IssueCode.ENDPOINT_MISSING, message=message, subscription=sub)
-
-
-def _port(entry: "NodeEntry | None", name: str, *, output: bool) -> "Port | None":
-    if entry is None:
-        return None
-    ports = entry.outputs if output else entry.inputs
-    return next((port for port in ports if port.name == name), None)
 
 
 def _start_edges(graph: Graph, types: dict[str, "NodeEntry | None"]) -> list[Issue]:

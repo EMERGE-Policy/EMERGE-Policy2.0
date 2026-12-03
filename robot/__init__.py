@@ -2,7 +2,7 @@
 
     base/        what every environment builds on: the robot folder (protocol/), the nodes' side
                  (client/), the simulator's side (simulation/) and the front end's (frontend/)
-    <env>/       one folder per environment (e.g. robodojo/): its driver and client, built on base
+    <env>/       one folder per environment (e.g. robodojo/): its driver, built on base
 
 The beat, the file formats and the driver contract are described in docs/robot-interface.md.
 """
@@ -12,6 +12,7 @@ from robot.base import (
     ArmBusy,
     ArmHeld,
     BodyViolation,
+    GripperPart,
     ManifestError,
     Launch,
     RobotClient,
@@ -34,6 +35,7 @@ __all__ = [
     "ArmBusy",
     "ArmHeld",
     "BodyViolation",
+    "GripperPart",
     "ManifestError",
     "Launch",
     "RobotClient",

@@ -20,6 +20,10 @@ the agent's choice (the main agent's permission modes, agent/permissions.py). It
 the turn context and the call's validated arguments that returns what the user is asked to approve, or
 None when the call needs no approval.
 
+A tool whose results are worth something once they are old declares `old_result`: compaction clears the results
+of calls older than an agent's last few replies (agent/context.py), and what `old_result` keeps of one stays
+below the note saying the rest was cleared. Without it, only the note stays.
+
 Arguments are validated with Pydantic; bad arguments and exceptions inside the tool become an error
 result for the model instead of aborting the loop.
 """
@@ -45,6 +49,8 @@ _ARG_ENTRY = re.compile(r"^(\*{0,2}\w+)\s*(?:\(([^)]*)\))?\s*:\s*(.*)$")
 # Whether a call needs the user's approval before it runs: never, always, or as a function of the turn context
 # and the call's validated arguments, returning what the user is asked to approve or None for no approval.
 NeedsApproval = bool | Callable[[TurnContext, dict[str, Any]], Awaitable[str | None] | str | None]
+# What of a result stays once compaction clears it: a function of the call's arguments and the result's text.
+OldResult = Callable[[dict[str, Any], str], str]
 
 
 class ToolResult(BaseModel):
@@ -68,10 +74,12 @@ class Tool:
         name: str | None = None,
         description: str | None = None,
         needs_approval: NeedsApproval = False,
+        old_result: OldResult | None = None,
     ) -> None:
         self.fn = fn
         self.name = name or fn.__name__
         self.needs_approval = needs_approval
+        self.old_result = old_result
         self.takes_context, args_model = _args_model(fn, self.name)
         self.description = description if description is not None else _description(inspect.getdoc(fn) or "")
         if not self.description:
@@ -155,11 +163,12 @@ def tool(
     name: str | None = None,
     description: str | None = None,
     needs_approval: NeedsApproval = False,
+    old_result: OldResult | None = None,
 ) -> Any:
-    """Decorate a sync or async function as a tool: `@tool`, or `@tool(name=..., needs_approval=...)`."""
+    """Decorate a sync or async function as a tool: `@tool`, or `@tool(name=..., needs_approval=..., ...)`."""
 
     def wrap(func: Callable[..., Any]) -> Tool:
-        return Tool(func, name=name, description=description, needs_approval=needs_approval)
+        return Tool(func, name=name, description=description, needs_approval=needs_approval, old_result=old_result)
 
     return wrap if fn is None else wrap(fn)
 

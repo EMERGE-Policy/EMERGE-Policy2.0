@@ -7,8 +7,9 @@ The simulation goes round one cycle:
 **Bodies.** The driver's manifest says which body owns which arm and camera and may send which action types;
 the simulation checks it against the driver at start and refuses to run when they differ. Every body has a
 folder of its own, with its own action.json and snapshots, and its body.json: what the body is, written once
-at start from the manifest and the driver's words for each arm, camera and action type. There is still one
-clock: the bodies share one world, stepped together.
+at start from the manifest and the driver's words for each arm, camera and action type, with the shape of each
+arm's gripper, whose meshes are copied into the body's folder. There is still one clock: the bodies share one
+world, stepped together.
 
 **Starting an execution.** While the world stands still, the simulation waits until every held arm of every
 body has an action (a held arm without one belongs to a node still deciding on the snapshot), then starts them
@@ -47,9 +48,10 @@ carries the endings of its actions with it: the writer writes them to action.jso
 files are in place, and the simulation reads action.json again only after that.
 
 **Videos.** While it records (`record`), the images of every tick go to the videos (`recorder.Recorder`), a frame
-each, played in real time (`RobotDriver.tick_seconds`). They are asked of the driver right after the tick:
-snapshots come out only when an execution ends, and would leave the motion out. The recorder encodes them on a
-thread of its own, apart from the writer, which the clock waits for.
+each, played in real time (`RobotDriver.tick_seconds`), and each camera's latest image is written over a few times a
+second, to watch live. They are asked of the driver right after the tick: snapshots come out only when an execution
+ends, and would leave the motion out. The recorder encodes them on a thread of its own, apart from the writer,
+which the clock waits for.
 
 Within a conversation one run uses the robot at a time. When a run shows up that is not the one served
 so far, what the earlier run left (its holders, its unfinished actions) is cleared.
@@ -60,11 +62,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import signal
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -72,7 +76,7 @@ from robot.base.protocol import snapshots
 from robot.base.protocol.actions import Action, ActionFile, Arm, Status
 from robot.base.protocol.fileio import write_json
 from robot.base.protocol.frames import pose_to_world
-from robot.base.protocol.paths import body_dir, body_path, history_path, robot_dir, scene_path
+from robot.base.protocol.paths import body_dir, body_path, gripper_dir, history_path, robot_dir, scene_path
 from robot.base.simulation.capture import cut, take, take_images
 from robot.base.simulation.driver import RobotDriver
 from robot.base.simulation.recorder import Recorder
@@ -101,8 +105,9 @@ def run_simulation(
     `poll_interval` is the seconds between looks at the files while nothing moves; `jpeg_quality` the quality of
     the images kept under each body's obs/, 1 to 100. `save_scene` saves the scene after every tick; off, a
     simulation started again carries on from the last scene saved, not from where it stopped. `record` keeps a video
-    of every camera in robot/recorder/, a frame every tick, played in real time (`RobotDriver.tick_seconds`); the
-    driver then renders its cameras after every tick, so the simulation runs slower.
+    of every camera in robot/recorder/, a frame every tick, played in real time (`RobotDriver.tick_seconds`), and
+    each camera's latest image there, written over a few times a second; the driver then renders its cameras after
+    every tick, so the simulation runs slower.
     """
     # Absolute from here on: a driver may change the working directory when it starts.
     session_dir = Path(session_dir).resolve()
@@ -195,16 +200,31 @@ class _Simulation:
         # Writes snapshots and scenes while the clock goes on.
         self.writer = Writer()
         # Encodes the videos, when recording: a frame a tick, in real time.
-        self.recorder = Recorder(self.folder, 1 / driver.tick_seconds()) if record else None
+        self.recorder = Recorder(self.folder, 1 / driver.tick_seconds(), jpeg_quality) if record else None
 
         # Say what each body is, close what the last start left open, and publish the first snapshots. A body's
-        # body.json holds its own share of the robot only, each part in the driver's words.
+        # body.json holds its own share of the robot only, each part in the driver's words; the meshes of its arms'
+        # grippers are copied into its folder, so that folder is all anyone reads of the body.
         for body in self.manifest.bodies.values():
-            write_json(body_path(self.folders[body.name]), {
+            folder = self.folders[body.name]
+            grippers: dict[str, list[dict[str, Any]]] = {}
+            for arm in body.arms:
+                grippers[arm] = []
+                for part in driver.gripper(arm):
+                    mesh = gripper_dir(folder, arm) / part.mesh.name
+                    mesh.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(part.mesh, mesh)
+                    grippers[arm].append({
+                        "mesh": mesh.relative_to(session_dir).as_posix(),
+                        "pose": list(part.pose),
+                        "opening": list(part.opening),
+                    })
+            write_json(body_path(folder), {
                 "base_pose": None if body.base_pose is None else list(body.base_pose),
                 "arms": {arm: arms[arm] for arm in body.arms},
                 "cameras": {camera: cameras[camera] for camera in body.cameras},
                 "actions": {name: self.action_types[name].text for name in self.allowed[body.name]},
+                "grippers": grippers,
             })
         with self.edit_all() as files:
             # Each body's arms, in the manifest's order; each arm's current action stays. Holders belonged to

@@ -11,7 +11,7 @@ directly; no model decides on them.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from functools import partial
 from typing import Any, Literal
 
@@ -23,7 +23,7 @@ from emerge.events import EventType
 from emerge.exceptions import RuntimeControlError
 from emerge.graph.graph import Graph, Replacement
 from emerge.graph.patch import GraphPatch
-from emerge.graph.ports import Message, Ref, thaw
+from emerge.graph.messages import Ref, thaw
 from emerge.graph.registry import NodeRegistry, get_active_registry
 from emerge.graph.spec import graph_spec_from_graph
 from emerge.runtime import checkpoint, mutations
@@ -73,14 +73,11 @@ class NodeDetail(BaseModel):
     code: str | None = None
     # The latest status snapshot the current instance set, if any.
     snapshot: Any = None
-    # Output port -> the newest message on it.
-    outputs: dict[str, Message] = {}
     # runs/<run_id>/nodes/<node_id>/<instance_id>/, relative to the conversation's folder.
     artifacts_dir: str
     # Earlier instances of the node, oldest first, and how each one ended.
     replacements: tuple[Replacement, ...] = ()
     instances: tuple[NodeRuntimeState, ...] = ()
-    pending_asks: tuple[AskRecord, ...] = ()
 
 
 class NodeDelivery(BaseModel):
@@ -107,9 +104,7 @@ class RuntimeService:
         *,
         callbacks: CallbackManager | None = None,
         trace: bool = True,
-        on_feedback: Callable[[Feedback], Awaitable[Any] | Any] | None = None,
-        feedback_interval: float = 1.0,
-        summary_chars: int = 4000,
+        on_feedback: Callable[[Feedback], None] | None = None,
         policy: StopPolicy | None = None,
     ) -> None:
         self.storage = storage
@@ -123,7 +118,7 @@ class RuntimeService:
         # trace and every node instance's to its log. A caller sharing a manager that has them passes trace=False.
         self.tracer = JsonlTracer(partial(trace_file, self.session_dir)) if trace else None
         self.node_log = NodeLog(partial(node_log_file, self.session_dir)) if trace else None
-        self.feedback = FeedbackHandler(on_feedback, interval=feedback_interval, max_chars=summary_chars)
+        self.feedback = FeedbackHandler(on_feedback)
         self.streams = StreamHandler(self._values)
         self._runs: dict[str, RunHandle] = {}
 
@@ -191,16 +186,7 @@ class RuntimeService:
             raise RuntimeControlError(f"no run {run_id!r}")
         handle, report = await checkpoint.resume(record, self._make_handle, self.registry)
         self._runs[run_id] = handle
-        pending = await self.storage.pending_asks(run_id)
-        self.feedback.seed(
-            run_id,
-            status=handle.status,
-            nodes={
-                node_id: {**state.model_dump(include={"instance_id", "outcome", "reason", "error"}), "state": str(state.state)}
-                for node_id, state in handle.supervisor.states().items()
-            },
-            asks=[(ask.id, ask.node_id, ask.instance_id, ask.question) for ask in pending],
-        )
+        self.feedback.seed(run_id, status=handle.status, nodes=handle.supervisor.states())
         return report
 
     def runs(self) -> tuple[Run, ...]:
@@ -292,22 +278,15 @@ class RuntimeService:
         spec = handle.graph.node(node_id)
         if spec is None:
             raise RuntimeControlError(f"no node {node_id!r} in run {run_id}")
-        outputs = {
-            record.port: record.message
-            for record in await self.storage.latest_port_messages(run_id)
-            if record.node == node_id
-        }
         directory = node_dir(self.session_dir, run_id, node_id, spec.instance_id)
         return NodeDetail(
             node=self._node_view(handle, node_id),
             params=thaw(spec.params),
             code=spec.code,
             snapshot=await self.storage.node_snapshot(run_id, node_id, spec.instance_id),
-            outputs=outputs,
             artifacts_dir=directory.relative_to(self.session_dir).as_posix(),
             replacements=handle.graph.replacements_of(node_id),
             instances=tuple(r for r in handle.supervisor.instance_states() if r.node_id == node_id),
-            pending_asks=tuple(ask for ask in await self.storage.pending_asks(run_id) if ask.node_id == node_id),
         )
 
     def summary(self, run_id: str) -> str:
@@ -375,9 +354,5 @@ class RuntimeService:
                     include={"instance_id", "state", "outcome", "reason", "error"}
                 )
                 for spec in graph.nodes
-            },
-            "ports": {
-                f"{record.node}.{record.port}": record.message.model_dump(mode="json")
-                for record in await self.storage.latest_port_messages(run_id)
             },
         }

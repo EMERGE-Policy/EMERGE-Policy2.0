@@ -10,7 +10,7 @@
     "layout_seed": 0,
     "finish_on_episode_end": true,
     "headless": true,
-    "max_joint_delta_per_tick": 0.034906585,
+    "max_joint_delta_per_tick": 0.124906585,
     "max_gripper_delta_per_tick": 0.3
   }
 }

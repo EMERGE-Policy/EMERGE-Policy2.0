@@ -146,12 +146,12 @@ class Session:
         for message in messages:
             self._append(turn, message)
 
-    def turns_dropped(self, start: int, stop: int) -> None:
-        for turn in range(start, stop):
-            self._queue(partial(self.storage.discard_turn, turn))
+    def turn_dropped(self, turn: int) -> None:
+        self._queue(partial(self.storage.discard_turn, turn))
 
-    def compacted(self, summary: Message, kept: Sequence[tuple[int, Message]]) -> None:
-        self._queue(partial(self.storage.compact_messages, summary, list(kept)))
+    def rewritten(self, turns: Sequence[Turn]) -> None:
+        rows = [(number, message, turn.summary) for number, turn in enumerate(turns) for message in turn.messages]
+        self._queue(partial(self.storage.rewrite_messages, rows))
         if self.preamble_source is not None:
             source = self.preamble_source
             self._queue(lambda: self.storage.set_preamble(source()))

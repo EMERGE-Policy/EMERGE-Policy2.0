@@ -9,8 +9,8 @@ runtime and the main agent. Everything here is a coroutine, because the one impl
 SQLite through aiosqlite and the callers are already async.
 
 The rule the interface is built around: the conversation is append-only. A row is written when
-one message is complete and never rewritten. Compaction appends a summary and the turns it kept,
-and marks the rows before them; a turn cancelled inside the session marks its rows discarded.
+one message is complete and never rewritten. Compaction appends the conversation as it rewrote it,
+and marks the rows before it; a turn cancelled inside the session marks its rows discarded.
 Neither deletes anything.
 """
 
@@ -24,8 +24,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from emerge.graph.graph import Graph
-from emerge.graph.ports import MainAgentMessage
-from emerge.graph.ports import Message as PortMessage
+from emerge.graph.messages import NodeMessage
 from emerge.models.types import Message, Usage
 
 SessionStatus = Literal["idle", "turn_open"]
@@ -102,24 +101,16 @@ class NodeState(_Model):
     updated_at: float
 
 
-class PortRecord(_Model):
-    run_id: str
-    node: str
-    port: str
-    version: int = Field(ge=0)
-    message: PortMessage
-    stored_at: float
-
-
 class QueuedNodeMessage(_Model):
-    """A main-agent message for a node instance that had not started when it was sent."""
+    """A message for a node instance that had not started when it was sent, from the main agent or from
+    a node connected to it."""
 
     run_id: str
     node_id: str
     instance_id: str
-    # MainAgentMessage.seq, numbered per instance.
+    # NodeMessage.seq, numbered per instance.
     seq: int = Field(ge=1)
-    message: MainAgentMessage
+    message: NodeMessage
     delivered: bool = False
     queued_at: float
     delivered_at: float | None = None
@@ -143,10 +134,8 @@ class RunState(_Model):
     run: RunRecord
     graph: Graph | None = None
     node_states: tuple[NodeState, ...] = ()
-    # The messages each node instance still has to hand out, per input port, oldest first.
-    port_messages: tuple[PortRecord, ...] = ()
     pending_asks: tuple[AskRecord, ...] = ()
-    # Main-agent messages still waiting for their instance to start, by instance and seq.
+    # Messages still waiting for their instance to start, by instance and seq.
     queued_messages: tuple[QueuedNodeMessage, ...] = ()
 
 
@@ -210,14 +199,11 @@ class Storage(ABC):
     async def append_message(self, turn: int, message: Message, *, summary: bool = False) -> StoredMessage: ...
 
     @abstractmethod
-    async def compact_messages(
-        self, summary: Message, kept: Sequence[tuple[int, Message]]
-    ) -> tuple[StoredMessage, ...]:
-        """Append the compacted view and retire what it replaces, in one transaction.
+    async def rewrite_messages(self, rows: Sequence[tuple[int, Message, bool]]) -> tuple[StoredMessage, ...]:
+        """Append the conversation as compaction rewrote it and retire what it replaces, in one transaction.
 
-        Every readable row is marked compacted; `kept` holds the turns kept after compaction as
-        (turn, message), already stripped of thinking blocks. The summary row is appended first and
-        marked as a summary. Returns the appended rows.
+        Every readable row is marked compacted; `rows` is the whole conversation from now on, in order, each
+        message with its turn and whether it is a summary. Returns the appended rows.
         """
 
     @abstractmethod
@@ -305,34 +291,11 @@ class Storage(ABC):
     @abstractmethod
     async def node_snapshot(self, run_id: str, node_id: str, instance_id: str) -> Any | None: ...
 
-    # -- port messages ------------------------------------------------------
-
-    @abstractmethod
-    async def put_port_message(self, message: Message, *, run_id: str) -> PortRecord:
-        """Store one published message and drop the oldest if the port is at its limit.
-
-        `message.source_node` and `message.source_port` decide which port it belongs to.
-        """
-
-    @abstractmethod
-    async def port_messages(
-        self, run_id: str, node: str, port: str, after_version: int | None = None
-    ) -> tuple[PortRecord, ...]:
-        """The messages of one output port still kept, by version ascending.
-
-        `after_version` returns only the ones published after that version, which is how a consumer
-        continues from the last one it saw.
-        """
-
-    @abstractmethod
-    async def latest_port_messages(self, run_id: str) -> tuple[PortRecord, ...]:
-        """The newest message of every port, oldest first by version."""
-
-    # -- main-agent messages to nodes not started yet --------------------------
+    # -- messages to nodes not started yet ----------------------------------------
 
     @abstractmethod
     async def queue_node_message(
-        self, run_id: str, node_id: str, instance_id: str, message: MainAgentMessage
+        self, run_id: str, node_id: str, instance_id: str, message: NodeMessage
     ) -> QueuedNodeMessage:
         """Keep a message for an instance that has not started; `message.seq` is its number."""
 
@@ -375,18 +338,18 @@ class Storage(ABC):
 
     @abstractmethod
     async def load_run_state(self, run_id: str) -> RunState | None:
-        """Everything needed to continue a run: graph, node states, port messages, asks, timeline,
-        and the messages still queued for instances that have not started."""
+        """Everything needed to continue a run: graph, node states, asks, and the messages still queued
+        for instances that have not started."""
 
     @abstractmethod
     async def aclose(self) -> None: ...
 
 
-async def open_storage(session_dir: Path | str, *, port_buffer: int = 64) -> Storage:
+async def open_storage(session_dir: Path | str) -> Storage:
     """Open or create the database of the conversation in `session_dir` and return the one implementation."""
     from emerge.storage.sqlite import SqliteStorage
 
-    return await SqliteStorage.open(Path(session_dir), port_buffer=port_buffer)
+    return await SqliteStorage.open(Path(session_dir))
 
 
 async def read_session(session_dir: Path | str) -> SessionSummary | None:

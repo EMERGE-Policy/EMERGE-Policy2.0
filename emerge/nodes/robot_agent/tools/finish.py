@@ -6,11 +6,11 @@ from emerge.agent.state import TurnContext
 from emerge.agent.tool import Tool, tool
 from emerge.exceptions import ToolError
 from emerge.graph.node import Outcome
-from emerge.nodes.robot_agent.tools import RobotAgentDeps
+from emerge.nodes.deps import NodeAgentDeps
 
 
 @tool
-def finish(ctx: TurnContext[RobotAgentDeps], outcome: str, reason: str) -> str:
+def finish(ctx: TurnContext[NodeAgentDeps], outcome: str, reason: str) -> str:
     """End the task with its outcome, once it is done or you have found that it cannot be done: the node ends
     with the outcome and the reason, and the main agent plans the next steps from them. Then reply with one
     line and call no more tools. Calling it again replaces the outcome recorded before.

@@ -20,13 +20,25 @@ class ModelClient:
         retry: RetryPolicy | None = None,
         limiter: RateLimiter | None = None,
         callbacks: EventEmitter | None = None,
+        side: str | None = None,
     ) -> None:
         self.provider = provider
         self.model = model
         self.retry = retry or RetryPolicy()
         self.limiter = limiter or RateLimiter()
         self.callbacks = callbacks
+        # What this client's requests are, when they are not the agent's replies ("fork", "compaction"): every
+        # event of theirs carries it as `side`, which keeps their tokens apart from the agent's reply wherever
+        # the events are shown.
+        self.side = side
         self.usage = UsageTracker(callbacks)
+
+    def for_side(self, side: str) -> "ModelClient":
+        """This client's connection for requests made on the side of the agent's replies, their events marked
+        `side`. Both share the provider: closing either closes it."""
+        return ModelClient(
+            self.provider, model=self.model, retry=self.retry, limiter=self.limiter, callbacks=self.callbacks, side=side
+        )
 
     async def generate(self, request: ModelRequest) -> ModelResponse:
         """The complete response. The request and the events are the same as `stream()`'s."""
@@ -88,7 +100,9 @@ class ModelClient:
         self.usage.record(response.usage, **self._base(call_id))
 
     def _base(self, call_id: str) -> dict[str, Any]:
-        return {"call_id": call_id, "provider": self.provider.provider, "api_mode": self.provider.api_mode, "model": self.model}
+        provider = self.provider
+        base = {"call_id": call_id, "provider": provider.provider, "api_mode": provider.api_mode, "model": self.model}
+        return base if self.side is None else base | {"side": self.side}
 
     def _emit(self, type: EventType, call_id: str, **payload: Any) -> None:
         if self.callbacks is not None:

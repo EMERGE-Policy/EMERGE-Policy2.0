@@ -22,7 +22,6 @@ from pydantic import BaseModel
 
 from emerge.exceptions import RegistryError
 from emerge.graph.node import Node
-from emerge.graph.ports import Port
 
 Origin = Literal["module", "file"]
 
@@ -59,18 +58,12 @@ class NodeEntry:
     cls: type[Node]
     locator: NodeLocator
     params_schema: dict[str, Any] = field(default_factory=dict)
+    # The JSON schema of `Node.Request`; None for a type that takes no requests.
+    request_schema: dict[str, Any] | None = None
 
     @property
     def description(self) -> str:
         return self.cls.description
-
-    @property
-    def inputs(self) -> tuple[Port, ...]:
-        return self.cls.inputs
-
-    @property
-    def outputs(self) -> tuple[Port, ...]:
-        return self.cls.outputs
 
     @property
     def reads(self) -> tuple[tuple[str, str], ...]:
@@ -93,6 +86,10 @@ class NodeEntry:
         return self.cls.Params
 
     @property
+    def request_model(self) -> type[BaseModel] | None:
+        return self.cls.Request
+
+    @property
     def version(self) -> str | None:
         return self.locator.version
 
@@ -101,12 +98,11 @@ class NodeEntry:
         return {
             "name": self.name,
             "description": self.description,
-            "inputs": [port.model_dump() for port in self.inputs],
-            "outputs": [port.model_dump() for port in self.outputs],
             "reads": [{"name": name, "description": note} for name, note in self.reads],
             "acts_on_environment": self.acts_on_environment,
             "outcomes": list(self.outcomes),
             "params_schema": copy.deepcopy(self.params_schema),
+            "request_schema": copy.deepcopy(self.request_schema),
             "locator": self.locator.to_dict(),
         }
 
@@ -190,7 +186,8 @@ class NodeRegistry:
                     f"node type {cls.name!r} is registered twice: {existing.locator.module} and {locator.module}"
                 )
         schema = cls.Params.model_json_schema() if cls.Params is not None else {"type": "object", "properties": {}}
-        entry = NodeEntry(name=cls.name, cls=cls, locator=locator, params_schema=schema)
+        request = cls.Request.model_json_schema() if cls.Request is not None else None
+        entry = NodeEntry(name=cls.name, cls=cls, locator=locator, params_schema=schema, request_schema=request)
         if locator.origin == "file" and locator.version is not None:
             pinned = self._versions.get((cls.name, locator.version))
             # A version names one implementation: instances pinned to it must reload the same code.

@@ -1,5 +1,11 @@
 from emerge.graph.builder import GraphBuilder, build_graph
-from emerge.graph.edge import ANY_OUTCOME, StartEdge, StartSource, Subscription, parse_endpoint, start_edges_from_after
+from emerge.graph.edge import (
+    ANY_OUTCOME,
+    Connection,
+    StartEdge,
+    StartSource,
+    start_edges_from_after,
+)
 from emerge.graph.graph import Affected, Graph, NodeSpec, Replacement, StartStatus, make_instance_id, start_status
 from emerge.graph.node import MAIN_AGENT_ID, Node, NodeContext, Outcome
 from emerge.graph.patch import (
@@ -12,7 +18,7 @@ from emerge.graph.patch import (
     apply_graph_patch,
     diff_graphs,
 )
-from emerge.graph.ports import MainAgentMessage, Message, Port, Ref
+from emerge.graph.messages import NodeMessage, Peer, Ref
 from emerge.graph.registry import NodeEntry, NodeLocator, NodeRegistry, get_active_registry, register_node, set_active_registry
 from emerge.graph.serialization import (
     SCHEMA_VERSION,
@@ -35,7 +41,7 @@ from emerge.graph.spec import (
     loads_graph_spec,
     patch_from_graph_spec,
 )
-from emerge.graph.validation import Issue, IssueCode, Severity, ValidationResult, validate
+from emerge.graph.validation import Issue, IssueCode, ValidationResult, validate
 from emerge.graph.visualization import to_mermaid, to_text
 
 __all__ = [
@@ -46,6 +52,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "TERMINAL_STATES",
     "Affected",
+    "Connection",
     "Edit",
     "Graph",
     "GraphBuilder",
@@ -53,24 +60,21 @@ __all__ = [
     "GraphPatch",
     "Issue",
     "IssueCode",
-    "MainAgentMessage",
-    "Message",
     "Node",
     "NodeContext",
     "NodeEntry",
     "NodeLocator",
+    "NodeMessage",
     "NodeModification",
     "NodeRegistry",
     "NodeSpec",
     "Outcome",
-    "Port",
+    "Peer",
     "Ref",
     "Replacement",
-    "Severity",
     "StartEdge",
     "StartSource",
     "StartStatus",
-    "Subscription",
     "ValidationResult",
     "get_active_registry",
     "apply_graph_patch",
@@ -83,7 +87,6 @@ __all__ = [
     "loads_graph",
     "loads_patch",
     "make_instance_id",
-    "parse_endpoint",
     "patch_from_dict",
     "patch_to_dict",
     "register_node",

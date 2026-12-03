@@ -42,16 +42,13 @@ class CallbackHandler:
     async def on_node_answer(self, event: Event) -> None:
         pass
 
-    async def on_node_main_agent_message(self, event: Event) -> None:
+    async def on_node_message(self, event: Event) -> None:
+        pass
+
+    async def on_node_message_sent(self, event: Event) -> None:
         pass
 
     async def on_node_log(self, event: Event) -> None:
-        pass
-
-    async def on_port_published(self, event: Event) -> None:
-        pass
-
-    async def on_port_received(self, event: Event) -> None:
         pass
 
     async def on_model_started(self, event: Event) -> None:
@@ -76,4 +73,7 @@ class CallbackHandler:
         pass
 
     async def on_agent_message(self, event: Event) -> None:
+        pass
+
+    async def on_agent_compacted(self, event: Event) -> None:
         pass

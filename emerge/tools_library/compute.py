@@ -35,6 +35,7 @@ from robot.base.protocol.frames import matrix_pose, pose_matrix, pose_to_body, p
 
 from emerge.agent.tool import Tool, tool
 from emerge.exceptions import ToolError
+from emerge.tools_library import DECIMALS
 
 # The longest result a call gives, in characters of JSON: a result goes whole into the agent's context.
 MAX_RESULT = 20_000
@@ -113,8 +114,9 @@ def compute(expression: str, inputs: dict[str, Any] | None = None) -> dict[str, 
     dict keeps its keys and has its values converted alike, so a whole tool result can be one input. The result
     is JSON: {"result": ...}, an array as nested lists along with its "shape"; end with a dict to get several
     named values; a result longer than 20000 characters of JSON is refused, so return what you need of a large
-    array. Numbers carry no units: the robot's are metres and radians, an image's are pixels. A mistake (an
-    unknown name, shapes that do not fit, a singular matrix) comes back as an error to fix.
+    array. Its numbers keep 3 decimal places. Numbers carry no units: the robot's are metres and radians, an
+    image's are pixels. A mistake (an unknown name, shapes that do not fit, a singular matrix) comes back as an
+    error to fix.
 
     Example: expression "d = b[:3] - a[:3]\\n{'displacement': d, 'distance': np.linalg.norm(d)}" with inputs
     {"a": [0.10, 0.0, 0.15, 1, 0, 0, 0], "b": [0.12, 0.03, 0.15, 1, 0, 0, 0]}.
@@ -177,14 +179,16 @@ def _from_json(value: Any) -> Any:
 
 
 def _to_json(value: Any) -> Any:
-    """A program's result as JSON: arrays as nested lists, NumPy numbers as Python ones. Raises ToolError for
-    what has no such form (a complex number, a function...)."""
+    """A program's result as JSON: arrays as nested lists, NumPy numbers as Python ones, floats to DECIMALS
+    places. Raises ToolError for what has no such form (a complex number, a function...)."""
     match value:
         case np.ndarray():
             return _to_json(value.tolist())
         case np.generic():
             return _to_json(value.item())
-        case bool() | int() | float() | str() | None:
+        case float():
+            return round(value, DECIMALS)
+        case bool() | int() | str() | None:
             return value
         case dict():
             return {str(key): _to_json(item) for key, item in value.items()}

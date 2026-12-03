@@ -28,11 +28,14 @@
   - 结局入库；没调 `finish` 记为 failed；`finish` 填了没声明的结局会报错。
   - 模型调用进行到一半时停止，几秒内记为 stopped，臂被放开。
   - trace 里有节点的工具事件；TUI 的 `ViewState` 主对话不混入节点事件，节点视图（实时和从 trace 补回）内容正确。
-- `/data/yuqingchi/tmp/emerge-node-log/check_node_log.py <临时目录>`：同样的假模型接口（回复带思考）、假仿真和真实应用，放一个 robot_agent、一对用端口通信的非 agent 节点和一个会抛异常的节点。检查：
+- `/data/yuqingchi/tmp/emerge-node-log/check_node_log.py <临时目录>`：同样的假模型接口（回复带思考）、假仿真和真实应用，放一个 robot_agent、一对互发消息的非 agent 节点和一个会抛异常的节点（这份脚本还是按端口写的，数据边删掉后要先改成连接加消息再跑）。检查：
   - 每个实例目录有 `node.log` 和 `process.log`；`node.log` 里有思考、回复、工具调用和结果（含图片路径）、收发的消息、logging/print/warnings/traceback、状态变化，没有 httpx 行。
   - trace 里没有 `model.token`，`agent.message` 带 reasoning。
   - TUI 实时的节点转录、从 trace 补回的、`node.log` 三者条目一一对应；主 Agent 重开后思考也在。
   - 节点的 WARNING 进了主进程日志；TUI 渲染时通信、日志、状态用各自的样式。
+- `/data/yuqingchi/tmp/emerge-mailbox/check_graph_connections.py`：图层的连接，不起进程。检查图文件和存储格式往返（v4 的订阅读入时丢掉）、连接挪到另一头不算改动、没结束的节点能连到已结束的节点、写在已结束节点上的连接改不了、连自己/连不存在的/两头都写/还写 `inputs` 都被拒。
+- `/data/yuqingchi/tmp/emerge-mailbox/check_mailbox_e2e.py <临时目录>`：假模型接口、回放仿真（录好的一拍腕部图）、真实的模型服务和节点进程，robot_agent 和 grasp_preview 连着，再放一个谁也没连的。检查连接说明、缺字段的请求和没连的节点当场被拒、主 Agent 发给收请求的节点被拒、预览带图回到对话、臂不对时回说明、两边 `node.log` 的收发条目、预览节点随对方结束。要模型服务在跑（TUI 开着就行）。
+- `/data/yuqingchi/tmp/emerge-mailbox/check_handoff_e2e.py <临时目录>`：同样的假模型接口和回放仿真，不用模型服务。检查跨阶段交接：发给还没启动的接手节点的消息排队、它一启动先收到、它的连接说明里有前一个节点的结局和原因；事后画的节点连到已结束的节点能提交、看得到结局；写在已结束节点上的连接被拒。
 - `/data/yuqingchi/tmp/emerge-library/check_main_agent_turn.py <临时目录>`：脚本化的假模型加假仿真，驱动真实的主 Agent 跑一整轮。检查组装后的工具、deps、`TurnContext`、事件盖戳是否都对。
 
 ## 启动

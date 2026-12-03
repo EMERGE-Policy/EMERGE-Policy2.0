@@ -83,18 +83,18 @@ async def commit_graph(ctx: TurnContext[MainAgentDeps], dry_run: bool = False, r
             "open_box": {
               "type": "robot_agent",
               "description": "open the box with the right body",
-              "params": {"task": "Use body right, arm right_arm. Take the lid off the box. Done when it is open."}
+              "params": {"body": "right", "task": "Use right_arm. Take the lid off the box. Done when it is open."}
             },
             "put_cup": {
               "type": "robot_agent",
               "description": "put the cup into the open box with the left body",
-              "params": {"task": "Use body left, arm left_arm. The box is open: put the cup into it."},
+              "params": {"body": "left", "task": "Use left_arm. The box is open: put the cup into it."},
               "start_when": {"any_of": [{"all_of": {"open_box": "success"}}]}
             },
             "look_at_box": {
               "type": "robot_agent",
               "description": "see where the lid and the box are after the lid did not come off",
-              "params": {"task": "Use body right. Do not move. Say where the box and its lid are now."},
+              "params": {"body": "right", "task": "Do not move. Say where the box and its lid are now."},
               "start_when": {"any_of": [{"all_of": {"open_box": "failure"}}]}
             }
           }
@@ -105,7 +105,12 @@ async def commit_graph(ctx: TurnContext[MainAgentDeps], dry_run: bool = False, r
     - type: a registered node type; params as its parameter schema says (describe_node_type).
     - description: one line saying what this instance does. Every node you add, and every node you
       give a new instance, needs one, or the commit is refused.
-    - inputs: an input port of this node -> the "<node>.<output port>" that feeds it.
+    - connected: the nodes this one is connected to. Two connected nodes can send each other messages,
+      both ways, and no others can: an agent node asks a node working for it and hears back this way,
+      and a node hands what it knows on to the node that carries on after it. A message to a node that
+      has not started waits for it. A connection is written once, on either of the two nodes; a node
+      you add can be connected to one that has ended, written on the new node, and then sees how that
+      one ended.
     - start_when.any_of: alternative start conditions; each all_of maps source nodes to the outcome
       required of them, "*" for any outcome. Left out, the node starts as soon as it is committed;
       a condition that already holds fires at once too.
@@ -192,11 +197,11 @@ async def reset_graph(ctx: TurnContext[MainAgentDeps]) -> str:
 @tool
 async def show_graph(ctx: TurnContext[MainAgentDeps]) -> str:
     """The current run's graph as it runs: every node with its type, instance, state or outcome and
-    description, its inputs and outputs, its start conditions and the instances it replaced; which
+    description, the nodes it is connected to, its start conditions and the instances it replaced; which
     nodes act on the environment; and whether the graph file holds uncommitted edits.
 
     The graph file only describes structure; this shows where each node stands. Look here before
-    rewiring an input or changing a node, to see what reads from it and what it reaches.
+    changing a node, to see what is connected to it and what waits for it.
     """
     deps = ctx.deps
     run_id = deps.run_id_to_inspect()
@@ -250,12 +255,10 @@ def register_node_code(ctx: TurnContext[MainAgentDeps], name: str, source: str) 
     except Exception as e:
         path.unlink(missing_ok=True)
         raise ToolError(f"not registered: {type(e).__name__}: {e}") from None
-    ports = ", ".join(
-        [f"in {port.name} ({port.type_tag})" for port in entry.inputs] + [f"out {port.name} ({port.type_tag})" for port in entry.outputs]
-    )
+    requests = "takes requests from the nodes connected to it" if entry.request_schema else "takes no requests"
     return (
         f"registered {name} version {version} from {relative_path(deps.session_dir, path)}: "
-        f"outcomes {', '.join(entry.outcomes)}; {ports or 'no ports'}; "
+        f"outcomes {', '.join(entry.outcomes)}; {requests}; "
         f"{'acts on the environment' if entry.acts_on_environment else 'does not act on the environment'}. In graph.json write \"type\": \"{name}\" "
         f"(and \"code\": \"{version}\" to move an existing node onto this version)."
     )

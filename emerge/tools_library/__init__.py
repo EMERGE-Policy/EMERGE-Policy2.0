@@ -15,12 +15,30 @@ emerge/agent/tools/, the robot agent's in emerge/nodes/robot_agent/tools/. Each 
 it wants along with its own, the main agent in agent/agent.py, the robot agent in nodes/robot_agent/agent.py.
 
 Every agent's deps have the three under the same names: the main agent's `MainAgentDeps`, whose node is
-`main_agent`, and the robot agent's `RobotAgentDeps`, which takes them from its node. Nothing here imports
-the runtime, the graph or storage: agent nodes load the library in their own processes.
+`main_agent`, and an agent's inside a node `NodeAgentDeps`, which takes them from its node. Nothing here
+imports the runtime, the graph or storage: agent nodes load the library in their own processes.
+
+Every number a tool hands an agent keeps DECIMALS places (`rounded`): an agent's history keeps every result and
+sends it again with every later request, and in metres and radians that is a millimetre and a thousandth of a
+radian, finer than anything an agent does.
 """
 
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
+
+# How many decimal places the numbers the tools hand an agent keep.
+DECIMALS = 3
+
+
+def rounded(value: Any) -> Any:
+    """`value` with every float in it, however deep in dicts and lists, to DECIMALS places."""
+    if isinstance(value, float):
+        return round(value, DECIMALS)
+    if isinstance(value, dict):
+        return {key: rounded(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [rounded(item) for item in value]
+    return value
 
 
 class LibraryDeps(Protocol):
@@ -38,6 +56,6 @@ class LibraryDeps(Protocol):
 
     @property
     def node_id(self) -> str:
-        """The node the agent acts as: the robot names it as the holder of an arm it holds, and the images it makes
-        are filed under it."""
+        """The node the agent acts as: the robot names it as the holder of an arm it holds, and the filenames of
+        images it makes include it."""
         ...

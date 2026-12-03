@@ -14,8 +14,8 @@ from emerge.graph.registry import NodeEntry
 @tool
 def list_node_types(ctx: TurnContext[MainAgentDeps]) -> str:
     """List every node type that can be placed in a graph: what it does, the outcomes it can end with,
-    its input and output ports with their type tags, whether it acts on the environment, and whether it
-    is code generated in this conversation.
+    whether it takes requests from the nodes connected to it, whether it acts on the environment, and
+    whether it is code generated in this conversation.
 
     Look a type up with describe_node_type before relying on its parameters or outcomes.
     """
@@ -24,12 +24,12 @@ def list_node_types(ctx: TurnContext[MainAgentDeps]) -> str:
 
 @tool
 def describe_node_type(ctx: TurnContext[MainAgentDeps], name: str, version: str | None = None) -> str:
-    """Everything about one node type: what it does, its input and output ports with their type tags,
-    its parameter schema, the outcomes it can end with, whether it acts on the environment, what it
-    reads directly, and where its code comes from.
+    """Everything about one node type: what it does, its parameter schema, the schema of the requests it
+    takes from the nodes connected to it (none when it takes none), the outcomes it can end with, whether
+    it acts on the environment, what it reads directly, and where its code comes from.
 
     Outcomes differ from type to type: look them up here before drawing a start condition on a node of
-    this type. Data subscriptions join ports with the same type tag.
+    this type.
 
     Args:
         name: The node type name, as list_node_types shows it.
@@ -53,10 +53,8 @@ TOOLS: list[Tool] = [list_node_types, describe_node_type]
 def _node_type_summary(entry: NodeEntry) -> str:
     parts = [f"{entry.name}: {entry.description or '(no description)'}"]
     parts.append(f"outcomes: {', '.join(entry.outcomes)}")
-    if entry.inputs:
-        parts.append("inputs: " + ", ".join(f"{port.name} ({port.type_tag})" for port in entry.inputs))
-    if entry.outputs:
-        parts.append("outputs: " + ", ".join(f"{port.name} ({port.type_tag})" for port in entry.outputs))
+    if entry.request_schema is not None:
+        parts.append("takes requests from the nodes connected to it")
     if entry.acts_on_environment:
         parts.append("ACTS ON THE ENVIRONMENT")
     if entry.version is not None:

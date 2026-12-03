@@ -14,8 +14,10 @@ Every position is in the source's own pixels, so a crop or a zoom never changes 
 pixel (x, y) of a panel lies at `offset + ((x, y) - crop[:2]) * scale` in the result, with the panel's `offset`,
 `crop` and `scale` as the result gives them. Annotations are drawn after scaling, so lines and text stay sharp.
 
-What it writes goes to `images/<node_id>/<time>-<random>.png` in the conversation's folder: under the node that
-made it, and never over another call's image.
+What it writes goes to `images/<tick>/<node_id>-<time>-<random>.png` in the conversation's folder, never over
+another call's image. Camera sources get their tick from their snapshot path; processed sources inherit the
+tick of their images folder. A composite goes under the newest source tick, or `unassigned` when no source
+has one. The tick is that of the sources, not of the world when this tool runs.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ from emerge.agent.tool import Tool, ToolResult, tool
 from emerge.exceptions import ToolError
 from emerge.tools_library import LibraryDeps
 from emerge.tools_library.files import relative_path, resolve_path
+from robot.base.protocol.paths import body_dir, robot_dir, snapshot_tick
 
 # The longest side, in pixels, of a panel after scaling and of the whole result.
 MAX_SIDE = 4096
@@ -120,8 +123,11 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
 
     It only moves and draws pixels: it does not detect, recognise or segment anything, and draws only where it is
     told. Take positions from an image you have seen, or work them out, e.g. a point projected into a camera
-    with its intrinsics and extrinsics. The sources are never changed: every call writes a new PNG under
-    images/ in this conversation's folder, which later calls can take as a source.
+    with the matrices read_camera_geometry gives. The sources are never changed: every call writes a new PNG under
+    images/<tick>/ in this conversation's folder, which later calls can take as a source. The folder follows
+    the source image's snapshot tick, including when processing an image this tool made; several source ticks
+    use the newest. Sources without a tick, such as reference images, go under images/unassigned/ when none
+    of the panels has a tick. The filename includes the calling node's name and a unique suffix.
 
     Text, of annotations and labels alike, is drawn in Latin letters only: write it in English, as other
     scripts come out as boxes. The image you get back is sent again with your next requests, so crop to what
@@ -138,7 +144,7 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
         panels: The panels, in order; a single image is one panel.
         columns: How many panels a row of the grid holds; all of them in one row when left out.
     """
-    root = ctx.deps.session_dir
+    root = ctx.deps.session_dir.resolve()
     if not panels:
         raise ToolError("panels is empty; give one panel per source image")
     columns = len(panels) if columns is None else columns
@@ -146,6 +152,7 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
         raise ToolError(f"columns is {columns}; it must be from 1 to {len(panels)}, the number of panels")
     done: list[Image.Image] = []
     report: list[dict[str, Any]] = []
+    ticks: list[int] = []
     for number, panel in enumerate(panels):
         source = resolve_path(root, panel.image)
         if not source.is_file():
@@ -156,6 +163,14 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
                 image = opened.convert("RGB")
         except UnidentifiedImageError:
             raise ToolError(f"panel {number}: {panel.image} is not an image") from None
+        tick = None
+        if source.is_relative_to(robot_dir(root)):
+            body = source.relative_to(robot_dir(root)).parts[0]
+            tick = snapshot_tick(body_dir(robot_dir(root), body), source)
+        elif source.parent.parent == root / "images" and source.parent.name.isdigit():
+            tick = int(source.parent.name)
+        if tick is not None:
+            ticks.append(tick)
         width, height = image.size
         left, top, right, bottom = panel.crop if panel.crop is not None else (0, 0, width, height)
         if not (0 <= left < right <= width and 0 <= top < bottom <= height):
@@ -211,7 +226,9 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
             _write(draw, (x + PADDING, y + PADDING), panel.label, "white")
         canvas.paste(image, (x, y + band))
         entry["offset"] = [x, y + band]
-    target = root / "images" / ctx.deps.node_id / f"{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}.png"
+    directory = str(max(ticks)) if ticks else "unassigned"
+    name = f"{ctx.deps.node_id}-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}.png"
+    target = root / "images" / directory / name
     target.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(target)
     shown = relative_path(root, target)

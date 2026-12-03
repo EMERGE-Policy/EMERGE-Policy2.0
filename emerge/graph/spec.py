@@ -1,10 +1,11 @@
 """The graph file: the form of a graph the main agent reads and edits.
 
 A graph file (`"format": "emerge.graph-spec/v1"`) states the graph as it should be. For each node
-id: `type`, `code` (generated types only), `description`, `params`, `inputs` (input port -> the
-"node.port" output that feeds it) and `start_when` (`any_of` a list of `all_of` maps, source node ->
-outcome, "*" for any outcome; left out, the node is a root). It leaves out what the framework owns:
-instance ids, graph versions and the replacement history.
+id: `type`, `code` (generated types only), `description`, `params`, `connected` (the nodes it may send
+messages to and get messages from; a connection written on one of two nodes holds for both) and
+`start_when` (`any_of` a list of `all_of` maps, source node -> outcome, "*" for any outcome; left out,
+the node is a root). It leaves out what the framework owns: instance ids, graph versions and the
+replacement history.
 
 Handing an edited file back is a change request: `patch_from_graph_spec` compares it with the
 current graph and returns the patch that gets there, and `apply_graph_patch` checks that patch
@@ -28,10 +29,10 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationErr
 
 from emerge.exceptions import GraphValidationError
 from emerge.graph.builder import GraphBuilder
-from emerge.graph.edge import ANY_OUTCOME, StartEdge, StartSource, Subscription, parse_endpoint
+from emerge.graph.edge import ANY_OUTCOME, Connection, StartEdge, StartSource
 from emerge.graph.graph import Graph, NodeSpec
+from emerge.graph.messages import NAME_PATTERN, FrozenDict, FrozenJson, freeze, thaw
 from emerge.graph.patch import GraphPatch, apply_graph_patch
-from emerge.graph.ports import NAME_PATTERN, FrozenDict, FrozenJson, freeze, thaw
 from emerge.graph.registry import NodeRegistry
 
 GRAPH_SPEC_FORMAT = "emerge.graph-spec/v1"
@@ -54,13 +55,12 @@ def _outcomes_by_source(value: dict[str, str]) -> Mapping[str, str]:
     return freeze(value)
 
 
-def _sources_by_input(value: dict[str, str]) -> Mapping[str, str]:
-    for port, endpoint in value.items():
-        _require_name(port, "input port")
-        node_id, dot, source_port = endpoint.rpartition(".")
-        if not (dot and _NAME.match(node_id) and _NAME.match(source_port)):
-            raise ValueError(f"input {port!r} must name the output feeding it as 'node.port', not {endpoint!r}")
-    return freeze(value)
+def _connected_nodes(value: tuple[str, ...]) -> tuple[str, ...]:
+    for node_id in value:
+        _require_name(node_id, "connected node")
+    if len(set(value)) != len(value):
+        raise ValueError(f"names a node more than once: {list(value)}")
+    return value
 
 
 def _nodes_by_id(value: dict[str, GraphSpecNode]) -> Mapping[str, GraphSpecNode]:
@@ -94,7 +94,7 @@ class GraphSpecNode(_Frozen):
     code: str | None = Field(default=None, min_length=1)
     description: str = ""
     params: FrozenJson = Field(default_factory=FrozenDict)
-    inputs: Annotated[dict[str, str], AfterValidator(_sources_by_input)] = Field(default_factory=FrozenDict)
+    connected: Annotated[tuple[str, ...], AfterValidator(_connected_nodes)] = ()
     start_when: StartWhen | None = None
 
     def start_edges(self) -> tuple[StartEdge, ...]:
@@ -120,31 +120,39 @@ class GraphSpec(_Frozen):
 
     @model_validator(mode="after")
     def _references_resolve(self) -> GraphSpec:
-        # The file is the whole graph, so every input and start condition must name a node in it.
-        # Checked here rather than left to graph validation: removing a node also drops the
-        # subscriptions from it, so an input still naming that node would vanish without a word.
+        # The file is the whole graph, so every connection and start condition must name a node in it.
+        # Checked here rather than left to graph validation: removing a node also drops its
+        # connections, so a line still naming that node would vanish without a word.
         missing = []
         for node_id, node in self.nodes.items():
-            for port, endpoint in node.inputs.items():
-                if endpoint.rpartition(".")[0] not in self.nodes:
-                    missing.append(f"nodes.{node_id}.inputs.{port} reads {endpoint!r}")
+            missing += [
+                f"nodes.{node_id}.connected names {peer!r}" for peer in node.connected if peer not in self.nodes
+            ]
             for index, condition in enumerate(node.start_when.any_of if node.start_when else ()):
                 for source in condition.all_of:
                     if source not in self.nodes:
                         missing.append(f"nodes.{node_id}.start_when.any_of.{index} waits for {source!r}")
         if missing:
             raise ValueError("these name a node that is not in the file: " + "; ".join(missing))
+        # One connection holds both ways, so it is written once, on either node.
+        twice = sorted(
+            {
+                f"{min(node_id, peer)} - {max(node_id, peer)}"
+                for node_id, node in self.nodes.items()
+                for peer in node.connected
+                if peer != node_id and node_id in self.nodes[peer].connected
+            }
+        )
+        if twice:
+            raise ValueError(
+                "these connections are written on both of their nodes; keep each on one: " + ", ".join(twice)
+            )
         return self
 
-    def subscriptions(self) -> tuple[Subscription, ...]:
-        subscriptions = []
-        for node_id, node in self.nodes.items():
-            for port, endpoint in node.inputs.items():
-                source_node, source_port = parse_endpoint(endpoint)
-                subscriptions.append(
-                    Subscription(source_node=source_node, source_port=source_port, target_node=node_id, target_port=port)
-                )
-        return tuple(subscriptions)
+    def connections(self) -> tuple[Connection, ...]:
+        return tuple(
+            Connection(node=node_id, peer=peer) for node_id, node in self.nodes.items() for peer in node.connected
+        )
 
 
 # -- graph -> file --------------------------------------------------------------------------
@@ -153,8 +161,8 @@ class GraphSpec(_Frozen):
 def graph_spec_from_graph(graph: Graph) -> GraphSpec:
     """The file for `graph`, at its version; handed back unedited, it changes nothing.
 
-    Every valid graph has a file. A graph that validation would reject may not: two sources on one
-    input, or one node named twice on a start edge, have no way to be written as JSON keys.
+    Every valid graph has a file. A graph that validation would reject may not: one node named twice
+    on a start edge has no way to be written as JSON keys.
     """
     nodes: dict[str, GraphSpecNode] = {}
     try:
@@ -168,12 +176,6 @@ def graph_spec_from_graph(graph: Graph) -> GraphSpec:
 
 
 def _spec_node(graph: Graph, node: NodeSpec) -> GraphSpecNode:
-    inputs: dict[str, str] = {}
-    for sub in graph.subscriptions:
-        if sub.target_node == node.id:
-            if sub.target_port in inputs:
-                raise GraphValidationError(f"input {node.id}.{sub.target_port} has two sources; a graph file holds one")
-            inputs[sub.target_port] = f"{sub.source_node}.{sub.source_port}"
     conditions = []
     for edge in node.start_edges:
         repeated = [node_id for node_id, count in Counter(source.node for source in edge.sources).items() if count > 1]
@@ -189,7 +191,7 @@ def _spec_node(graph: Graph, node: NodeSpec) -> GraphSpecNode:
         code=node.code,
         description=node.description,
         params=node.params,
-        inputs=inputs,
+        connected=tuple(connection.peer for connection in graph.connections if connection.node == node.id),
         start_when=StartWhen(any_of=tuple(conditions)) if conditions else None,
     )
 
@@ -206,8 +208,8 @@ def dumps_graph_spec(spec: GraphSpec) -> str:
             entry["code"] = node.code
         entry["description"] = node.description
         entry["params"] = thaw(node.params)
-        if node.inputs:
-            entry["inputs"] = dict(node.inputs)
+        if node.connected:
+            entry["connected"] = list(node.connected)
         if node.start_when is not None:
             entry["start_when"] = {"any_of": [{"all_of": dict(c.all_of)} for c in node.start_when.any_of]}
         nodes[node_id] = entry
@@ -264,8 +266,8 @@ class _DuplicateKey(ValueError):
 
 
 def _refuse_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    # json.loads keeps the last of two equal keys. In a graph file that would drop a node, an input
-    # or a start source without a word, so it is an error instead.
+    # json.loads keeps the last of two equal keys. In a graph file that would drop a node or a start
+    # source without a word, so it is an error instead.
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
@@ -286,8 +288,8 @@ def graph_from_graph_spec(spec: GraphSpec, registry: NodeRegistry | None = None)
             description=node.description,
             code=node.code,
         )
-    for sub in spec.subscriptions():
-        builder.connect_ports(*_endpoints(sub))
+    for connection in spec.connections():
+        builder.connect_nodes(connection.node, connection.peer)
     return builder.build()
 
 
@@ -299,9 +301,9 @@ def patch_from_graph_spec(graph: Graph, spec: GraphSpec, *, replace: Iterable[st
 
     A node missing from the file is removed and a new one is added. A node whose `type` changed, or
     whose `code` names another version, runs as a new instance (`replace_node`), and so does each
-    node listed in `replace`; other changed fields are set on the same instance. Inputs are compared
-    one by one, so editing one line rewires one input. Whether each change is allowed in the run's
-    current state is decided when the patch is applied, not here.
+    node listed in `replace`; other changed fields are set on the same instance. Connections are compared
+    pair by pair, so editing one line makes or takes away one connection. Whether each change is allowed
+    in the run's current state is decided when the patch is applied, not here.
     """
     if spec.graph_version is not None and spec.graph_version != graph.version:
         raise GraphValidationError(
@@ -326,7 +328,7 @@ def patch_from_graph_spec(graph: Graph, spec: GraphSpec, *, replace: Iterable[st
             parts += _replaced(node, wanted)
         else:
             parts += _updated(node, wanted)
-    parts += _rewired(graph, spec, set(removed))
+    parts += _reconnected(graph, spec, set(removed))
     return GraphPatch().combine_patches(*parts)
 
 
@@ -395,15 +397,21 @@ def _same_start_edges(a: tuple[StartEdge, ...], b: tuple[StartEdge, ...]) -> boo
     return conditions(a) == conditions(b)
 
 
-def _rewired(graph: Graph, spec: GraphSpec, removed: set[str]) -> list[GraphPatch]:
-    wanted = spec.subscriptions()
-    # A removed node takes its own subscriptions with it.
-    dropped = [sub for sub in graph.subscriptions if sub not in wanted and not removed & {sub.source_node, sub.target_node}]
-    added = [sub for sub in wanted if sub not in graph.subscriptions]
-    return [GraphPatch.disconnect(*_endpoints(sub)) for sub in dropped] + [
-        GraphPatch.connect(*_endpoints(sub)) for sub in added
+def _reconnected(graph: Graph, spec: GraphSpec, removed: set[str]) -> list[GraphPatch]:
+    wanted = spec.connections()
+    # A removed node takes its own connections with it. A connection moved from one of its two nodes
+    # to the other is no change.
+    dropped = [
+        connection
+        for connection in graph.connections
+        if not any(other.joins(connection.node, connection.peer) for other in wanted)
+        and not removed & {connection.node, connection.peer}
     ]
-
-
-def _endpoints(sub: Subscription) -> tuple[str, str]:
-    return f"{sub.source_node}.{sub.source_port}", f"{sub.target_node}.{sub.target_port}"
+    added = [
+        connection
+        for connection in wanted
+        if not any(other.joins(connection.node, connection.peer) for other in graph.connections)
+    ]
+    return [GraphPatch.disconnect_nodes(connection.node, connection.peer) for connection in dropped] + [
+        GraphPatch.connect_nodes(connection.node, connection.peer) for connection in added
+    ]

@@ -95,13 +95,12 @@ class AgentLoop:
     ) -> TurnResult:
         """Start a new turn with `user_input`; several messages all enter it before the first model call."""
         first, *rest = _messages(user_input)
-        turn_index = len(self.history.turns)
         self.history.start_turn(first)
         if rest:
             self.history.append_messages_to_current_turn(*rest)
         for message in (first, *rest):
             self._emit(EventType.AGENT_MESSAGE, ctx, role="user", text=message.text)
-        return await self._drive(turn_index, ctx, boundary_hook)
+        return await self._drive(ctx, boundary_hook)
 
     async def continue_turn(
         self,
@@ -118,11 +117,10 @@ class AgentLoop:
         if not self.history.turns:
             return await self.run_turn(user_input, ctx, boundary_hook=boundary_hook)
         messages = _messages(user_input)
-        turn_index = len(self.history.turns) - 1
         self.history.append_messages_to_current_turn(*messages)
         for message in messages:
             self._emit(EventType.AGENT_MESSAGE, ctx, role="user", text=message.text)
-        return await self._drive(turn_index, ctx, boundary_hook)
+        return await self._drive(ctx, boundary_hook)
 
     def close_turn(self) -> None:
         """End the running turn as `closed`, keeping what it completed.
@@ -135,20 +133,20 @@ class AgentLoop:
         if self._inflight is not None:
             self._inflight.cancel()
 
-    async def _drive(self, turn_index: int, ctx: TurnContext, boundary_hook: BoundaryHook | None) -> TurnResult:
+    async def _drive(self, ctx: TurnContext, boundary_hook: BoundaryHook | None) -> TurnResult:
         try:
             await self.chain.notify_turn_start(ctx)
             try:
                 result = await self._run(ctx, boundary_hook)
             except _Cancelled:
                 # The boundary hook ended the turn; the unfinished turn is not written.
-                self.history.truncate_to_turn_count(turn_index)
+                self.history.drop_current_turn()
                 result = TurnResult(usage=ctx.usage, finish_reason="cancelled")
                 await self.chain.notify_turn_end(ctx, result)
             except (asyncio.CancelledError, StopRequested):
                 # A stop raised from inside a tool leaves the turn half done; drop it like a cancellation
                 # so the history never holds a tool call without its result.
-                self.history.truncate_to_turn_count(turn_index)
+                self.history.drop_current_turn()
                 result = TurnResult(usage=ctx.usage, finish_reason="cancelled")
                 with contextlib.suppress(asyncio.CancelledError):
                     await self.chain.notify_turn_end(ctx, result)

@@ -39,15 +39,14 @@
 | `model.options.max_output_tokens` | 单次最长输出 | 默认 16384，`> 0`，且 ≤ `model.limit.output` | `emerge/config.py:78,92-99` |
 | `model.options.reasoning_effort` | 推理强度 | 默认 `"medium"`；不校验取值；空串表示不发推理参数 | `emerge/config.py:80` |
 | `model.options.speed` | 速度档位 | `standard` / `fast` / `ultrafast`，默认 `standard`；当前 api_mode 支不支持，到 `create_provider` 时才检查 | `emerge/config.py:82` |
-| `agent.max_context_tokens` | 主 Agent 打算用的上下文上限（`emerge/agent/agent.py:377`） | 默认 100000，`> 0`，且 ≤ `model.limit.context` | `emerge/config.py:114,139-146` |
-| `agent.compact_threshold` | 从多大比例开始压缩（`emerge/agent/agent.py:378`） | 默认 0.8，范围 [0, 1] | `emerge/config.py:115` |
-| `agent.max_retries` | 单次模型请求的重试次数（`emerge/models/factory.py:87`） | 默认 3，`≥ 0` | `emerge/config.py:116` |
-| `agent.limits.max_iterations` / `max_input_tokens` / `max_output_tokens_total` / `max_tool_calls` | 每轮预算，配置类为 `TurnLimits`（`emerge/agent/agent.py:388`） | 每项默认 `None` = 不限；写了值须 `> 0`；`"limits": {}` 表示全部不限 | `emerge/config.py:102-108,117` |
-| `agent.permission_mode` | 新对话开始时的权限模式：`ask` 时作用于真实世界的调用要等用户批准，`full` 时直接执行（`emerge/agent/agent.py:278,366`） | `ask` / `full`，默认 `ask` | `emerge/config.py:121` |
-| `agent.max_images` / `agent.keep_images` | 每个 agent（主 Agent、robot_agent 节点的 agent）的请求里带几张图：攒到 `max_images` 张时，除最近 `keep_images` 张外都换成写着路径的文字（`RecentImages`，`emerge/agent/agent.py:393`、`emerge/nodes/robot_agent/agent.py:70`） | 默认 20 / 5；`max_images > 0`，`keep_images ≥ 0` 且小于 `max_images` | `emerge/config.py:122-134` |
-| `runtime.stop_timeout` | 单位秒（`emerge/runtime/policies.py:24`） | 默认 30，`> 0` | `emerge/config.py:125` |
-| `runtime.port_buffer` | 每个输出端口保留的消息条数（`emerge/application.py:203`、`emerge/runtime/supervisor.py:202`） | 默认 64，`> 0` | `emerge/config.py:127` |
-| `nodes` | 节点模块名列表；打开对话时按它加载节点模块（`emerge/application.py:263-264`） | 默认 `[]` | `emerge/config.py:135` |
+| `agent.compaction.at_tokens` | 所有 agent（主 Agent、robot_agent、verify）共用的压缩起点：一次请求估算的 input token 超过它，发出前先压缩（02「压缩」） | 默认 60000，`> 0`，且 ≤ `model.limit.context` | `emerge/config.py:111-114,144-151` |
+| `agent.compaction.min_freed_tokens` | 一次压缩至少要省下多少 token，省不到就不压缩：每次压缩都让下一次请求的前缀错过缓存 | 默认 20000，`> 0` | `emerge/config.py:115-116` |
+| `agent.compaction.keep_steps` | 压缩原样留下最近几步（一步是 agent 的一条回复，加上它之后回来的工具结果和消息） | 默认 6，`> 0` | `emerge/config.py:117-118` |
+| `agent.max_retries` | 单次模型请求的重试次数（`emerge/models/factory.py:87`） | 默认 3，`≥ 0` | `emerge/config.py:123` |
+| `agent.limits.max_iterations` / `max_input_tokens` / `max_output_tokens_total` / `max_tool_calls` | 每轮预算，配置类为 `TurnLimits`（主 Agent 在 `attach` 里用 `TurnLimits.from_config`，`emerge/agent/agent.py`） | 每项默认 `None` = 不限；写了值须 `> 0`；`"limits": {}` 表示全部不限 | `emerge/config.py:102-108,124` |
+| `agent.permission_mode` | 新对话开始时的权限模式：`ask` 时作用于真实世界的调用要等用户批准，`full` 时直接执行（`emerge/agent/agent.py` 的 `attach`、`permission_mode`） | `ask` / `full`，默认 `ask` | `emerge/config.py:128` |
+| `runtime.stop_timeout` | 单位秒（`emerge/runtime/policies.py:24`） | 默认 30，`> 0` | `emerge/config.py:132` |
+| `nodes` | 节点模块名列表；打开对话时按它加载节点模块（`emerge/application.py:263-264`） | 默认 `[]` | `emerge/config.py:140` |
 
 ### 路径属性
 
@@ -81,12 +80,12 @@
 | 枚举值不在允许范围内（`provider`、`api_mode`、`speed`、`thinking.type`、`thinking.display`、`permission_mode`） | `ConfigError`，报错里列出允许的值 | `emerge/config.py:36,39,82,86-87,121` |
 | 数值越界（上表任一 `gt` / `ge` / `le` 约束） | `ConfigError`，例如 `providers.openai.timeout: Input should be greater than 0` | 见上表 |
 | `max_output_tokens > model.limit.output` | `ConfigError`，字段路径写 `model`，信息为 `Value error, model.options.max_output_tokens (…) is above model.limit.output (…)…` | `emerge/config.py:92-99` |
-| `agent.max_context_tokens > model.limit.context` | `ConfigError`，字段路径写 `<root>` | `emerge/config.py:139-146` |
-| 上面两项同时超限 | 只报 `model` 那一条：`model` 字段校验失败后，`WorkspaceConfig` 的整体检查不再运行（实测） | `emerge/config.py:92-99,139-146` |
-| 刚好等于上限 | 通过 | `emerge/config.py:94,141` |
-| 省略了 `agent` 或 `model.options`，而 `limit` 比默认值小（`context` < 100000 或 `output` < 16384） | `ConfigError`：默认值同样要通过上限检查（实测） | `emerge/config.py:78,114` |
+| `agent.compaction.at_tokens > model.limit.context` | `ConfigError`，字段路径写 `<root>`，信息为 `Value error, agent.compaction.at_tokens (…) is above model.limit.context (…)…` | `emerge/config.py:144-151` |
+| 上面两项同时超限 | 只报 `model` 那一条：`model` 字段校验失败后，`WorkspaceConfig` 的整体检查不再运行（实测） | `emerge/config.py:92-99,144-151` |
+| 刚好等于上限 | 通过 | `emerge/config.py:94,146` |
+| 省略了 `agent`、`agent.compaction` 或 `model.options`，而 `limit` 比默认值小（`context` < 60000 或 `output` < 16384） | `ConfigError`：默认值同样要通过上限检查（实测） | `emerge/config.py:78,114,146` |
 | 类型可以宽松转换的值，例如 `"timeout": "1000"`、`"max_output_tokens": 1.0`、`true` | 接受，分别转成 1000.0、1、1；整数字段给 `1.5` 则报错（Pydantic 宽松模式，实测） | — |
-| `"limits": null` | `ConfigError`：这里要求对象 | `emerge/config.py:117` |
+| `"limits": null` 或 `"compaction": null` | `ConfigError`：这里要求对象 | `emerge/config.py:122,124` |
 | `"providers": {}`，或所选的那一家写 `null` | 加载通过；`create_client` 用到时报 `ConfigError`。经 `Application.create` 启动时，`_require_api_key` 先报 `StartupError("model.provider is '<name>', but providers.<name> is missing in …")` | `emerge/models/factory.py:80-82`；`emerge/application.py:281-282` |
 | provider 与 api_mode 搭配不对（例如 `anthropic` + `responses`） | 加载通过；`create_provider` 时报 `ModelAPIModeError` | `emerge/models/factory.py:40-42` |
 | 当前 api_mode 不支持所配的 `speed` | 加载通过；`create_provider` 时报 `ConfigError` | `emerge/models/factory.py:44-46` |
@@ -101,9 +100,8 @@
 | `workspace` 为 `None` 或空串 | 目标是 `~/.emerge/workspace` | `emerge/config.py:204` |
 | 给了路径 | 用 `expanduser().resolve()` 后的路径 | `emerge/config.py:204` |
 | 目标已存在（目录、空目录或普通文件都算） | 返回 `False`，不做任何改动（实测） | `emerge/config.py:205-206` |
-| 目标不存在 | 建目录（包括父目录）；按 `_TEMPLATE_FILES` 逐个用 `shutil.copy2` 复制 5 个文件（保留权限和时间戳）：`config.json`、`AGENTS.md`、`USER.md` 和两份 skill。对话文件夹 `sessions/<id>/` 不在模板里，打开对话时才建；返回 `True` | `emerge/config.py:182-190,207-214` |
-| 复制到一半失败（磁盘满、模板缺文件） | 异常原样抛出；已建的目录和已复制的文件都留着。再调用时目标已存在，直接返回 `False`，不会补齐 | `emerge/config.py:205-213` |
-| 模板目录里有、但不在 `_TEMPLATE_FILES` 中的文件 | 不复制 | `emerge/config.py:184-190` |
+| 目标不存在 | 用 `shutil.copytree` 把整个模板文件夹复制过去（包括父目录，保留权限和时间戳）：`config.json`、`AGENTS.md`、`USER.md` 和 `memory/`（全局 memory 的 `MEMORY.md` 和它的图）。对话文件夹 `sessions/<id>/` 不在模板里，打开对话时才建；返回 `True` | `emerge/config.py:202-214` |
+| 复制到一半失败（磁盘满） | 异常原样抛出；已建的目录和已复制的文件都留着。再调用时目标已存在，直接返回 `False`，不会补齐 | `emerge/config.py:211-214` |
 | 模板目录的位置 | 包内的 `emerge/workspace_template/`；`pyproject.toml` 用 `force-include` 把它打进 wheel | `emerge/config.py:193-195`；`pyproject.toml:72-74` |
 | 与 `load_config` 的关系 | `load_config` 不会调用它；工作区不存在时 `load_config` 报 “config file not found”。`Application.create` 给了工作区路径时先调它：新建了工作区就抛 `StartupError`，让用户先填 `config.json`；没给路径时不调，直接 `load_config(None)` | `emerge/config.py:230-236`；`emerge/application.py:137-144` |
 
@@ -111,7 +109,7 @@
 
 ## 异常与包入口：`emerge/exceptions.py`、`emerge/__init__.py`
 
-框架里的异常都继承 `EmergeError`，唯一的例外是 `StopRequested`，它继承 `BaseException`。`emerge/__init__.py` 从顶层导出 `load_config`、`WorkspaceConfig` 和 `exceptions.py` 里的全部 14 个异常类；`init_workspace`、`api_key_missing`、各个配置块类和 `EmptyStream` 不从顶层导出。
+框架里的异常都继承 `EmergeError`，唯一的例外是 `StopRequested`，它继承 `BaseException`。`emerge/__init__.py` 从顶层导出 `load_config`、`WorkspaceConfig` 和 `exceptions.py` 里的全部 12 个异常类；`init_workspace`、`api_key_missing`、各个配置块类和 `EmptyStream` 不从顶层导出。
 
 | 类 | 父类 | 谁抛 | 含义 |
 |---|---|---|---|
@@ -121,15 +119,13 @@
 | `ModelAPIModeError` | `ModelError` | `models/factory.py`（不支持的搭配）；三个 provider 的 `probe_api_compatibility`（404 / 405 / 422） | 服务或配置的搭配不支持所选 API 模式 |
 | `EmptyStream`（定义在 `emerge/models/base.py:32`） | `ModelError` | 三个 provider 的 `_stream_once` 和 `_ping` | 流式请求一个事件都没收到。它只在 `ModelProvider` 内部用来触发降级，不会传到外面 |
 | `ToolError` | `EmergeError` | `agent/tool.py`、`agent/tools/*`、`tools_library/files.py` | 工具调用失败 |
-| `GraphValidationError` | `EmergeError` | `graph/` 下的 validation、builder、patch、serialization、edge、spec | 图或图文件不合法 |
+| `GraphValidationError` | `EmergeError` | `graph/` 下的 validation、builder、patch、serialization、spec | 图或图文件不合法 |
 | `RegistryError` | `EmergeError` | `graph/registry.py` | 注册或查找节点类型失败 |
 | `NodeError` | `EmergeError` | `graph/node.py`（检查节点类定义）、`runtime/process.py`、`runtime/context.py` | 节点定义错误或节点运行出错 |
 | `RuntimeControlError` | `EmergeError` | `runtime/` 多处、`agent/agent.py` | 不允许的运行控制操作 |
 | `StorageError` | `EmergeError` | `storage/sqlite.py`、`agent/session.py` | 存储层错误 |
 | `CheckpointError` | `EmergeError` | `runtime/checkpoint.py` | 这次运行不能接着跑 |
 | `StopRequested` | **`BaseException`** | `runtime/context.py`、`runtime/bus.py` | 节点在阻塞等待时被要求停止。`except Exception` 拦不住它，需要按名字捕获、清理后重新抛出 |
-| `WaitTimeout` | `EmergeError` | `runtime/context.py` | `NodeContext` 的等待在超时前什么都没等到 |
-| `InputClosed` | `EmergeError` | `runtime/context.py` | 这个输入不会再收到消息：源节点已结束、被删除，或运行结束。源节点被替换不算 |
 
 ---
 
@@ -143,7 +139,7 @@
 | `timestamp` | Unix 时间戳（秒） | 默认取创建时的 `time.time()` | `emerge/events.py:37` |
 | `run_id`、`node_id`、`acts_on_environment` | 所属运行、节点，是否来自作用于环境的节点 | 默认 `None`；由视图、主 Agent 的 `_RunEvents` 或 bus 补填 | `emerge/events.py:38-39,46` |
 | `instance_id` | 产生事件的节点实例。节点被替换后 id 不变，靠这个字段丢弃旧实例的迟到事件 | 默认 `None` | `emerge/events.py:42` |
-| `content_time` | 运行内全图时间线上的位置。bus 只给节点与主 Agent 之间传的内容盖这个戳；模型 token 之类的过程事件为 `None` | 默认 `None` | `emerge/events.py:45` |
+| `content_time` | 运行内全图时间线上的位置（与 `NodeMessage.content_time` 同一个计数器）。bus 只给节点状态和节点、主 Agent 之间传的内容盖这个戳；模型 token 之类的过程事件为 `None` | 默认 `None` | `emerge/events.py:49-51` |
 | `payload` | 任意 dict | 默认 `{}`；不检查能否 JSON 序列化 | `emerge/events.py:47` |
 | `to_dict()` | 用 `dataclasses.asdict` 转成 dict（`payload` 会被深拷贝），`type` 转成 `str` | — | `emerge/events.py:49-52` |
 | `from_dict(d)` | 直接 `cls(**d)`。有多余的键或缺少 `type` 时抛 `TypeError`；`type` 保持为普通字符串，不转回 `EventType`，但与成员比较仍然相等（实测） | — | `emerge/events.py:54-56` |
@@ -155,15 +151,14 @@
 | `NODE_REPORT` | `node.report` | `emerge/runtime/bus.py:420` |
 | `NODE_CUSTOM` | `node.custom` | 节点调 `emit_event` 发出（`emerge/runtime/context.py:329-339`），经 bus 盖时间戳后转发（`emerge/runtime/bus.py:438-444`） |
 | `NODE_ASK` / `NODE_ANSWER` | `node.ask` / `node.answer` | `emerge/runtime/bus.py:452` / `:311` |
-| `NODE_MAIN_AGENT_MESSAGE` | `node.main_agent_message` | `emerge/runtime/bus.py:292` |
+| `NODE_MESSAGE` / `NODE_MESSAGE_SENT` | `node.message` / `node.message_sent` | 发给某个节点的消息（主 Agent 发的，或连着它的节点发的），送到或为还没启动的实例排上队时，记在收件节点名下，payload 是整条 `NodeMessage`（含 `sender`）；节点发的那条另记一份 `node.message_sent` 在发件节点名下，payload 多一个 `to`。两条都由 `MessageBus.deliver` 在同一次盖章里发出，`content_time` 相同（`emerge/runtime/bus.py:311-320`） |
 | `NODE_LOG` | `node.log` | 节点进程的每条日志记录（logging、print、warnings，INFO 及以上）：`_BusLogHandler` 经管道发给 bus，不盖章（`emerge/runtime/process.py:256-274`）；payload 是 `level`、`logger`、`message`（带 traceback） |
-| `PORT_PUBLISHED` | `port.published` | `emerge/runtime/bus.py:412`；payload 的 `to` 是此刻读这个输出的各输入（`节点.端口`） |
-| `PORT_RECEIVED` | `port.received` | 节点进程里一条消息新进了某个输入（推送来的或第一次读时补读的，同一版本只发一次）：`emerge/runtime/context.py:404-409`；payload 是消息的 `version`、`text`、`data`、`refs`，加上输入名 `port` 和来源 `source` |
-| `MODEL_STARTED` / `MODEL_TOKEN` / `MODEL_FINISHED` | `model.started` / `model.token` / `model.finished` | `emerge/models/client.py:74` / `:53,55` / `:60,79`（payload 见“客户端”一节）。`model.token` 只给实时显示，trace 和节点日志都不记，回复整段在 `agent.message` 里 |
+| `MODEL_STARTED` / `MODEL_TOKEN` / `MODEL_FINISHED` | `model.started` / `model.token` / `model.finished` | `emerge/models/client.py:86` / `:65,67` / `:72,91`（payload 见“客户端”一节）。`model.token` 只给实时显示，trace 和节点日志都不记，回复整段在 `agent.message` 里 |
 | `MODEL_USAGE` | `model.usage` | `emerge/models/usage.py:80` |
-| `TOOL_STARTED` / `TOOL_FINISHED` | `tool.started` / `tool.finished` | `emerge/agent/loop.py:248` / `:253-261`；`tool.finished` 带结果的 `content`、`images`（交给模型的图片路径）、`is_error` |
+| `TOOL_STARTED` / `TOOL_FINISHED` | `tool.started` / `tool.finished` | `emerge/agent/loop.py:245` / `:251-259`；`tool.finished` 带结果的 `content`、`images`（交给模型的图片路径）、`is_error` |
 | `GRAPH_PATCHED` | `graph.patched` | `emerge/runtime/mutations.py:175` |
-| `AGENT_MESSAGE` | `agent.message` | `emerge/agent/loop.py:103,124,185-188`：轮次的每条输入（`role` user，`text`）；模型的每次回复，有正文或思考就发（`role` assistant，`text`、`reasoning`，整段） |
+| `AGENT_MESSAGE` | `agent.message` | `emerge/agent/loop.py:102,122,183-186`：轮次的每条输入（`role` user，`text`）；模型的每次回复，有正文或思考就发（`role` assistant，`text`、`reasoning`，整段） |
+| `AGENT_COMPACTED` | `agent.compacted` | `CompactionMiddleware.before_model` 压缩了历史之后发（`emerge/agent/middleware.py:151-156`）：`how` 是 `cleared`（清旧观测）或 `summarized`（写摘要），`before` 是这次请求压缩前估算的 input token 数，`freed` 是估计清掉了多少（都是估算；压缩后实际多少看下一条 `model.usage`）。节点里的 agent 经 `ctx.emitter` 发，它在 bus 的 `NODE_EVENT_TYPES` 里（`emerge/runtime/bus.py:53-65`）；转录里成一条 `compacted` 条目（`emerge/runtime/transcript.py:104-110`），进 `node.log` 和 TUI |
 | 不在 `EventType` 里的类型 | `node.stale`、`run.status`、`run.idle`、`agent.turn`、`agent.inbox`、`agent.fork`、`agent.control`、`agent.approval`、`agent.permissions` | `emerge/runtime/bus.py:41`、`emerge/runtime/run.py:29,31`、`emerge/agent/agent.py:82-92`。它们没有对应的具名钩子，只能在 `on_event` 里收到 |
 
 ---
@@ -185,7 +180,7 @@
 | 成员/情况 | 处理 | 位置 |
 |---|---|---|
 | `event_types` 类属性 | `None` 表示接收所有类型；否则 manager 只投递集合里的类型。写 `EventType` 成员或字符串都能匹配，因为 `StrEnum` 与 `str` 的相等和哈希一致 | `emerge/callbacks/base.py:11,13-14` |
-| 事件类型是 `EventType` 里的值 | 默认 `on_event` 调用对应的具名钩子（17 个，默认都什么也不做） | `emerge/callbacks/base.py:17-19,24-73` |
+| 事件类型是 `EventType` 里的值 | 默认 `on_event` 调用对应的具名钩子（18 个，默认都什么也不做；收发节点消息的是 `on_node_message`、`on_node_message_sent`）。`agent.compacted` 没有对应的钩子：`_HOOKS` 照样把它映射到 `on_agent_compacted`，`getattr` 找不到就抛 `AttributeError`，由 worker 记下。现有的 handler 都覆盖了 `on_event`，碰不到这一点 | `emerge/callbacks/base.py:6,17-19,24-76` |
 | 事件类型不在 `EventType` 里（例如 `run.status`） | 默认 `on_event` 直接返回；只有覆盖了 `on_event` 的 handler 才能看到它 | `emerge/callbacks/base.py:17-18` |
 | 类型字符串恰好是 `"event"` 这样的任意值 | 不会被路由到 `on_event` 自己，因为 `_HOOKS` 只包含已知类型 | `emerge/callbacks/base.py:5-6` |
 | 子类覆盖了 `on_event` 且不调用 `super()`（例如 `JsonlTracer`） | 具名钩子不再被调用 | `emerge/callbacks/tracers.py:26` |
@@ -225,7 +220,7 @@
 | 在视图上再调用 `with_event_defaults` | 父视图的默认值加上新给的非 `None` 值，新值优先。传 `None` 不能清掉继承来的默认值（实测） | `emerge/callbacks/manager.py:132-137` |
 | 视图的 `emit` / `emit_nowait` | 都转给 manager 的 `emit_nowait` | `emerge/callbacks/manager.py:126-130` |
 | `instance_id`、`content_time` | 视图不填这两个字段 | `emerge/callbacks/manager.py:135` |
-| `EventEmitter` 协议 | 包含 `emit`、`emit_nowait`、`with_event_defaults` 三个方法。实现它的有：manager、视图、主 Agent 的 `_RunEvents`（`emerge/agent/agent.py:180-196`，每个事件的 `run_id` 都改成当前运行）、主 Agent 旁路请求用的 `_Tagged`（`emerge/agent/agent.py:161-177`，往每个 payload 里加固定字段，例如 `side`）、节点进程里的 `_BusEmitter`（`emerge/runtime/context.py:107-121`，把事件经管道发给 bus，由 bus 填写各字段） | `emerge/callbacks/manager.py:15-22` |
+| `EventEmitter` 协议 | 包含 `emit`、`emit_nowait`、`with_event_defaults` 三个方法。实现它的有：manager、视图、主 Agent 的 `_RunEvents`（`emerge/agent/agent.py:155-171`，每个事件的 `run_id` 都改成当前运行）、节点进程里的 `_BusEmitter`（`emerge/runtime/context.py:107-121`，把事件经管道发给 bus，由 bus 填写各字段） | `emerge/callbacks/manager.py:15-22` |
 
 ### `JsonlTracer`（`tracers.py`）
 
@@ -250,12 +245,13 @@
 
 ## 工作区模板与打包：`emerge/workspace_template/`、`pyproject.toml`、`README.md`
 
-模板随包一起分发，`init_workspace()` 把 `_TEMPLATE_FILES` 列出的 5 个文件复制到运行时工作区。模板里只有所有对话共用的设置；每个对话自己的 `memory/`、`code/`、`runs/` 在 `sessions/<id>/` 下，用到时才建。
+模板随包一起分发，`init_workspace()` 把整个模板文件夹复制成运行时工作区。模板里只有所有对话共用的东西：设置和全局 memory；每个对话自己的 `memory/`、`code/`、`runs/` 在 `sessions/<id>/` 下，用到时才建。
 
 | 文件 | 内容 |
 |---|---|
-| `config.json` | 两家 providers 都已配好，`api_key` 是占位串 `your-openai-key` / `your-anthropic-key`。占位串不为空，所以 `create_provider` 不会报 “key 为空”；但 `api_key_missing` 把仍是占位串的 key 当作没有，经 `Application.create` 启动时在发任何请求之前就报 `StartupError`（实测 `api_key_missing` 对模板配置返回 `True`）。`model` 为 openai / responses / `gpt-6-astra`，`limit` 为 1050000 / 128000；options：temperature 0.0、max_output_tokens 128000（等于上限，可以通过）、reasoning_effort `xhigh`、speed `standard`。agent：max_context_tokens 1000000、compact_threshold 0.8、max_retries 3、`limits` 为 `{}`、permission_mode `ask`、max_images 20、keep_images 5。runtime：stop_timeout 30、port_buffer 64。`nodes` 为 `[]`。没有写 `timeout`，取默认值 600000 ms |
+| `config.json` | 两家 providers 都已配好，`api_key` 是占位串 `your-openai-key` / `your-anthropic-key`。占位串不为空，所以 `create_provider` 不会报 “key 为空”；但 `api_key_missing` 把仍是占位串的 key 当作没有，经 `Application.create` 启动时在发任何请求之前就报 `StartupError`（实测 `api_key_missing` 对模板配置返回 `True`）。`model` 为 openai / responses / `gpt-6-astra`，`limit` 为 1050000 / 128000；options：temperature 0.0、max_output_tokens 128000（等于上限，可以通过）、reasoning_effort `xhigh`、speed `standard`。agent：`compaction` 为 at_tokens 60000、min_freed_tokens 20000、keep_steps 6，max_retries 3、`limits` 为 `{}`、permission_mode `ask`。runtime：stop_timeout 30。`nodes` 为 `[]`。没有写 `timeout`，取默认值 600000 ms |
 | `AGENTS.md`、`USER.md` | 各一两行，说明文件用途 |
+| `memory/` | 全局 memory：`MEMORY.md`（ego 动作的实拍效果，一段文字配一张图）和它引用的 7 张图（2026-11-27） |
 
 | 项 | 内容 | 位置 |
 |---|---|---|
@@ -289,9 +285,9 @@
 | `Usage` | `input_tokens` / `output_tokens` / `total_tokens`（默认 0）、`cached_tokens` / `reasoning_tokens`（默认 `None`）、`speed`（服务端报告的档位原值） | — | `emerge/models/types.py:112-119` |
 | `ModelRequest.messages` / `tools` | 消息、工具 | `tools` 默认 `[]` | `emerge/models/types.py:136-137` |
 | `ModelRequest.native_items` | 原样追加在转换后的消息末尾；不按 provider / api_mode 过滤。目前仓库里没有调用方设置它 | 默认 `[]` | `emerge/models/types.py:138-139` |
-| `ModelRequest.tool_choice` | `auto` / `none` / `required` | 默认 `None`（不发送）；主 Agent 回答节点提问时用 `none`（`emerge/agent/agent.py:555`） | `emerge/models/types.py:140` |
+| `ModelRequest.tool_choice` | `auto` / `none` / `required` | 默认 `None`（不发送）；主 Agent 回答节点提问、各 agent 请模型写压缩摘要时用 `none`（`emerge/agent/agent.py:511`；`emerge/agent/context.py:217`） | `emerge/models/types.py:140` |
 | `ModelRequest.temperature` / `max_output_tokens` / `reasoning_effort` / `speed` | 按请求覆盖 `model.options` | 默认 `None`，表示用配置值；请求级的数值不做范围校验 | `emerge/models/types.py:141-145` |
-| `ModelRequest.cache_key` | 同一个键的请求共用缓存前缀；provider 能用就用，不能用就忽略。主 Agent 设为会话 id：主对话经中间件 `PromptCacheKey` 设置，回答节点提问的旁路请求也设同一个键，压缩请求不设（`emerge/agent/agent.py:141-158,381,387,556`） | 默认 `None`（不发送） | `emerge/models/types.py:146-147` |
+| `ModelRequest.cache_key` | 同一个键的请求共用缓存前缀；provider 能用就用，不能用就忽略。每个 Agent 一个键，都由中间件 `PromptCacheKey`（`emerge/agent/middleware.py`）设置：主 Agent 是会话 id，回答节点提问的旁路请求也设同一个键；压缩摘要请求是这个 agent 正要发的请求加一段指令，带着同一个键；节点里的 agent（robot_agent、verify）是会话 id 加节点实例（`NodeAgentDeps.cache_key`，`emerge/nodes/deps.py`） | 默认 `None`（不发送） | `emerge/models/types.py:146-147` |
 | `ModelRequest.extra` | 原样并入 SDK 调用参数 | 默认 `{}` | `emerge/models/types.py:148-149` |
 | `ModelResponse` | `message`、`native_items`（与 `message.native_items` 内容相同）、`response_id`、`usage`、`finish_reason` | `finish_reason` 默认 `stop`，取值为 `stop` / `tool_calls` / `length` / `content_filter` / `other` | `emerge/models/types.py:152-160` |
 | `TextDelta` / `ReasoningDelta` | `part`（这个片段属于 `content` 里的第几项，≥ 0）、`text`。同一个 `part` 的片段拼起来，就是那一项的最终文字 | `part` ≥ 0 | `emerge/models/types.py:163-176` |
@@ -343,7 +339,7 @@
 | 降级后的非流式请求也失败 | 异常原样上抛，`streaming` 仍为 `True`。如果 `retry.py` 重试，下一次还会先试流式（实测） | `emerge/models/base.py:69-70` |
 | 降级成功 | 这个 provider 实例从此只发非流式请求，并记 warning：`<provider> / <api_mode> refused to stream (<异常类名>: <异常>); its requests go without streaming from now on` | `emerge/models/base.py:123-131` |
 | 非流式响应体不是 JSON（SDK 把它当 `str` 交回，例如中转对非流式请求回 SSE） | `ModelError("<base_url> answered a request without streaming with something other than JSON (it starts '<前 80 字符>')")`（实测） | `emerge/models/base.py:153-159` |
-| “降级”状态的作用范围 | 按 provider 实例记录：主 Agent 有一个，它回答节点提问和压缩用的旁路 client 共用这个 provider；每个节点进程在第一次 `get_model_client()` 时各建一个。新进程重新从流式开始。启动时 `check_model_api` 另建一个 client 探测、用完即关，探测中学到的降级不会带给主 Agent（调用方没传 `provider` 时） | `emerge/agent/agent.py:236-237,615-627`；`emerge/runtime/context.py:368-374`；`emerge/application.py:306-324` |
+| “降级”状态的作用范围 | 按 provider 实例记录：主 Agent 有一个；每个节点进程在第一次 `get_model_client()` 时各建一个。`for_side` 做出的旁路 client（主 Agent 回答节点提问，各 agent 写压缩摘要）共用原 client 的 provider。新进程重新从流式开始。启动时 `check_model_api` 另建一个 client 探测、用完即关，探测中学到的降级不会带给主 Agent（调用方没传 `provider` 时） | `emerge/agent/agent.py:211-212`；`emerge/models/client.py:36-41`；`emerge/runtime/context.py:234-240`；`emerge/application.py` 的 `check_model_api` |
 | 并发请求共用一个 provider | 每个请求在开始时读取 `streaming`；某个请求降级，不影响已经在流式进行中的请求 | `emerge/models/base.py:58` |
 
 ### 启动探测：`_probe_streaming_first(ping)`
@@ -482,7 +478,7 @@
 | 给了 `provider` | 直接用它，不读 `config.providers`，也不建 SDK 客户端；`image_root` 对它不起作用 | `emerge/models/factory.py:79-83` |
 | `create_client` 收到的 config 不是由 `load_config` 得到的 | 照常建；它不读 `config.workspace`（原来读，会抛 `AttributeError`） | `emerge/models/factory.py:79-90` |
 | 重试策略 | `RetryPolicy(max_retries=config.agent.max_retries)`，其余用默认值（`base_delay` 1 s、`max_delay` 30 s） | `emerge/models/factory.py:87` |
-| limiter | 默认是 `None`，`ModelClient` 会自己建一个不限并发的；仓库里调用 `create_client` 的地方都不传 limiter | `emerge/models/factory.py:88`；`emerge/models/client.py:27` |
+| limiter | 默认是 `None`，`ModelClient` 会自己建一个不限并发的；仓库里调用 `create_client` 的地方都不传 limiter | `emerge/models/factory.py:88`；`emerge/models/client.py:28` |
 | SDK 自带的重试 | 关闭（`max_retries=0`），只由 `retry.py` 负责重试 | `emerge/models/factory.py:57,59` |
 | HTTP 库的请求日志 | OpenAI SDK 底下的 httpx、Anthropic SDK 底下的 httpx2，每发一个请求记一条 INFO（`HTTP Request: POST …`）；这个模块加载时把这两个 logger 调到 WARNING。主 Agent 和节点的模型客户端都从这里建，所以主进程的 `/logs` 和节点日志里都没有这种行；请求失败之类的警告照常记 | `emerge/models/factory.py:22-25` |
 | 两个 SDK 的 Timeout 类 | 各用各的：Anthropic SDK（当前环境 1.17.0）用它自带的 httpx2，只认 `anthropic.Timeout`（它就是 `httpx2.Timeout`，实测）；OpenAI 用 `openai.Timeout`（即 `httpx.Timeout`） | `emerge/models/factory.py:4-7,56-59` |
@@ -551,56 +547,57 @@
 | `RateLimiter()`，或 `max_concurrency` 为 `None` / 0 | 不限并发 | `emerge/models/retry.py:39-40,44-46` |
 | 设了上限 | 用 `asyncio.Semaphore`；只在同一进程内、共用同一个 limiter 对象的请求之间生效 | `emerge/models/retry.py:40,47-48` |
 | 名额被占用多久 | `retry_stream` 从发请求一直占到流读完，调用方处理每个增量的时间也算在内，所以消费慢的调用方会一直占着名额（实测：上限为 1 时，第二个请求要等第一个流被读完才开始）。退避等待期间不占名额 | `emerge/models/retry.py:95-106` |
-| 默认情况 | 每个 `ModelClient` 没收到 limiter 时自己建一个不限并发的；`create_client` 的调用方都不传。唯一共享的是主 Agent 的旁路 client（回答节点提问、压缩），它们沿用主 client 的 limiter | `emerge/models/client.py:27`；`emerge/agent/agent.py:621-627` |
+| 默认情况 | 每个 `ModelClient` 没收到 limiter 时自己建一个不限并发的；`create_client` 的调用方都不传。唯一共享的是 `for_side` 做出的旁路 client（主 Agent 回答节点提问，各 agent 写压缩摘要），它沿用原 client 的 limiter | `emerge/models/client.py:28,36-41` |
 
 ---
 
 ## 客户端与事件：`emerge/models/client.py`
 
-`ModelClient` 把 provider、重试、limiter 和用量统计组合起来，对外提供 `generate()`、`stream()`、`probe_api_compatibility()`、`estimate_tokens()` 和 `aclose()`。调用方是 `emerge/agent/context.py:195-205` 的 `call_model()`：`stream=False` 时调 `generate()`，否则调 `stream()`；`probe_api_compatibility()` 由启动时的 `check_model_api` 调用（`emerge/application.py:314`）。
+`ModelClient` 把 provider、重试、limiter 和用量统计组合起来，对外提供 `generate()`、`stream()`、`for_side()`、`probe_api_compatibility()`、`estimate_tokens()` 和 `aclose()`。调用方是 `emerge/agent/context.py:265-275` 的 `call_model()`：`stream=False` 时调 `generate()`，否则调 `stream()`；`probe_api_compatibility()` 由启动时的 `check_model_api` 调用（`emerge/application.py:314`）。
 
 ### `generate()` 与 `stream()` 的对比
 
 | 项 | `generate()` | `stream()` |
 |---|---|---|
-| 实际发出的请求 | 与 `stream()` 完全相同：都走 `provider.stream()`，先试流式（`emerge/models/client.py:34`） | `emerge/models/client.py:42` |
+| 实际发出的请求 | 与 `stream()` 完全相同：都走 `provider.stream()`，先试流式（`emerge/models/client.py:46`） | `emerge/models/client.py:54` |
 | `model.started` 的 `stream` 字段 | `False`（只表示调用了哪个方法） | `True` |
 | `model.token` | 照样实时发出 | 发出 |
 | 返回什么 | 最终的 `ModelResponse` | 依次交出所有 `StreamEvent`，包括 `ToolCallDelta` 和 `StreamDone` |
 
 ### 事件的 payload
 
-所有事件都带 `call_id`（uuid4 十六进制的前 12 位）、`provider`、`api_mode`、`model`（配置里的模型名，未传时为 `""`）（`emerge/models/client.py:73,90-91`）；主 Agent 旁路请求的事件经 `_Tagged` 再加上 `side`（`fork` / `compaction`，`emerge/agent/agent.py:615-627`）。事件本身的 `run_id` / `node_id` 都是 `None`，由注入的 emitter 补填：主 Agent 的 `_RunEvents` 写入当前运行（`emerge/agent/agent.py:190-191`）；节点进程的 `_BusEmitter` 经管道发给 bus，由 bus 填写 run、node、instance 和 acts_on_environment，不盖 `content_time`（`emerge/runtime/bus.py:428-441`）。
+所有事件都带 `call_id`（uuid4 十六进制的前 12 位）、`provider`、`api_mode`、`model`（配置里的模型名，未传时为 `""`）（`emerge/models/client.py:85,102-105`）；`side` 不为 `None` 的 client 发的事件还带 `side`：它是 `for_side(side)` 做出来的旁路 client，主 Agent 回答节点提问用 `fork`（`emerge/agent/agent.py:493`），各 agent 的 `Compactor` 写压缩摘要用 `compaction`（`emerge/agent/context.py:162`），界面和转录据此把它们的 token 和 agent 自己的回复分开。事件本身的 `run_id` / `node_id` 都是 `None`，由注入的 emitter 补填：主 Agent 的 `_RunEvents` 写入当前运行（`emerge/agent/agent.py:165-166`）；节点进程的 `_BusEmitter` 经管道发给 bus，由 bus 填写 run、node、instance 和 acts_on_environment，不盖 `content_time`（`emerge/runtime/bus.py:421-437`）。旁路 client 沿用原 client 的 emitter，所以它的事件也这样补填。
 
 | 事件 | 额外的 payload | 什么时候发 | 位置 |
 |---|---|---|---|
-| `model.started` | `stream`、`messages`（消息条数）、`tools`（工具个数） | 每次调用开始时发一次，重试不会再发 | `emerge/models/client.py:72-75` |
-| `model.token` | `kind`（`text` / `reasoning`）、`part`、`text` | 每个 `TextDelta` / `ReasoningDelta` 都发；先发事件，再交给调用方 | `emerge/models/client.py:52-55` |
-| `model.finished`（成功） | `response_id`、`finish_reason`、`tool_calls`（工具名列表）、`usage`（dict，含 `speed`）、`streamed`（此刻 `provider.streaming` 的值；降级那次为 `False`，实测） | 收到 `StreamDone` 时，在把它交给调用方之前 | `emerge/models/client.py:77-87` |
-| `model.usage` | `usage`（这一次的） | 紧跟在成功的 `model.finished` 之后 | `emerge/models/client.py:88`；`emerge/models/usage.py:76-80` |
-| `model.finished`（失败） | `error`（`ModelError` 的文本） | 捕获到 `ModelError` 时发出，然后重新抛出 | `emerge/models/client.py:59-61` |
+| `model.started` | `stream`、`messages`（消息条数）、`tools`（工具个数） | 每次调用开始时发一次，重试不会再发 | `emerge/models/client.py:84-87` |
+| `model.token` | `kind`（`text` / `reasoning`）、`part`、`text` | 每个 `TextDelta` / `ReasoningDelta` 都发；先发事件，再交给调用方 | `emerge/models/client.py:64-67` |
+| `model.finished`（成功） | `response_id`、`finish_reason`、`tool_calls`（工具名列表）、`usage`（dict，含 `speed`）、`streamed`（此刻 `provider.streaming` 的值；降级那次为 `False`，实测） | 收到 `StreamDone` 时，在把它交给调用方之前 | `emerge/models/client.py:89-99` |
+| `model.usage` | `usage`（这一次的） | 紧跟在成功的 `model.finished` 之后 | `emerge/models/client.py:100`；`emerge/models/usage.py:76-80` |
+| `model.finished`（失败） | `error`（`ModelError` 的文本） | 捕获到 `ModelError` 时发出，然后重新抛出 | `emerge/models/client.py:71-73` |
 
 ### 情况表
 
 | 情况 | 处理 | 位置 |
 |---|---|---|
-| `callbacks` 为 `None` | 不发任何事件；`UsageTracker` 照常累计 | `emerge/models/client.py:93-95`；`emerge/models/usage.py:79` |
-| `ToolCallDelta` | 不发事件，只交给 `stream()` 的调用方 | `emerge/models/client.py:52-58` |
-| 发生了重试 | `model.started` 只有一次；失败的那几次尝试不发事件，只有 `retry.py` 的 warning 日志（实测） | `emerge/models/client.py:49-51` |
-| 已经交出过增量后失败 | 已发出的 `model.token` 不会撤回；接着发 `model.finished(error)`（实测） | `emerge/models/client.py:46-48,59-61` |
-| 抛出的不是 `ModelError`（例如 `IndexError`、`TypeError`） | 原样上抛，不发 `model.finished`（实测：只有 `model.started`） | `emerge/models/client.py:59` |
-| `stream()` 的调用方提前停止（`break` 或被取消） | 不发 `model.finished`，也不发 `model.usage`（实测） | `emerge/models/client.py:41-43` |
-| `generate()` 读完了流却没有 `StreamDone` | `ModelError("model stream ended without a response")`，这时不发 `model.finished`。内置的三个 provider 不会出现这种情况 | `emerge/models/client.py:37-38` |
-| `probe_api_compatibility()` | 用 `with_retry` 包住 `provider.probe_api_compatibility`；不发事件。调用方是 `check_model_api`：`ModelAPIModeError` 和其他 `ModelError` 都转成 `StartupError` | `emerge/models/client.py:63-64`；`emerge/application.py:313-321` |
-| `estimate_tokens(request)` | 转给 `usage.estimate_tokens`。仓库里没有调用方：`agent/context.py` 直接用 `usage.estimate_tokens` | `emerge/models/client.py:66-67` |
-| `aclose()` | 关闭 provider 的 SDK 客户端。节点进程退出时会调用（`emerge/runtime/context.py:376-378`）；主 Agent 的客户端在关闭对话时由 `Application` 关闭，调用方给了 `provider` 时改为在 `Application.aclose()` 里关一次 provider | `emerge/models/client.py:69-70`；`emerge/application.py:192-194,245-247` |
-| 并发调用同一个 client | 没有加锁；各次调用共用 provider（包括 `streaming` 标志）和 limiter。主 Agent 的旁路 client 与主 client 也共用 provider 和 limiter | `emerge/agent/agent.py:621-627` |
+| `callbacks` 为 `None` | 不发任何事件；`UsageTracker` 照常累计 | `emerge/models/client.py:107-109`；`emerge/models/usage.py:79` |
+| `ToolCallDelta` | 不发事件，只交给 `stream()` 的调用方 | `emerge/models/client.py:64-70` |
+| 发生了重试 | `model.started` 只有一次；失败的那几次尝试不发事件，只有 `retry.py` 的 warning 日志（实测） | `emerge/models/client.py:61-63` |
+| 已经交出过增量后失败 | 已发出的 `model.token` 不会撤回；接着发 `model.finished(error)`（实测） | `emerge/models/client.py:58-60,71-73` |
+| 抛出的不是 `ModelError`（例如 `IndexError`、`TypeError`） | 原样上抛，不发 `model.finished`（实测：只有 `model.started`） | `emerge/models/client.py:71` |
+| `stream()` 的调用方提前停止（`break` 或被取消） | 不发 `model.finished`，也不发 `model.usage`（实测） | `emerge/models/client.py:53-55` |
+| `generate()` 读完了流却没有 `StreamDone` | `ModelError("model stream ended without a response")`，这时不发 `model.finished`。内置的三个 provider 不会出现这种情况 | `emerge/models/client.py:49-50` |
+| `probe_api_compatibility()` | 用 `with_retry` 包住 `provider.probe_api_compatibility`；不发事件。调用方是 `check_model_api`：`ModelAPIModeError` 和其他 `ModelError` 都转成 `StartupError` | `emerge/models/client.py:75-76`；`emerge/application.py:313-321` |
+| `estimate_tokens(request)` | 转给 `usage.estimate_tokens`。仓库里没有调用方：`agent/context.py` 直接用 `usage.estimate_tokens` | `emerge/models/client.py:78-79` |
+| `aclose()` | 关闭 provider 的 SDK 客户端。节点进程退出时会调用（`emerge/runtime/context.py:376-378`）；主 Agent 的客户端在关闭对话时由 `Application` 关闭，调用方给了 `provider` 时改为在 `Application.aclose()` 里关一次 provider | `emerge/models/client.py:81-82`；`emerge/application.py:192-194,245-247` |
+| `for_side(side)` | 新建一个 `ModelClient`：provider、模型名、重试策略、limiter、emitter 都沿用原 client 的，`side` 设为给定的值；用量记在它自己新建的 `UsageTracker` 里。两者共用 provider，关掉任一个都会关掉 provider；现在没有代码关旁路 client | `emerge/models/client.py:30-41` |
+| 并发调用同一个 client | 没有加锁；各次调用共用 provider（包括 `streaming` 标志）和 limiter。`for_side` 做出的旁路 client 与原 client 也共用 provider 和 limiter | `emerge/models/client.py:36-41` |
 
 ---
 
 ## 用量与 token 估算：`emerge/models/usage.py`
 
-请求前用 `estimate_tokens` 粗估 token 数，`agent/context.py` 用它判断是否需要压缩（`emerge/agent/context.py:144-146,166`）。`UsageTracker` 记录每次响应的用量，并发出 `model.usage` 事件。
+请求前用 `estimate_tokens` 粗估 token 数：`Compactor` 用它估算上次精确计数之后新增的消息（没有精确计数时估算整个请求），判断要不要压缩，也用它算清旧观测、写摘要各能省下多少（`emerge/agent/context.py:173-179,206,212`）。`UsageTracker` 记录每次响应的用量，并发出 `model.usage` 事件。
 
 | 函数/情况 | 估算方式 | 位置 |
 |---|---|---|
@@ -622,14 +619,14 @@
 | # | 疑点 | 证据 |
 |---|---|---|
 | 1 | Anthropic 在流中途发来的错误不会重试。`overloaded_error` 这类以 SSE `event: error` 形式到达的错误，SDK 按流响应的状态码 200 构造 `APIStatusError`；`is_retryable` 只认 408 / 409 / 429 / ≥ 500，所以即使一个增量都还没交出，也只试 1 次就报 `ModelError`。决策记录写的是 5xx / 429 可重试（HANDOFF.md:132） | `emerge/models/retry.py:63-64`；用模拟流实测，报错为 `failed after 1 attempt(s): HTTP 200: {… overloaded_error …}` |
-| 2 | 非 `ModelError` 的异常会绕过统一处理：不发 `model.finished`，不包装，不重试。例如 Chat 非流式回包的 `choices` 为空时抛 `IndexError`；`extra` 里有 SDK 不认的键时抛 `TypeError`；回包缺字段时可能抛 `AttributeError` 或 `ValidationError`。HANDOFF.md:498 记录过同类现象，当时只修了“回包是字符串”这一种情况 | `emerge/models/client.py:59`；`emerge/models/providers/openai/chat_completions.py:134`；实测 `IndexError` 时只有 `model.started` 事件 |
+| 2 | 非 `ModelError` 的异常会绕过统一处理：不发 `model.finished`，不包装，不重试。例如 Chat 非流式回包的 `choices` 为空时抛 `IndexError`；`extra` 里有 SDK 不认的键时抛 `TypeError`；回包缺字段时可能抛 `AttributeError` 或 `ValidationError`。HANDOFF.md:498 记录过同类现象，当时只修了“回包是字符串”这一种情况 | `emerge/models/client.py:71`；`emerge/models/providers/openai/chat_completions.py:134`；实测 `IndexError` 时只有 `model.started` 事件 |
 | 3 | 空 `api_key` 的处理，计划与代码不一致：phase-02-models.md:89 写的是“为空字符串时不传给 SDK（本地模型）”，代码则抛 `ConfigError`（与 HANDOFF.md:130 一致）；`Application.create` 还会先用 `api_key_missing` 拦下空白 key。按计划写法配置本地模型会被拒绝 | `emerge/models/factory.py:47-48`；`emerge/config.py:217-227`；`emerge/application.py:283-284` |
 | 4 | `Retry-After` 没有完全遵守：等待时长被截到 30 s；HTTP 日期格式不解析，退回指数退避；`retry-after-ms` 不读。决策记录写的是“遵守 Retry-After”（HANDOFF.md:132） | `emerge/models/retry.py:30-33,122-129` |
 | 5 | 无法按请求关闭推理：`request.reasoning_effort=""` 会因为 `or` 回落到配置值。这与“为 None 时取配置”的说明不符（`emerge/models/types.py:141`、HANDOFF.md:136）。`max_output_tokens` 也用了 `or`，不过 0 本身就不合法 | R:153、C:180、A:157（实测：请求给 `""`、配置为 `medium` 时仍发 `medium`） |
 | 6 | 流在没有完成标志时结束，三家处理不同：Responses 报 `ModelError`，即使一个增量都没交出也不重试；Chat 当作正常的 `stop`，内容被截断也察觉不到；Anthropic 有内容就照常返回 | R:99-100；C:272；A:227-228,253（均有实测） |
 | 7 | Responses 的非流式路径不检查 `status`：`failed` / `cancelled` 的响应会被当成 `stop` 正常返回，而流式路径遇到 `response.failed` 会报错。尚未确认真实服务会不会对非流式请求返回 200 + `status: failed` | R:243-247 对比 R:92-94（模拟回包实测：finish_reason 为 `stop`，content 为空） |
 | 8 | 换了 provider 之后，只含思考的 assistant 消息会被重建成空消息：Chat 发出 `{"role": "assistant", "content": null}`，Anthropic 发出 `content: []`，两家 API 很可能拒绝；Responses 则直接跳过这条消息。未用真实 API 验证 | C:210-220；A:201-205（转换结果实测） |
-| 9 | `model.finished.streamed` 读的是 provider 此刻的标志，而不是这一次请求实际走的路径。同一个 provider 上有并发请求、其中一个降级时，另一个已经流式完成的请求也会报 `streamed: false`。主 Agent 回答节点提问的旁路请求与主对话共用 provider，可以同时进行，所以这种情况在主 Agent 里也可能出现 | `emerge/models/client.py:86`；`emerge/agent/agent.py:621-627` |
+| 9 | `model.finished.streamed` 读的是 provider 此刻的标志，而不是这一次请求实际走的路径。同一个 provider 上有并发请求、其中一个降级时，另一个已经流式完成的请求也会报 `streamed: false`。主 Agent 回答节点提问的旁路请求与主对话共用 provider，可以同时进行，所以这种情况在主 Agent 里也可能出现 | `emerge/models/client.py:36-41,98`；`emerge/agent/agent.py` 的 `_answer_node` |
 | 10 | callbacks 的异常隔离只覆盖 `Exception`。handler 抛出 `CancelledError` 这类 `BaseException` 时，它的 worker 会退出，之后的事件在队列里堆积，`close()` 不被调用，`aclose()` 还会把 `CancelledError` 抛给调用方（实测）。计划要求“不影响调用方”（phase-01-callbacks.md:36） | `emerge/callbacks/manager.py:36-39,97` |
 | 11 | `load_config` 只把“文件缺失、JSON 错误、校验失败”转成 `ConfigError`。文件不是 UTF-8、`config.json` 是目录、工作区路径是文件、没有读权限时，抛出的是原始的 `UnicodeDecodeError` / `IsADirectoryError` / `NotADirectoryError` / `PermissionError`（前三种实测） | `emerge/config.py:233-238` |
 | 12 | 文档过时：phase-02-models.md:134-201 是旧版“要求 / 完成标准”的重复段落，里面还有 `previous_response_id`、`api_key_env`、`request_timeout`。HANDOFF.md:130（“目前只有 openai”）、:131（`request_timeout`）、:143 和 :146（`model.options.thinking` 的旧位置、旧字段）没有标注已被后来的决策取代。phase-00、phase-01 里还有已被取代的写法：`env.action` / `on_env_action` 和 `RuntimeConfig.max_restarts` 已按 HANDOFF.md:213 删除；`RuntimeConfig.checkpoint` 已按 :261 删除；“从仓库 `workspace/` 复制 6 个文件”已按 :120、:160 改为从 `emerge/workspace_template/` 复制 8 个文件 | 见左列行号 |

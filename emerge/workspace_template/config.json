@@ -34,17 +34,17 @@
     }
   },
   "agent": {
-    "max_context_tokens": 1000000,
-    "compact_threshold": 0.8,
+    "compaction": {
+      "at_tokens": 60000,
+      "min_freed_tokens": 20000,
+      "keep_steps": 6
+    },
     "max_retries": 3,
     "limits": {},
-    "permission_mode": "ask",
-    "max_images": 20,
-    "keep_images": 5
+    "permission_mode": "ask"
   },
   "runtime": {
-    "stop_timeout": 30,
-    "port_buffer": 64
+    "stop_timeout": 30
   },
   "nodes": []
 }
