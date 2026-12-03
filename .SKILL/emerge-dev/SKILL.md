@@ -43,6 +43,8 @@ robot/             机器人层，和 emerge 平级
 model_services/    模型服务，和 emerge 平级：SAM3、GraspNet 各一个服务进程；protocol、server、client、launch（启停）、
                    config.json（端口、卡、权重）、<名>_server.py
 tui/               终端界面，为每个对话启动机器人底层，打开时启动模型服务、退出时关掉
+web/               网页前端，和 TUI 并存：hub（最多 10 个对话，每个一个 worker 进程，跑一个 Application 和它的仿真）、
+                   feed（每个标签页只发变化）、app（HTTP + WebSocket）、frontend/（React + React Flow，npm 构建到 dist/）
 third_party/RoboDojo  third_party/sam3  third_party/graspnet-baseline   子模块
 checkpoints/       模型服务的权重，不进版本管理
 ```
@@ -55,6 +57,7 @@ checkpoints/       模型服务的权重，不进版本管理
 - `tools_library` 不 import runtime、graph、storage，因为节点进程要直接加载它。
 - `agent/__init__.py` 延迟导入主 Agent 的名字，导入通用模块时不拖进 runtime。
 - emerge 只通过 `RobotClient` 和对话文件夹下的 `robot/` 文件跟机器人打交道，不碰驱动。
+- `web` 和 `tui` 一样是前端：只用 `Application`、运行时的流和转录、`tui/state.py` 的 `ViewState`、机器人文件和模型服务启停器，不改它们；emerge 不 import web。
 - `model_services` 不 import emerge、robot、tui；服务进程才导入 torch 和模型包，客户端只导入服务模块拿 `DESCRIPTOR`。emerge 只经它的客户端调模型服务，TUI 只经它的 `ModelServices` 启停。
 
 改 runtime、agent、工具、机器人层之前，读 `references/architecture.md`。

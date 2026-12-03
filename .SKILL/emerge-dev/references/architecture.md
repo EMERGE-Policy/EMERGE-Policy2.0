@@ -86,6 +86,18 @@
 - **`config.json` 是唯一来源。** 有哪些服务、各自的端口、卡（`gpu`，写 UUID）和权重路径只写在这里；启动器、客户端都读它。
 - **和 emerge 同一个环境。** TUI 打开时启动全部服务，退出时只关自己启动的；端口上已有同名服务就直接用。`python -m model_services` 是不开 TUI 时的同一套启停。
 
+## 网页前端（web/）
+
+- **和 TUI 并存，只用不改。** 网页和 TUI 一样是前端：用 `Application`、运行时的 `values` 流和转录（`runtime/transcript.py`）、`tui/state.py` 的 `ViewState`、机器人文件（`robot/base/protocol`）和 `ModelServices`。事件做成条目仍只在 `runtime/transcript.py`，网页发给浏览器的条目带着 `entry_heading`/`entry_body` 的原话。
+- **一个对话一个 worker 进程，最多 10 个**（`web/hub.py` 的 `MAX_OPEN`）。worker（`web/worker.py`）照 TUI 的做法开对话、起仿真、跟当前 run、经 hub 问审批；和 hub 之间是 socket pair 上的 JSON 行（`web/protocol.py`）。worker 在自己的 session 里，服务器终端的 Ctrl+C 不会直接打到它和它的仿真、节点上，由 hub 按 TUI 退出的方式关。
+- **hub 保存每个打开对话要显示的东西**：`ViewState`、最新的 `values`、图文件的未提交改动、等审批的调用、每个节点在干什么。打开时，`hello` 带着已存的对话，之前的节点事件由 hub 读 run 的 trace 补回，和 TUI 一样以 `since` 为界。已结束、运行时不再持有的 run，worker 从存储读图和节点状态（`picture`）。
+- **每个标签页同时拿着所有打开的对话**（`web/feed.py`），像 1.0 每 0.5 秒推全部实例那样：切到别的对话不停、不重拉，切回来原样就在。各段只在对话的 `revision` 变了、JSON 也变了时才发；转录按条目键发增量，键在对话打开期间稳定（`EntryKeys`）；对话关了再开是新的 `epoch`，浏览器整份重来。正在看的那个对话的机器人画面发得勤些，节点转录只发正在看的那一个节点。
+- **图按阶段和本体排**（`web/frontend/src/components/graph/stages.ts`）。阶段是主 Agent 的一次提交：节点的阶段取它实例名里的版本（`<id>@v<n>`），等的节点在更晚阶段时跟过去；阶段里的列只看本阶段的启动边。本体带取 `params.body`，不绑本体的在中间一行。指向更早阶段的启动边是"看到结果后画的"，不当等待画；连到更早阶段的连接只在选中节点时画。类型声明了 `Request` 的节点是挂件，不占位置，挂在它连着的节点上（关闭的对话用 hub 的 `_builtin_catalog` 认类型，对话里写的类型要打开后才认得）。这些都只读现有数据：hub 的 `NodeTracker` 从事件记下每次提交（版本、时间、提交前主 Agent 说的最后一句，开 run 前说的也算）、节点之间的每条消息（带 refs，挂件的预览图从这里找），和每个实例的起止；关闭的对话由同一个 tracker 从 trace 归约出来。
+- **关闭的对话不起进程也能看**（`Hub.history`）：把它的各个 trace 按时间交错合并（每个文件内部保持到达顺序），交给新的 `ViewState` 归约，再配上当前 run 的图文件和机器人文件，只读。
+- **同一个对话不在两个前端同时打开。** 网页打开前查有没有别的进程开着它的 `state.db`，有就拒绝；TUI 那边没有这个检查。
+- **样式照 1.0 网页**（`EMERGE-MoE` 的 web 前端，源码在 `tmptest/EMERGE-Policy/web`）：主题变量和全局样式照抄 1.0（`web/frontend/src/styles/`），2.0 新加的图、节点、审批跟在后面，用同样的字号、颜色和形状；布局也是 1.0 的：实例式侧栏、标题栏加 "Scene controls"、左边视窗（2.0 里可在图、时间线和场景观测之间切换）右边对话、底部输入区。改界面时先对照 1.0。
+- 前端在 `web/frontend/`（React + React Flow），`npm run build` 生成 `dist/` 由服务器直接发；验收脚本在 `/data/yuqingchi/tmp/emerge-web/`（`check_web.py`：假模型 + 测试节点类型的端到端；`shots/`：无头 Chrome 截图）。
+
 ## Memory
 
 两种，代码在 `emerge/agent/memory.py`（通用模块，主 Agent 和节点 Agent 用同一套）：

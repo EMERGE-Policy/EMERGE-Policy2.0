@@ -3,83 +3,57 @@
 # 一定一定要给你的AI装上项目的skill 再写代码
 ## 开发用的 skill
 
-`.SKILL/emerge-dev/` 是给写代码的 AI 看的项目说明：项目要做成什么、代码怎么分层、写代码的规矩和验证方法。在仓库根目录装进 Claude Code：
+`.SKILL/emerge-dev/` 是给写代码的 AI 看的项目说明。在仓库根目录装进 Claude Code，之后新开对话输入 `/emerge-dev` 加载：
 
 ```bash
 mkdir -p .claude/skills
 ln -sfn ../../.SKILL/emerge-dev .claude/skills/emerge-dev
 ```
 
-装好后，在这个仓库里开新对话，输入 `/emerge-dev` 加载。装的是软链接，`.SKILL/` 里的内容改了不用重装。
 ## 安装
-
-### 1. 建环境、拉代码
 
 ```bash
 conda create -n EmergePolicy2.0 python=3.11 -y
 conda activate EmergePolicy2.0
-git submodule update --init third_party/RoboDojo
-cd third_party/RoboDojo
-git submodule update --init third_party/IsaacLab third_party/curobo XPolicyLab
-cd ../..
-```
+git submodule update --init third_party/RoboDojo third_party/sam3 third_party/graspnet-baseline
+git -C third_party/RoboDojo submodule update --init third_party/IsaacLab third_party/curobo XPolicyLab
 
-### 2. PyTorch 和 Isaac Sim
-
-```bash
+# PyTorch、Isaac Sim
 pip install torch==2.7.0 torchvision==0.22.0 torchaudio==2.7.0 --index-url https://download.pytorch.org/whl/cu128
 pip install "isaacsim[all,extscache]==5.1.0" --extra-index-url https://pypi.nvidia.com
-```
 
-### 3. emerge、robot、Isaac Lab、cuRobo 和 RoboDojo 的锁定版本
-
-```bash
+# emerge 和 RoboDojo
 pip install "setuptools<82.0.0" setuptools_scm
 pip install --no-build-isolation -e ".[robodojo]"
 pip install starlette==0.45.3
-```
+(cd third_party/RoboDojo && bash scripts/init_assets.sh && python utils/update_embodiment_config_path.py)
 
-### 4. 资产
-
-```bash
-cd third_party/RoboDojo
-bash scripts/init_assets.sh
-python utils/update_embodiment_config_path.py
-cd ../..
-```
-
-### 5. 模型服务（SAM3、GraspNet）
-
-装在同一个环境里。GraspNet 的两个 CUDA 算子要按装好的 torch（cu128）现编，需要一套 CUDA 12 的 nvcc；系统自带的 CUDA 13 大版本不同，torch 不让用。nvcc 只在编译时用一次，装在单独的目录里就行：
-
-```bash
-git submodule update --init third_party/sam3 third_party/graspnet-baseline
+# 模型服务（SAM3、GraspNet）：GraspNet 的 CUDA 算子要用 CUDA 12 的 nvcc 编译
 conda create -p ~/cuda12-build -c nvidia --override-channels --no-deps \
     cuda-nvcc=12.4 cuda-cudart-dev=12.4 cuda-cudart=12.4 cuda-cccl=12.4 -y
 NV=$CONDA_PREFIX/lib/python3.11/site-packages/nvidia
 CUDA_HOME=~/cuda12-build \
 CPLUS_INCLUDE_PATH=$NV/cublas/include:$NV/cusparse/include:$NV/cusolver/include:$NV/curand/include:$NV/cufft/include \
 pip install --no-build-isolation -e ".[model-services]"
+
+# 网页（改了 web/frontend 之后重跑这条）
+npm --prefix web/frontend install && npm --prefix web/frontend run build
 ```
 
-权重放进仓库根目录的 `checkpoints/`（不进版本管理），路径写在 `model_services/config.json` 里：`checkpoints/sam3/sam3.pt`（SAM3 官方权重），`checkpoints/graspnet/checkpoint-rs.tar`（graspnet-baseline 的 RealSense 权重，在它 README 给的 Google Drive 上）。每个服务跑在哪张卡上，也在这个文件里改（`gpu`，写 `nvidia-smi -L` 里的 UUID）。
+模型权重放在 `checkpoints/`：`checkpoints/sam3/sam3.pt`（SAM3 官方权重）、`checkpoints/graspnet/checkpoint-rs.tar`（graspnet-baseline 的 RealSense 权重）。
 
 ## 使用
 
 ```bash
-emerge
+emerge web
 ```
 
-权限模式：在 TUI 里按 Shift+Tab，或输入 `/permissions`，在两种模式之间切换。
+浏览器打开 http://127.0.0.1:8090/ ，远程机器先 `ssh -L 8090:127.0.0.1:8090 <机器>`。默认用当前目录下的 `workspace/`，其他选项看 `emerge web --help`。
 
-- `ask`（默认）：主 Agent 给机器人发动作、提交会作用于环境的节点之前，先弹框问你，可选允许这一次、这个对话里这个工具都允许或拒绝。没有 TUI 时（stdin 不是终端，`emerge` 进入 headless 模式）没人可问，这类调用一律拒绝。
-- `full`：都直接执行，不问。
-
-模式跟着对话保存；新对话的默认模式在工作区 `config.json` 的 `agent.permission_mode` 里设置。
-
-模型服务：TUI 打开时在后台启动 `model_services/config.json` 里的每个服务（SAM3、GraspNet，各自一个进程），对话区会提示哪个已就绪、哪个没起来，输出在工作区的 `model_services/<服务>.log`；退出 TUI 时关掉它启动的那些。端口上已经有同名服务在跑（比如另一个终端里起的），就直接用，退出时也不去关它。不开 TUI 时用 `python -m model_services` 起全部服务，Ctrl+C 关掉。
-
-看节点在做什么：在 TUI 里输入 `/view <节点>`，`/view main_agent` 回到主对话。节点视图和主对话一样详细：思考、回复、工具调用和结果；节点收到的消息（任务、连着谁的说明、主 Agent 和连着的节点发来的消息、主 Agent 的回答）和发出的消息（提问、汇报、发给连着的节点的消息）用醒目的颜色标出；不是 agent 的节点，显示它自己的 logging、print 和报错。同样的内容也写在对话文件夹里，一个节点实例一份：`runs/<run>/nodes/<节点>/<实例>/node.log`，节点运行时可以用 `tail -f` 跟着看。
+- 最多同时开 10 个对话，各跑各的仿真。Ctrl+C 退出时会关好每个对话，没跑完的 run 下次打开接着跑。
+- 模型服务跟着 `emerge web` 一起起停；用哪张卡在 `model_services/config.json` 的 `gpu` 里改（写 `nvidia-smi -L` 里的 UUID）。
+- 默认先问你再让机器人动，输入框左下角可以改成 Full access。
+- 点图上的节点看它的对话；节点日志在对话文件夹的 `runs/<run>/nodes/<节点>/<实例>/node.log`。
 
 ## TODO
 

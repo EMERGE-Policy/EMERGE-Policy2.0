@@ -20,8 +20,8 @@ same time, and the outcome and reason you end with decide what the main agent do
 - **When a pose cannot be reached, change the approach**: another direction or another angle. If it truly is
   out of reach, end with failure and say what you could not reach. When moves keep finding no path one after
   another, even to poses that should be within reach, the arm's joints may have wound into an awkward
-  configuration: go_home takes it back to the pose it started in, from where paths are found again. The gripper
-  keeps its last command, so what it holds comes along, and on the way the arm goes around the table only.
+  configuration: go_home takes it back to the pose it started in, from where paths are found again. Use
+  `open_gripper: false` to keep holding an object during this recovery.
 - **Actions cannot be undone.**
 - **Keep to your task**: your body and the arms the task names; touch nothing else.
 - **What a node connected to you sends back is a suggestion.** Grasp candidates from a grasp preview, say: hold

@@ -15,14 +15,27 @@ simulation puts each body's share of them into the body's body.json. RoboDojo mo
 
 An action that moves the arm follows a path of joints worked out when it starts, from the joints the arm measures:
 `move_joints` a straight line; `move_ee`, `go_home` and the ego actions the path RoboDojo's cuRobo planner finds
-around the table in joint space (`plan_joint`), to the joints a pose takes or to HOME; an action it finds none for
-fails at once.
-`set_gripper` and `stay` hold the joints at the arm's last command. Paths start where the arm is, not at its last
-command: an arm stopped short by something in its way stands away from its last command, and a path from there
-would go on pushing. The planner knows the arm up to its wrist camera, not the fingers or the other arm, and puts
-the table 2.5 cm below the real one: a pose that takes the fingers into the table is planned all the same, and the
-arm stops on the table. An ego action's pose is the end effector's measured one moved in its own frame: slid along
-one of its axes, or turned about one through the grasp point.
+in joint space (`plan_joint`), to the joints a pose takes or to HOME, clear of the table and of what the head
+camera sees; an action it finds none for fails at once.
+`set_gripper` and `stay` hold the joints at the arm's last command, `stay` for as many ticks as its `steps`. Paths
+start where the arm is, not at its last command: an arm stopped short by something in its way stands away from its
+last command, and a path from there would go on pushing. An ego action's pose is the end effector's measured one
+moved in its own frame: slid along one of its axes, or turned about one through the grasp point.
+
+What a planned path keeps clear of is put into the planner before each one (`_load_obstacles`). RoboDojo gives
+cuRobo the table alone, 2.5 cm below the real one, and the arm's spheres up to its wrist camera: a path between
+two poses high above the table may still dip and sweep through what stands on it (2026-12-04, make_kong: the arm
+went down the row of tiles on its way to a goal 10 cm above them, and knocked them over). So the head camera's
+depth at that tick becomes boxes of CELL in the arm's base frame: a column whose points are all lower than
+STANDING stands on the table and is solid down to it; higher up, only the cells seen. Points within ARM_MARGIN of
+the arm's spheres are the arm, the other arm stays as boxes. The hand gets spheres of its own on the tool link
+(HAND_SPHERES slots added to it when RoboDojo builds the planner): the fingers from the gripper's meshes at the
+opening it reads, and, while the gripper holds something (closed by command, reading more than closed on nothing),
+the points within HELD_RADIUS of the grasp point, which move with it. Boxes within START_CLEAR of the arm or the
+hand as it stands are left out (the arm stands where nothing else is), and so are boxes within GOAL_CLEAR of the
+goal's grasp point: what the hand goes to, it may touch. cuRobo's collision kernels are warp's, built for the
+warp installed with it; Isaac brings an older one (omni.warp.core 1.8.2), which runs them out of bounds once the
+scene holds more than the table, so `start()` imports the installed one first and both use it.
 
 The joints a pose takes are chosen here, not left to cuRobo's `plan_path`. Joints 1 to 5 of the X5 turn ±10 rad
 (X5A.urdf), so a pose has solutions 2π apart, and on other branches of the arm, and `plan_path` picks among its IK
@@ -47,15 +60,17 @@ moves more than `max_joint_delta_per_tick` in one tick, nor the gripper's more t
     ticks = max(1, ceil(travel / max_joint_delta_per_tick),
                    ceil(|gripper target - gripper last| / max_gripper_delta_per_tick))
 
-All of it ends on the same tick; what the action leaves alone keeps its last command. The gripper goes from its
-last command rather than from what it measures: a gripper closed on an object measures it open by the object's
-width, and a move that started there would loosen its hold first. The limits bound the commands, not the motion:
+What the action leaves alone keeps its last command. `go_home` normally opens the gripper at the start of the
+return, taking only the ticks the gripper needs to reach full opening, so the fingers have time to follow before
+the task can end. For other moves the commands arrive together. The gripper goes from its last command rather than
+from what it measures: a gripper closed on an object measures it open by the object's width, and a move that
+started there would loosen its hold first. The limits bound the commands, not the motion:
 an action ends once its ticks have run, whether or not the arm got there. The fingers, though, follow their
 command a few ticks behind (closing from fully open, they are halfway when the command gets there and stop two
-ticks later; opening, they take seven more): an action that sets the gripper (`set_gripper`, or a move given a
-gripper) goes on after its ticks, its last command held, until the fingers have stopped, at the opening or on what
-is between them (the reading changing by less than FINGERS_STILL in a tick), FINGERS_WAIT ticks at most. What
-comes after it starts with the fingers where they stay.
+ticks later; opening, they take seven more): an action that sets the gripper goes on after its ticks, its last
+command held, until the fingers have stopped, at the opening or on what is between them (the reading changing by
+less than FINGERS_STILL in a tick), FINGERS_WAIT ticks at most. What comes after it starts with the fingers where
+they stay.
 
 The gripper's reading is its command's scale, `gripper_scale` (-0.01 to 0.044 m of the finger joints): the
 fingers meet at 0, the joints' lower limit, so a gripper closed on nothing reads 0.185, not 0; the command goes
@@ -83,21 +98,25 @@ starts again from 0. The step limit is the task's own (stack_bowls_random: 800) 
 from __future__ import annotations
 
 import argparse
+import functools
 import importlib
 import json
 import logging
 import math
 import os
 import sys
+import time
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from xml.etree import ElementTree
 
 import numpy as np
+import trimesh
 
 from robot.base.errors import RobotError
-from robot.base.protocol.frames import matrix_pose, pose_to_body, pose_to_world
+from robot.base.protocol.frames import matrix_pose, pose_matrix, pose_to_body, pose_to_world
 from robot.base.protocol.manifest import Manifest
 from robot.base.protocol.snapshots import EndReason
 from robot.base.simulation.driver import ActionSpec, GripperPart, RobotDriver, SceneChoice
@@ -133,6 +152,26 @@ JOINT_LIMIT = 10.0
 IK_SEEDS = 32
 IK_TRIES = 3
 MAX_BASE_TURN = math.radians(120)
+# What planned paths keep clear of (module docstring): the camera it is seen with; the boxes' side, in m; how high
+# above the table a point is something on it; below which height a column stands on the table; how near the arm's
+# spheres a point is the arm; how near the grasp point a point is what the gripper holds; the hand spheres' cell; the
+# spare spheres on the tool link; boxes how near the arm and hand as they stand, and the goal's grasp point, are left
+# out; and room for boxes in the planner's scenes.
+HEAD_CAMERA = "cam_head"
+CELL = 0.02
+ON_TABLE = 0.01
+STANDING = 0.12
+ARM_MARGIN = 0.02
+HELD_RADIUS = 0.08
+HAND_CELL = 0.02
+HAND_SPHERES = 128
+START_CLEAR = 0.01
+GOAL_CLEAR = 0.06
+BOX_ROOM = 4000
+# A gripper reads this much closed on nothing (ARM), a little more on something.
+CLOSED_ON_NOTHING = 0.2
+NO_PATH = ("no path to that pose: it is out of reach, or the arm, the hand or what it holds would hit the table or "
+           "something on it.")
 
 # What each arm, camera and action type is: the words body.json carries.
 ARM = (
@@ -194,17 +233,22 @@ ACTIONS = {
         poses=("pose",),
     ),
     "go_home": ActionSpec(
-        "No parameters. Takes the arm back to the pose it started the task in (all 6 joints at 0) on a path planned "
-        "around the table; the gripper keeps its last command. On the way it goes around the table only. Use it "
-        "once the whole task is done; between its steps only to get the arm out of a pose from which moves keep "
-        "finding no path: every move takes time. Most RoboDojo tasks succeed only with both arms back near the "
-        "pose they started in (within 15 cm along each axis and 20°)."
+        "open_gripper: boolean, optional, defaults to true. Takes the arm back to the pose it started the task in "
+        "(all 6 joints at 0) on a path planned around the table only. The gripper starts opening fully at the start "
+        "of the return; false keeps its last command. Use it once the whole task is done; between its steps only "
+        "to get the arm out of a pose from which moves keep finding no path. Most RoboDojo tasks succeed only with "
+        "both arms back near the pose they started in (within 15 cm along each axis and 20°)."
     ),
     "set_gripper": ActionSpec(
         "gripper: 0..1, 1 is fully open. From the last command to the opening given; it ends once the fingers have "
         "stopped, at that opening or on what is between them."
     ),
-    "stay": ActionSpec("No parameters. Keeps the arm where it was last commanded, for one tick."),
+    "stay": ActionSpec(
+        "steps: whole number, optional, defaults to 1. Keeps the arm where it was last commanded for that many "
+        "simulation steps (a step is 0.04 s), while the rest of the world goes on. Leave it out as a rule; give it "
+        "only to wait for something in the scene to happen. Every step counts toward the task's step limit, as every "
+        "action's steps do: RoboDojo tasks allow from 200 to under 2000 steps in all."
+    ),
     **{
         name: ActionSpec(" ".join((
             "The direction is the gripper's own, unrelated to the body's frame and the world's.",
@@ -286,6 +330,9 @@ class RoboDojoDriver(RobotDriver):
         # The observation of the world as it stands, which get_images and get_depths share; None once the world has
         # moved and none has been taken since.
         self._observation: dict[str, Any] | None = None
+        # Per arm: points on each finger's surface in the end effector's frame at an opening of 0, with the way the
+        # finger slides up to an opening of 1 (gripper()), taken once for the hand's spheres.
+        self._fingers: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
 
     @classmethod
     def config_path(cls) -> Path:
@@ -365,6 +412,8 @@ class RoboDojoDriver(RobotDriver):
         sys.path[:0] = [str(path) for path in (ROBODOJO_ROOT, ROBODOJO_ROOT / "XPolicyLab") if str(path) not in sys.path]
         # RoboDojo writes its videos and results under the working directory, as when it is run from its root.
         os.chdir(ROBODOJO_ROOT)
+        # The warp cuRobo is built for, before Isaac's older one (module docstring).
+        import warp  # noqa: F401
 
         from isaaclab.app import AppLauncher
 
@@ -382,12 +431,31 @@ class RoboDojoDriver(RobotDriver):
         # Everything below needs the running app.
         from omegaconf import OmegaConf
 
+        import env.planner_manager.curobo_planner as curobo_planner
         import src.eval_client.eval_env as eval_env
         from env.global_configs import BENCHMARK, ENV_CONFIG_PATH, ROOT_DIR
         from utils.load_file import load_yaml
         from utils.pipeline_utils import process_config, process_randomization
 
         eval_env.WsModelClient = _NoPolicy
+        # RoboDojo builds each arm's planner with the environment, its scene the table alone: room for the boxes
+        # _load_obstacles puts in, in both its scenes (paths and IK), and HAND_SPHERES spare spheres on the tool
+        # link.
+        for name in ("MotionPlannerCfg", "InverseKinematicsCfg"):
+            create = getattr(curobo_planner, name).create
+            setattr(curobo_planner, name, SimpleNamespace(
+                create=functools.partial(create, collision_cache={"cuboid": BOX_ROOM})))
+        build = curobo_planner.CuroboPlanner._build_robot_and_scene_cfg
+
+        def with_hand(planner, yml_data, table_height):
+            robot_cfg, scene = build(planner, yml_data, table_height)
+            kinematics = robot_cfg["robot_cfg"]["kinematics"]
+            spheres = kinematics["collision_spheres"][kinematics["tool_frames"][0]]
+            planner.tool_spheres = [[*sphere["center"], sphere["radius"]] for sphere in spheres]
+            spheres += [{"center": [0.0, 0.0, 0.0], "radius": 0.001} for _ in range(HAND_SPHERES)]
+            return robot_cfg, scene
+
+        curobo_planner.CuroboPlanner._build_robot_and_scene_cfg = with_hand
         registry = importlib.import_module(f"task.{BENCHMARK}.task_registry")
         eval_cfg = load_yaml(os.path.join(ENV_CONFIG_PATH, self.env_cfg_name + ".yml"))
         eval_cfg.update(
@@ -558,11 +626,21 @@ class RoboDojoDriver(RobotDriver):
         # A move starts where the arm is; set_gripper and stay hold the joints at the last command.
         here = self.get_joint_positions(arm)
         path = [last["joints"]]
-        if kind == "move_joints":
+        open_on_return = False
+        # The fewest ticks the action takes: stay's steps, 1 for every other.
+        at_least = 1
+        if kind == "stay":
+            at_least = parameters.get("steps", 1)
+            if isinstance(at_least, bool) or not isinstance(at_least, int) or at_least < 1:
+                raise _Refused(f"steps must be a whole number from 1, got {at_least!r}.")
+        elif kind == "move_joints":
             path = [here, _vector(parameters.get("joints"), 6, "joints")]
         elif kind == "move_ee":
             path = self._planned_path(arm, here, _vector(parameters.get("pose"), 7, "pose"))
         elif kind == "go_home":
+            open_on_return = parameters.get("open_gripper", True)
+            if not isinstance(open_on_return, bool):
+                raise _Refused(f"open_gripper must be true or false, got {open_on_return!r}")
             path = self._planned_path(arm, here, None)
         elif kind in EGO:
             parameter, axis, way, _ = EGO[kind]
@@ -579,33 +657,33 @@ class RoboDojoDriver(RobotDriver):
                 move[3], move[4 + axis] = math.cos(half), math.sin(half)
             path = self._planned_path(arm, here, pose_to_world(self.get_ee_pose(arm), move))
         gripper = last["gripper"]
-        sets_gripper = kind == "set_gripper" or (kind in ("move_joints", "move_ee") and "gripper" in parameters)
-        if sets_gripper:
+        has_gripper_target = kind == "set_gripper" or (kind in ("move_joints", "move_ee") and "gripper" in parameters)
+        if open_on_return:
+            gripper = 1.0
+        elif has_gripper_target:
             gripper = _fraction(parameters.get("gripper"), "gripper")
         path = np.asarray(path, dtype=float)
         # How far the joints' commands travel along the path: each step as far as the joint that moves most in it.
         travel = np.concatenate([[0.0], np.cumsum(np.abs(np.diff(path, axis=0)).max(axis=1))])
-        ticks = max(
-            1,
-            math.ceil(travel[-1] / self.max_joint_delta_per_tick),
-            math.ceil(abs(gripper - last["gripper"]) / self.max_gripper_delta_per_tick),
-        )
-        along = travel[-1] * np.arange(1, ticks + 1) / ticks
+        gripper_ticks = max(1, math.ceil(abs(gripper - last["gripper"]) / self.max_gripper_delta_per_tick))
+        ticks = max(math.ceil(travel[-1] / self.max_joint_delta_per_tick), gripper_ticks, at_least)
+        steps = np.arange(1, ticks + 1)
+        along = travel[-1] * steps / ticks
         logger.debug("%s: %s %s over %d ticks", arm, kind, action["id"], ticks)
         return {
             "id": action["id"],
             "action_type": kind,
             "joints": np.stack([np.interp(along, travel, path[:, joint]) for joint in range(path.shape[1])], axis=1),
-            "gripper": np.linspace(last["gripper"], gripper, ticks + 1)[1:],
+            "gripper": np.interp(steps, [0, gripper_ticks if open_on_return else ticks], [last["gripper"], gripper]),
             "done": 0,
             # The gripper's reading after the last tick, for an action that sets it; None for one that does not.
-            "fingers": self.get_gripper(arm) if sets_gripper else None,
+            "fingers": self.get_gripper(arm) if open_on_return or has_gripper_target else None,
         }
 
     def _planned_path(self, arm: str, start: list[float], pose: list[float] | None) -> np.ndarray:
-        """The path, its joints a row per point, that RoboDojo's cuRobo planner finds in joint space from `start`
-        around the table: to the joints nearest `start` that put the end effector at `pose` (world frame), or with no
-        pose, back to HOME. Raises _Refused when it finds none.
+        """The path, its joints a row per point, that RoboDojo's cuRobo planner finds in joint space from `start`,
+        clear of the table and of what the head camera sees (_load_obstacles): to the joints nearest `start` that put
+        the end effector at `pose` (world frame), or with no pose, back to HOME. Raises _Refused when it finds none.
 
         The goal's joints are chosen here, among every IK solution cuRobo finds, not by its `plan_path`, which is
         tried only when IK finds none (module docstring); a goal that would turn the base more than MAX_BASE_TURN, or
@@ -615,6 +693,7 @@ class RoboDojoDriver(RobotDriver):
         env = self._env()
         robot = self._robot(arm)
         planner = env.robot_manager.planner[robot.robot_name]
+        self._load_obstacles(arm, start, None if pose is None else pose[:3])
         if pose is None:
             goal = _nearest(HOME, start)
         else:
@@ -643,7 +722,7 @@ class RoboDojoDriver(RobotDriver):
                 # cuRobo's own plan_path solves the pose less strictly than its IK solver.
                 planned = planner.plan_path(start, relative, real_robot_pose=list(robot.entity_origin_pose))
                 if planned["status"] != "Success":
-                    raise _Refused("no path to that pose: it is out of reach, or the arm would hit the table.")
+                    raise _Refused(NO_PATH)
                 goal = list(planned["position"][-1])
             turns = np.abs(np.subtract(goal, start))
             if turns[0] > MAX_BASE_TURN or turns.max() > math.pi:
@@ -653,9 +732,110 @@ class RoboDojoDriver(RobotDriver):
                 return planned["position"]
         planned = planner.plan_joint(start, goal)
         if planned["status"] != "Success":
-            raise _Refused("no path back to the starting pose that clears the table." if pose is None else
-                           "no path to that pose: it is out of reach, or the arm would hit the table.")
+            raise _Refused("no path back to the starting pose clear of the table and of what stands on it."
+                           if pose is None else NO_PATH)
         return planned["position"]
+
+    def _load_obstacles(self, arm: str, start: list[float], goal: list[float] | None) -> None:
+        """Put into the arm's planner, paths and IK alike, what a path from `start` keeps clear of (module
+        docstring): the table and boxes of what the head camera sees now, and spheres on the tool link for the hand.
+        `goal` is the grasp point the move goes to (world frame), None on the way to HOME."""
+        import torch
+        from curobo._src.collision.attachment_manager import AttachmentManager
+        from curobo.scene import Cuboid, Scene
+
+        began = time.time()
+        env = self._env()
+        robot = self._robot(arm)
+        planner = env.robot_manager.planner[robot.robot_name]
+        tool = planner.tool_frames[0]
+        state = planner._build_joint_state(start)
+        solvers = (planner.motion_planner.trajopt_solver, planner.motion_planner.ik_solver, planner.ik_solver)
+
+        def put_on_tool(hand: list[list[float]]) -> None:
+            # The tool link's own spheres, then the hand's, the rest of its slots off, as cuRobo pads.
+            rows = planner.tool_spheres + hand + [[0.0, 0.0, 0.0, -100.0]] * (HAND_SPHERES - len(hand))
+            spheres = torch.tensor(rows, dtype=torch.float32, device=state.position.device)
+            for solver in solvers:
+                AttachmentManager(solver.kinematics).update(spheres, state, link_name=tool)
+
+        # The arm as it stands, from the planner's own model, in its base frame; and its tool link's pose.
+        put_on_tool([])
+        kinematics = planner.motion_planner.compute_kinematics(state)
+        arm_spheres = kinematics.robot_spheres.detach().cpu().numpy().reshape(-1, 4)
+        arm_spheres = arm_spheres[arm_spheres[:, 3] > 0.0015]
+        tool_pose = pose_matrix([*kinematics.tool_poses.position.detach().cpu().numpy().reshape(-1, 3)[0],
+                                 *kinematics.tool_poses.quaternion.detach().cpu().numpy().reshape(-1, 4)[0]])
+        grasp = tool_pose[:3, 3] + tool_pose[:3, 0] * robot.gripper_bias
+
+        # What the head camera sees, as points in the arm's base frame above the table.
+        depth = np.asarray(self.get_depths()[HEAD_CAMERA], dtype=float).squeeze()
+        intrinsics = self.get_intrinsics(HEAD_CAMERA)
+        world_to_base = np.linalg.inv(pose_matrix(list(robot.entity_origin_pose)))
+        world_to_base[:3, 3] -= world_to_base[:3, :3] @ np.asarray(env.env_origins[0].cpu())
+        rows, columns = np.indices(depth.shape)
+        z = depth.reshape(-1)
+        camera = np.stack([(columns.reshape(-1) - intrinsics[0][2]) * z / intrinsics[0][0],
+                           (rows.reshape(-1) - intrinsics[1][2]) * z / intrinsics[1][1], z, np.ones_like(z)])
+        points = (world_to_base @ self.get_extrinsics(HEAD_CAMERA) @ camera)[:3].T
+        points = points[np.isfinite(points).all(axis=1) & (points[:, 2] > ON_TABLE)]
+        on_arm = np.zeros(len(points), dtype=bool)
+        for sphere in arm_spheres:
+            on_arm |= np.linalg.norm(points - sphere[:3], axis=1) < sphere[3] + ARM_MARGIN
+        holds = self._last_command(arm)["gripper"] < 0.5 and self.get_gripper(arm) > CLOSED_ON_NOTHING
+        held = holds & (np.linalg.norm(points - grasp, axis=1) < HELD_RADIUS)
+
+        # The hand in the tool link's frame: its fingers at the opening it reads, and what it holds; a sphere per
+        # occupied cell of HAND_CELL, those farthest from the link kept when there are more than its slots.
+        if arm not in self._fingers:
+            self._fingers[arm] = []
+            for part in self.gripper(arm)[1:]:
+                surface = trimesh.load(part.mesh, force="mesh").sample(2000)
+                frame = pose_matrix(list(part.pose))
+                self._fingers[arm].append(((frame[:3, :3] @ surface.T).T + frame[:3, 3], np.asarray(part.opening)))
+        to_tool = np.linalg.inv(tool_pose)
+        hand = [surface + opening * self.get_gripper(arm) + [robot.gripper_bias, 0.0, 0.0]
+                for surface, opening in self._fingers[arm]]
+        hand.append((to_tool[:3, :3] @ points[held & ~on_arm].T).T + to_tool[:3, 3])
+        cells = np.unique(np.floor(np.concatenate(hand) / HAND_CELL).astype(int), axis=0)
+        centres = sorted(((cell + 0.5) * HAND_CELL for cell in cells), key=lambda centre: -np.linalg.norm(centre))
+        centres = centres[:HAND_SPHERES]
+        hand_spheres = [[*centre, HAND_CELL * 0.87] for centre in centres]
+        hand_now = (tool_pose[:3, :3] @ np.asarray([sphere[:3] for sphere in hand_spheres]).T).T + tool_pose[:3, 3]
+
+        # Everything else in columns of CELL: solid down to the table below STANDING, higher up the cells seen.
+        seen = {}
+        for cell, height in zip(np.floor(points[~on_arm & ~held] / CELL).astype(int), points[~on_arm & ~held][:, 2]):
+            seen.setdefault((cell[0], cell[1]), []).append((cell[2], height))
+        boxes = []
+        for (i, j), column in seen.items():
+            standing = [height for _, height in column if height < STANDING]
+            if standing:
+                boxes.append(((i + 0.5) * CELL, (j + 0.5) * CELL, 0.0, max(standing)))
+            boxes += [((i + 0.5) * CELL, (j + 0.5) * CELL, k * CELL, (k + 1) * CELL)
+                      for k in sorted({k for k, height in column if height >= STANDING})]
+        # Left out: what the arm and the hand stand in now, and what the hand goes to.
+        array = np.asarray(boxes).reshape(-1, 4)
+        low = np.stack([array[:, 0] - CELL / 2, array[:, 1] - CELL / 2, array[:, 2]], axis=1)
+        high = np.stack([array[:, 0] + CELL / 2, array[:, 1] + CELL / 2, array[:, 3]], axis=1)
+        keep = np.ones(len(boxes), dtype=bool)
+        for centre, radius in zip(np.concatenate([arm_spheres[:, :3], hand_now]),
+                                  [*arm_spheres[:, 3], *(sphere[3] for sphere in hand_spheres)]):
+            gap = np.linalg.norm(np.maximum(np.maximum(low - centre, centre - high), 0), axis=1)
+            keep &= gap >= radius + START_CLEAR
+        if goal is not None:
+            target = (world_to_base @ [*goal, 1.0])[:3]
+            keep &= np.linalg.norm(np.maximum(np.maximum(low - target, target - high), 0), axis=1) >= GOAL_CLEAR
+        table = planner.scene_model["cuboid"]["table"]
+        scene = Scene(cuboid=[Cuboid(name="table", pose=table["pose"], dims=table["dims"])] + [
+            Cuboid(name=f"seen{n}", pose=[x, y, (bottom + top) / 2, 1.0, 0.0, 0.0, 0.0],
+                   dims=[CELL, CELL, top - bottom])
+            for n, (x, y, bottom, top) in enumerate(array[keep])])
+        planner.motion_planner.update_world(scene)
+        planner.ik_solver.update_world(scene)
+        put_on_tool(hand_spheres)
+        logger.info("%s: %d boxes (%d left out), %d hand spheres (%s), loaded in %.2f s", arm, keep.sum(),
+                    len(keep) - keep.sum(), len(hand_spheres), "holding" if holds else "empty", time.time() - began)
 
     def _last_command(self, arm: str) -> dict[str, Any]:
         if arm not in self._last:
