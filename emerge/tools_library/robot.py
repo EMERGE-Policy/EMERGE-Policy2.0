@@ -2,9 +2,8 @@
 
 Every tool names the body it is about and is one call of that body's `RobotClient`, made afresh each time; the
 client reads and writes the body's files. The paths handed out, each camera's image and depth file, are relative
-to the conversation's folder like any library tool's: an image for the tools that take one. The one path a tool
-here takes is the image `locate_pixels` locates pixels on, which ties them to the depth and camera matrices of
-that same snapshot; it marks them on that image with `image_process`, so the agent sees where they are. An agent
+to the conversation's folder like any library tool's. The image passed to `locate_pixels` or `grasp_preview` ties
+their overlays to the depth and camera matrices taken with that image. Both draw with `image_process`. An agent
 never deals in ticks: an action says what to do, the simulation works out for how long, and the snapshots come
 without their tick.
 
@@ -17,19 +16,23 @@ the user first.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import Field
+from pydantic import Field, FiniteFloat
 from robot import RobotClient, body_names
 
 from emerge.agent.state import TurnContext
 from emerge.agent.tool import Tool, ToolResult, tool
+from emerge.exceptions import ToolError
 from emerge.tools_library import LibraryDeps
 from emerge.tools_library.files import relative_path, resolve_path
 from emerge.tools_library.images import Annotation, Panel, image_process
 
 # Half the side, in pixels of the camera image, of the square locate_pixels marks a pixel with.
 MARK = 8
+# Depth-order colours for the schematic and its centre.
+_DEPTH_COLORS = {"visible": "cyan", "occluded": "orange", "unknown": "#a0a0a0"}
 
 
 @tool
@@ -123,6 +126,55 @@ def locate_pixels(
 
 
 @tool
+def grasp_preview(
+    ctx: TurnContext[LibraryDeps],
+    body: str,
+    image: str,
+    pose: Annotated[list[FiniteFloat], Field(min_length=7, max_length=7)],
+    jaw_width: Annotated[FiniteFloat, Field(gt=0)] = 0.08,
+    finger_length: Annotated[FiniteFloat, Field(gt=0)] = 0.06,
+    tolerance: Annotated[FiniteFloat, Field(ge=0)] = 0.01,
+) -> ToolResult:
+    """See a proposed grasp before moving: a schematic parallel-jaw gripper on the chosen camera image,
+    drawn at the target end-effector pose with the camera's intrinsics and extrinsics from that same snapshot.
+
+    Cyan is in front of measured depth or within tolerance, orange is behind it, and gray means unknown depth.
+    The coloured centre mark is where the grasp point projects. The result gives the centre pixel, optical
+    depth, measured depth and their difference in metres (positive is behind), and the drawn segments in
+    source-image pixels. A centre outside the camera view has no pixel. Use this read-only tool to check the
+    projected pose and depth ordering. It neither holds an arm nor sends an action.
+
+    Args:
+        body: The body, as list_bodies names it.
+        image: An RGB image path as read_observation gave it, from a camera that measures depth.
+        pose: Target grasp centre [x, y, z, qw, qx, qy, qz] in the body's frame, metres, w-first quaternion.
+        jaw_width: Schematic separation between fingers, metres, positive; choose it for the intended grasp.
+        finger_length: Schematic distance from palm to grasp centre, metres, positive.
+        tolerance: Non-negative optical depth comparison tolerance, metres.
+    """
+    preview = _robot_client(ctx, body).grasp_preview(
+        resolve_path(ctx.deps.session_dir, image), pose, jaw_width, finger_length, tolerance,
+    )
+    marks = [
+        Annotation(kind="line", points=segment["points"], color=_DEPTH_COLORS[segment["visibility"]])
+        for segment in preview["segments"]
+    ]
+    center = preview["center"]
+    if center["pixel"] is not None:
+        marks.append(Annotation(kind="point", points=[center["pixel"]], text="grasp centre",
+                                color=_DEPTH_COLORS[center["visibility"]]))
+    output_folder = Path("images") / ctx.deps.node_id
+    root = ctx.deps.session_dir.resolve()
+    if output_folder.parent != Path("images") or resolve_path(root, output_folder.as_posix()) != root / output_folder:
+        raise ToolError("the grasp preview output folder must be images/ for the calling node")
+    rendered = image_process.fn(ctx, [Panel(image=image, annotations=marks,
+                                           label=f"{preview['camera']} | grasp preview | {center['visibility']}")])
+    preview["preview_image"] = rendered.images[0]
+    preview["legend"] = _DEPTH_COLORS
+    return ToolResult(content=json.dumps(preview, ensure_ascii=False, allow_nan=False), images=rendered.images)
+
+
+@tool
 def read_action(ctx: TurnContext[LibraryDeps], body: str, arm: str) -> dict[str, Any] | str:
     """An arm's current action, or the last one it did: its id, type and parameters, its status (pending,
     running, completed or failed) and, once it has ended, its result.
@@ -197,7 +249,7 @@ def send_action(ctx: TurnContext[LibraryDeps], body: str, actions: dict[str, dic
 
 
 TOOLS: list[Tool] = [
-    list_bodies, read_state, read_observation, locate_pixels, read_action, hold, release, send_action,
+    list_bodies, read_state, read_observation, locate_pixels, grasp_preview, read_action, hold, release, send_action,
 ]
 
 

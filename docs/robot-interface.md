@@ -1,5 +1,7 @@
 # 机器人底层接口（设计草案）
 
+2026-12-03：新增只读抓取预览 `grasp_preview`，复用快照图像、深度与相机内外参，投影示意夹爪并展示深度关系，不改变驱动或动作接口（第 5 节）。
+
 2026-11-25：只改 2.1 的目录树，机器人文件不变：工作区多了全局 memory `memory/MEMORY.md`，对话文件夹里的 `memory/` 换成 `global_memory/`（全局 memory 的图的副本）和 `task_memory/`（主 Agent 的单任务 memory）。
 
 2026-11-24 补充：去掉 `robot/base/config.py` 和 `Config`。config.json 只由 `python -m robot` 读：构造驱动、记录启动之前先校验全部键（报错带上文件路径），`log_level`、`driver` 只在启动时用，其余四项作为关键字参数交给 `run_simulation(driver, session_dir, *, poll_interval=0.01, jpeg_quality=95, save_scene=True, record=False)`，取代原来的 `config` 参数；直接调用时只传要改的几项（2.10、4.8）。去掉 `capture.JPEG_QUALITY`，`cut` 的 `jpeg_quality` 改为必填，四项的默认值只写在 `run_simulation` 的签名里。config.json 的格式不变。同日早些时候：驱动注册表 `frontend/registry.py` 只登记驱动：两层的 `ENVIRONMENTS` 改为私有的 `_DRIVERS`，直接是「环境名 → `模块:类`」，比如 `"robodojo": "robot.robodojo.driver:RoboDojoDriver"`；对外只剩 `environment_names()` 和 `load_driver_class(name)`，用法不变，驱动照旧用到时才导入。去掉没有调用方的 `load_client_class()`，`robot`、`robot.base`、`robot.base.frontend` 不再导出它；环境的客户端（比如 `RoboDojoClient`）由用它的代码直接导入（第 7 节）。同日早些时候：`SimulationProcess` 改为 `SimulationProcess(session_dir, launch)`：前端把手上已有的 `Launch` 交给它，它不再读 `launch.json`，子进程 `python -m robot --session` 照旧自己读。子进程对象收为私有，前端只用 `status`、`tick` 和 `stop()`；`status` 交出 `SimulationStatus`，一次查询同时有阶段 `phase`（`starting` / `running` / `exited`）和退出码 `exit_code`（退出后才有），只看 status.json 的修改时间、不打开它；拍号仍由 `tick` 按需读；`stop()` 遇到已经退出的进程直接交出退出码。`robot` 新导出 `SimulationStatus`、`SimulationPhase`。TUI 的启动改为收到配置先 `record_launch` 再直接用这份配置，没收到才 `read_launch` 读一次（4.9）。同日早些时候：读取启动记录的接口改为 `read_launch()`（2.7）。CLI 入口的配置读取和日志设置内联到 `main()`，新建与恢复各自取得 `Launch` 后共用一次驱动加载。新建时先读配置、构造驱动，成功后才写 `launch.json` 并删旧场景；构造失败保留原记录和场景。构造时的 `TypeError` 直接保留 traceback（4.8）。
@@ -729,6 +731,11 @@ class RobotClient:
         没测到深度时是 None；depth_around 是周围 EDGE_RADIUS（3）个像素内最近和最远的深度，两者差几厘米说明像素在边缘上。
         image 不是这个本体快照里的相机图、相机不测深度、像素在图外，抛 RobotError。"""
 
+    def grasp_preview(self, image: Path | str, pose: Sequence[float], jaw_width: float,
+                      finger_length: float, tolerance: float = 0.01) -> dict:
+        """以同一拍的 RGB-D 相机参数投影目标抓取中心位姿，输出夹爪线段、中心像素和深度关系。
+        位姿为本体系的 [x, y, z, qw, qx, qy, qz]，夹爪尺寸和深度容差单位为米。只读，不发动作。"""
+
 
 class RobotError(Exception): ...     # 机器人这一层所有错误的基类，比如臂名不存在、仿真还没启动、没给 run 和 node 就去动臂
 class ArmHeld(RobotError): ...       # 这条臂已被本 run 别的节点占着
@@ -738,7 +745,9 @@ class BodyViolation(RobotError): ... # 不是这个本体的臂，或它不能�
 
 节点能做的就是上面这些：读本体、占臂、放臂、发动作、读本体状态和观测。场景的保存和恢复由底层自己做，重置由 TUI 做（2.7），节点都碰不到。
 
-emerge 里的 agent（主 agent 和 agent 节点都一样）不直接写这些调用，而是用共享工具库 `emerge/tools_library/robot.py` 的 8 个工具：`list_bodies`、`read_state`、`read_observation`、`locate_pixels`、`read_action`、`hold`、`release`、`send_action`。agent 不和拍号打交道：工具参数里没有 step、tick、ticks，`read_state`、`read_observation` 只读最新一份，交出去时去掉 `tick`。每个工具调用都新建一个 `RobotClient`：读的工具只给 `session_dir` 和本体，`read_observation` 把每个相机的图像和深度路径换成相对对话文件夹的路径写进 JSON，同时把图片（只有 RGB）交给模型；`locate_pixels(body, image, pixels)` 收的是 `read_observation` 给的图像路径，把算出的点交给模型，同时用 `image_process` 在那张图上给每个像素画一个带编号的方框，把画好的图也交给模型，让它核对点得对不对；`hold`、`release`、`send_action` 以调用者 deps 里的 `run_id`、`node_id` 作为 run 和 node。主 agent 的 node 是 `emerge/graph/node.py` 的 `MAIN_AGENT_ID = "main_agent"`，图校验不许节点用这个 id。`send_action` 标了 `needs_approval`：在会先问用户的 agent 里（比如 TUI 的 `ask` 模式），要等用户批准才发。
+emerge 里的 agent（主 agent 和 agent 节点都一样）不直接写这些调用，而是用共享工具库 `emerge/tools_library/robot.py` 的 9 个工具：`list_bodies`、`read_state`、`read_observation`、`locate_pixels`、`grasp_preview`、`read_action`、`hold`、`release`、`send_action`。agent 不和拍号打交道：工具参数里没有 step、tick、ticks，`read_state`、`read_observation` 只读最新一份，交出去时去掉 `tick`。每个工具调用都新建一个 `RobotClient`：读的工具只给 `session_dir` 和本体，`read_observation` 把每个相机的图像和深度路径换成相对对话文件夹的路径写进 JSON，同时把图片（只有 RGB）交给模型；`locate_pixels(body, image, pixels)` 收的是 `read_observation` 给的图像路径，把算出的点交给模型，同时用 `image_process` 在那张图上给每个像素画一个带编号的方框，把画好的图也交给模型，让它核对点得对不对；`hold`、`release`、`send_action` 以调用者 deps 里的 `run_id`、`node_id` 作为 run 和 node。主 agent 的 node 是 `emerge/graph/node.py` 的 `MAIN_AGENT_ID = "main_agent"`，图校验不许节点用这个 id。`send_action` 标了 `needs_approval`：在会先问用户的 agent 里（比如 TUI 的 `ask` 模式），要等用户批准才发。
+
+`grasp_preview(body, image, pose, jaw_width, finger_length, tolerance)` 使用同一张快照的内参、外参和光学深度，将目标夹爪线框叠加到 RGB 图像，通过 `image_process` 输出节点的 PNG、中心投影和深度关系。青色表示在观测深度容差内或更靠近相机，橙色表示在观测表面之后，灰色表示无有效深度。中心超出视野时返回 `out_of_view` 和空像素。调用示例、字段和测试见 [Grasp preview](grasp-preview.md)。
 
 节点里大概这样用：
 
@@ -856,7 +865,8 @@ robot/
       actions.py              action.json：Holder、Action、Arm、ActionFile（read/edit）；动作的生命周期 Status、status_of
       snapshots.py            state.json、observation.json、status.json：State、Observation、Snapshot、Episode、EndReason；publish、publish_all 的写入顺序；next_tick
     client/                   节点这一侧
-      robot_client.py         RobotClient：节点用的接口，读本体、占臂、发动作、读状态和观测、把像素按深度换成点（locate_pixels）；环境的客户端继承它；body_names
+      robot_client.py         RobotClient：读本体、占臂、发动作、读状态和观测、定位像素、预览抓取；环境的客户端继承它；body_names
+      grasp_preview.py        夹爪示意几何、相机投影及深度分类
     simulation/               仿真这一侧
       driver.py               RobotDriver：抽象类，每个环境继承它；SceneChoice、ActionSpec
       capture.py              快照：take 在仿真线程从驱动取数据、拷一份（其中的图由 take_images 取，录像每拍也用它）；cut 在写盘线程按 manifest 切成各本体的一份，numpy 转成 list，图像编成 JPEG，深度存成 .npz
