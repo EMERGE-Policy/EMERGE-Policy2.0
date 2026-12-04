@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from emerge.config import WorkspaceConfig
 from emerge.events import Event, EventType
 from emerge.exceptions import NodeError, StopRequested
-from emerge.graph.messages import NodeMessage, Peer, Ref, thaw
+from emerge.graph.messages import NodeMessage, ObservationTick, Peer, Ref, thaw
 from emerge.graph.node import Node
 from emerge.runtime.bus import NODE_EVENT_TYPES, Kind
 from emerge.storage.artifacts import ensure_node_dir, ref_dir
@@ -194,6 +194,7 @@ class RuntimeNodeContext:
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
+        tick: ObservationTick | None = None,
     ) -> NodeMessage:
         refs = tuple(refs)
         for ref in refs:
@@ -212,6 +213,7 @@ class RuntimeNodeContext:
                 "text": text or "",
                 "data": None if data is None else _json_ready(data, "data"),
                 "refs": [ref.model_dump(mode="json") for ref in refs],
+                "tick": tick,
             }
         )
         return NodeMessage.model_validate(result)

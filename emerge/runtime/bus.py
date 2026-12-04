@@ -31,11 +31,13 @@ from enum import StrEnum
 from multiprocessing.connection import Connection
 from typing import TYPE_CHECKING, Any, Protocol
 
+from pydantic import TypeAdapter, ValidationError
+
 from emerge.callbacks import EventEmitter
 from emerge.events import Event, EventType
 from emerge.exceptions import RuntimeControlError
 from emerge.graph.graph import Graph
-from emerge.graph.messages import NodeMessage, Peer, Ref
+from emerge.graph.messages import NodeMessage, ObservationTick, Peer, Ref
 from emerge.graph.node import MAIN_AGENT_ID
 from emerge.runtime.state import LifecycleState, NodeRuntimeState
 from emerge.storage.base import AskRecord, Storage
@@ -44,6 +46,9 @@ if TYPE_CHECKING:
     from emerge.runtime.process import NodeProcess
 
 logger = logging.getLogger(__name__)
+
+# Validate sender-supplied ticks before advancing the run timeline.
+_OBSERVATION_TICK = TypeAdapter(ObservationTick | None)
 
 # Trace-only record of something an instance sent after it stopped being the current one.
 NODE_STALE = "node.stale"
@@ -166,6 +171,7 @@ class LifecycleHandler(Protocol):
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
+        tick: ObservationTick | None = None,
         sender: NodeProcess | None = None,
     ) -> tuple[NodeRuntimeState, NodeMessage, bool]: ...
 
@@ -288,6 +294,7 @@ class MessageBus:
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
+        tick: ObservationTick | None = None,
     ) -> NodeMessage:
         """Stamp a message to one instance, from the main agent (`sender` None) or from a node process, and
         hand it over: its seq among that instance's messages and its place on the timeline.
@@ -295,6 +302,10 @@ class MessageBus:
         An instance that has not started gets it when it starts: until then the message waits in
         Storage, so it survives the session being closed and reopened.
         """
+        try:
+            tick = _OBSERVATION_TICK.validate_python(tick)
+        except ValidationError:
+            raise RuntimeControlError("tick must be a non-negative integer or absent") from None
         async with self._timeline:
             content_time = await self.storage.next_content_time(self.run_id)
             seq = self._seq.get(instance_id, 0) + 1
@@ -307,6 +318,7 @@ class MessageBus:
                 text=text or "",
                 data=data,
                 refs=tuple(refs),
+                tick=tick,
             )
             payload = message.model_dump(mode="json")
             self._emit(EventType.NODE_MESSAGE, node_id, instance_id, acts_on_environment, content_time, payload)
@@ -462,6 +474,7 @@ class MessageBus:
                 text=message["text"],
                 data=message["data"],
                 refs=[Ref.model_validate(ref) for ref in message["refs"]],
+                tick=message["tick"],
                 sender=process,
             )
         except RuntimeControlError as e:

@@ -26,10 +26,10 @@ calls finish.
   whether it has started, what a request to it holds, and for one that has ended, how it ended, in its own
   words (tools/nodes.py sends to them); the node's log shows it as input. Then the
   messages, in the order they were sent: the main agent's headed `[Message from the main agent]`, a connected
-  node's headed `[From <node>]`, each with its data and the images its refs hold. Only once every tool result
-  of the last reply is in: a request's results come first. A stop ends the turn wherever it is, not at the
-  next call: a model call can outlast the stop timeout, after which the process is killed and the node never
-  lets go of its arms.
+  node's headed `[From <node>]`, each with its observation tick when given, data and the images its refs hold.
+  Only once every tool result of the last reply is in: a request's results come first. A stop ends the turn
+  wherever it is, not at the next call: a model call can outlast the stop timeout, after which the process is
+  killed and the node never lets go of its arms.
 """
 
 from __future__ import annotations
@@ -171,6 +171,7 @@ class RobotAgent:
             )
         for message in await self.node.take_messages():
             head = "[Message from the main agent]" if message.sender == MAIN_AGENT_ID else f"[From {message.sender}]"
+            tick = "" if message.tick is None else f"\nObservation tick: {message.tick}"
             data = "" if message.data is None else "\n" + json.dumps(message.data, ensure_ascii=False)
             # The images its refs hold, named as the model reads images: relative to the conversation's folder.
             images = [
@@ -179,4 +180,6 @@ class RobotAgent:
                 for path in sorted(self.node.ref_dir(ref).iterdir())
                 if path.suffix.lower() in IMAGE_SUFFIXES
             ]
-            self.history.append_messages_to_current_turn(Message.user(f"{head}\n{message.text}{data}", images=images))
+            self.history.append_messages_to_current_turn(
+                Message.user(f"{head}{tick}\n{message.text}{data}", images=images)
+            )

@@ -18,7 +18,7 @@ from emerge.graph.patch import (
     apply_graph_patch,
     diff_graphs,
 )
-from emerge.graph.messages import NodeMessage, Peer, Ref
+from emerge.graph.messages import NodeMessage, ObservationTick, Peer, Ref
 from emerge.graph.registry import NodeEntry, NodeLocator, NodeRegistry, get_active_registry, register_node, set_active_registry
 from emerge.graph.serialization import (
     SCHEMA_VERSION,
@@ -68,6 +68,7 @@ __all__ = [
     "NodeModification",
     "NodeRegistry",
     "NodeSpec",
+    "ObservationTick",
     "Outcome",
     "Peer",
     "Ref",

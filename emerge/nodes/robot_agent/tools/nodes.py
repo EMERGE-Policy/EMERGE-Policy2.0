@@ -16,6 +16,7 @@ from robot import RobotClient, body_names
 
 from emerge.agent.state import TurnContext
 from emerge.agent.tool import Tool, tool
+from emerge.graph.messages import ObservationTick
 from emerge.nodes.deps import NodeAgentDeps
 
 # The longest a wait may last, in seconds.
@@ -24,7 +25,11 @@ MAX_WAIT = 300
 
 @tool
 async def send_to_node(
-    ctx: TurnContext[NodeAgentDeps], node: str, request: dict[str, Any] | None = None, text: str = ""
+    ctx: TurnContext[NodeAgentDeps],
+    node: str,
+    request: dict[str, Any] | None = None,
+    text: str = "",
+    tick: ObservationTick | None = None,
 ) -> str:
     """Send a message to a node connected to you, without waiting for its answer: what it sends back comes as a
     message headed [From <node>], between your calls, often within seconds. The note headed [Connected to you] says
@@ -41,8 +46,9 @@ async def send_to_node(
         node: The node to send to, as [Connected to you] names it.
         request: The request, with the fields its entry in [Connected to you] lists; for a node that takes requests.
         text: Words for the node, if it reads them.
+        tick: The observation tick this message refers to, for example when relaying a tagged result. Omit if unknown.
     """
-    await ctx.deps.node.send_message(node, text=text, data=request)
+    await ctx.deps.node.send_message(node, text=text, data=request, tick=tick)
     return f"sent to {node}; what it sends back comes as a message headed [From {node}]"
 
 

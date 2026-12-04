@@ -63,6 +63,9 @@ def thaw(value: Any) -> Any:
 # would let an edit made through one version show up in every other.
 FrozenJson = Annotated[Mapping[str, Any], AfterValidator(freeze), PlainSerializer(thaw)]
 
+# A simulation snapshot's index, supplied by a message's sender when known.
+ObservationTick = Annotated[int, Field(strict=True, ge=0)]
+
 
 class _Frozen(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -99,14 +102,15 @@ class NodeMessage(_Frozen):
     The framework only delivers it, in the order sent; whether the node reads it and what it means
     are up to the node. One sent to a node that has not started waits for it and reaches it first
     thing once it runs. Execution fills `sender`, `seq` (numbered per instance that gets it),
-    `timestamp` and `content_time`; the sender supplies `text`, `data` and `refs`. A node whose type
+    `timestamp` and `content_time`; the sender supplies `text`, `data`, `refs` and `tick`. A node whose type
     takes requests (`Node.Request`) gets every message with one as its `data`.
 
     Content time is the message's place on the run's one graph-wide timeline: a single increasing
     integer the bus stamps as it delivers, so a larger number is always later, across nodes too. The
     same counter stamps the node state records and the events nodes and the main agent send each
     other (`Event.content_time`, None on process events such as model tokens). `timestamp` is the
-    wall-clock moment it was sent and answers a different question.
+    wall-clock moment it was sent. The optional `tick` identifies the source observation and has no
+    effect on delivery order.
 
     `data` holds small JSON structures (a request, counts, flags). Content bodies belong in the
     conversation's folder and are reached through `refs`.
@@ -120,6 +124,7 @@ class NodeMessage(_Frozen):
     text: str = ""
     data: FrozenJson | None = None
     refs: tuple[Ref, ...] = ()
+    tick: ObservationTick | None = None
 
 
 class Peer(_Frozen):

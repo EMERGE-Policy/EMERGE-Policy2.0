@@ -38,7 +38,7 @@ from emerge.config import WorkspaceConfig
 from emerge.exceptions import RuntimeControlError
 from emerge.graph.graph import Graph, NodeSpec, Replacement, StartStatus, start_status
 from emerge.graph.patch import Edit, GraphDiff, GraphPatch, apply_graph_patch, diff_graphs
-from emerge.graph.messages import NodeMessage, Peer, Ref, thaw
+from emerge.graph.messages import NodeMessage, ObservationTick, Peer, Ref, thaw
 from emerge.graph.registry import NodeRegistry, get_active_registry
 from emerge.runtime.bus import MessageBus, peers_message
 from emerge.runtime.policies import StopPolicy
@@ -404,6 +404,7 @@ class Supervisor:
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
+        tick: ObservationTick | None = None,
         sender: NodeProcess | None = None,
     ) -> tuple[NodeRuntimeState, NodeMessage, bool]:
         """Hand a message to the node's current instance: the main agent's, or, with `sender`, one from that
@@ -454,6 +455,7 @@ class Supervisor:
                 text=text,
                 data=data,
                 refs=refs,
+                tick=tick,
             )
             return record, message, queued
 

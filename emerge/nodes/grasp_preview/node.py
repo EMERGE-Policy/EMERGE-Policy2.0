@@ -22,11 +22,12 @@ Answering one takes no model call of its own, two of the model services' (model_
        pregrasp pose; and drawn on the camera's image, as it is: the gripper as a translucent blue ghost where it
        would close (gripper.py), the target outlined.
 
-The answer is one message back to the node that asked: its text gives the poses, and its ref, under `previews` with
-the request's seq as key, holds the image. A request it cannot answer (an image that is not of the arm's wrist camera,
-an arm without a described gripper, a model service down or loading, no target found, no grasp left) gets a message
-saying why all the same, so the asking node never waits for nothing; the image then shows what SAM3 found, if
-anything. Requests are answered one at a time, in order. The node ends once every node connected to it has ended.
+The answer is one message back to the node that asked: its text gives the poses, its tick names the source
+observation when the image was resolved, and its ref under `previews` holds the image with the request's seq as key.
+A request it cannot answer (an image that is not of the arm's wrist camera, an arm without a described gripper,
+a model service down or loading, no target found, no grasp left) gets a message saying why all the same, so the
+asking node never waits for nothing; the image then shows what SAM3 found, if anything. Requests are answered one
+at a time, in order. The node ends once every node connected to it has ended.
 """
 
 from __future__ import annotations
@@ -125,7 +126,7 @@ class GraspPreviewNode(Node):
         answered = 0
         try:
             async for message in ctx.iter_messages():
-                text, image = await _preview(ctx, self.Request.model_validate(message.data), sam3, graspnet)
+                text, image, tick = await _preview(ctx, self.Request.model_validate(message.data), sam3, graspnet)
                 refs = []
                 if image is not None:
                     ref = Ref(
@@ -136,7 +137,7 @@ class GraspPreviewNode(Node):
                     image.save(folder / "preview.png")
                     refs.append(ref)
                 try:
-                    await ctx.send_message(message.sender, text=text, refs=refs)
+                    await ctx.send_message(message.sender, text=text, refs=refs, tick=tick)
                 except NodeError:
                     # The node that asked has ended meanwhile, or was disconnected: nothing is left to take the answer.
                     continue
@@ -149,19 +150,25 @@ class GraspPreviewNode(Node):
 
 async def _preview(
     ctx: NodeContext, request: GraspPreviewNode.Request, sam3: ModelClient, graspnet: ModelClient
-) -> tuple[str, Image.Image | None]:
-    """The answer to one request: its text, and the preview image, if there is anything to show."""
+) -> tuple[str, Image.Image | None, int | None]:
+    """The answer text, an image when there is something to show, and the resolved observation's tick, if any."""
     body, arm, path, target = request.body, request.arm, request.image, request.target
     heading = f"Grasp preview of {path} for {target!r}, arm {arm} of body {body}"
     try:
         robot = RobotClient(ctx.session_dir, body)
         camera = robot.read_camera(ctx.session_dir / path)
     except RobotError as e:
-        return f"{heading} could not be made: {e}", None
+        return f"{heading} could not be made: {e}", None, None
+    tick = snapshot_tick(robot.folder, Path(camera["image"]))
+    assert tick is not None  # `read_camera` only resolves images of this body's snapshots.
     record = robot.read_body()
     grippers = record["grippers"]
     if arm not in grippers:
-        return f"{heading} could not be made: body {body!r} has no arm {arm!r}; its arms are {list(grippers)}.", None
+        return (
+            f"{heading} could not be made: body {body!r} has no arm {arm!r}; its arms are {list(grippers)}.",
+            None,
+            tick,
+        )
     # Which camera is on the arm's wrist, body.json says only in words: in the camera's description.
     wrist = [name for name, words in record["cameras"].items() if f"on the wrist of {arm}" in words]
     if camera["camera"] not in wrist:
@@ -169,12 +176,13 @@ async def _preview(
             f"{heading} could not be made: grasp previews are made only on images of the arm's wrist camera "
             f"({', '.join(wrist) or 'it has none'}), not of {camera['camera']!r}.",
             None,
+            tick,
         )
     if camera["depth"] is None:
-        return f"{heading} could not be made: its camera {camera['camera']!r} measures no depth.", None
+        return f"{heading} could not be made: its camera {camera['camera']!r} measures no depth.", None, tick
     if not grippers[arm]:
-        return f"{heading} could not be made: the robot does not describe the gripper of arm {arm!r}.", None
-    state = robot.read_state(snapshot_tick(robot.folder, Path(camera["image"])))
+        return f"{heading} could not be made: the robot does not describe the gripper of arm {arm!r}.", None, tick
+    state = robot.read_state(tick)
     rgb = np.asarray(Image.open(camera["image"]).convert("RGB"))
     with np.load(camera["depth"]) as archive:
         depth = archive["depth"]
@@ -200,6 +208,7 @@ async def _preview(
                 f"{heading}: SAM3 found no {target!r} in the image. Name it as it looks, or ask from an image that "
                 "shows it.",
                 None,
+                tick,
             )
         # SAM3's outline can spill over the object's edge onto what lies behind or in front of it, where the depth
         # jumps: cut it there, and keep its largest piece.
@@ -210,7 +219,7 @@ async def _preview(
             (found["masks"][0] & measured & smooth).astype(np.uint8), connectivity=4
         )
         if pieces == 1:
-            return f"{heading}: SAM3 found it, but the depth measured nothing of it inside its edges.", None
+            return f"{heading}: SAM3 found it, but the depth measured nothing of it inside its edges.", None, tick
         mask = labels == 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
         x0, y0, x1, y1 = found["boxes"][0]
         grow_x, grow_y = (x1 - x0) * _AROUND, (y1 - y0) * _AROUND
@@ -218,7 +227,7 @@ async def _preview(
         around[max(0, int(y0 - grow_y)):int(y1 + grow_y) + 1, max(0, int(x0 - grow_x)):int(x1 + grow_x) + 1] = True
         proposals = await graspnet.infer({"points": cloud[around & measured].astype(np.float32)})
     except ServiceError as e:
-        return f"{heading} could not be made: {e}", None
+        return f"{heading} could not be made: {e}", None, tick
     found_text = f"SAM3 found it (score {found['scores'][0]:.{DECIMALS}f}), outlined in magenta"
     poses, scores, widths, counts = _choose(gripper, proposals, cloud, measured, mask, to_body)
     image = _draw(rgb, depth, intrinsics, mask, gripper, poses)
@@ -233,6 +242,7 @@ async def _preview(
             "an image where more of the object shows, or from where the space around it shows better, or name a "
             "narrower part of it.",
             image,
+            tick,
         )
     lines = [
         f"{heading}: {found_text}. Of GraspNet's {on_target} grasps on it, {dropped}; the best {len(poses)} of the "
@@ -252,7 +262,7 @@ async def _preview(
         f"{PREGRASP * 100:.0f} cm straight ahead, where the fingers point. They hold while the object stays where it "
         "is. Scores only rank these grasps against each other."
     )
-    return "\n".join(lines), image
+    return "\n".join(lines), image, tick
 
 
 def _choose(
