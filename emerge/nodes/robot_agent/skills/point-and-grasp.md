@@ -32,6 +32,9 @@ description: What there is to know for grasping an object you can see in a camer
 - **Whether it holds.** The arm's description (list_bodies) says how far apart its fingers open, what its gripper
   reads closed on nothing, and how a reading gives the width between the fingers. A closed gripper reading above
   what it reads on nothing has something between its fingers, as wide as the reading says.
+- **Checking a lift.** Use compare_action with original before/after images from the same camera and the arm name.
+  Check whether the target moved with the fingers. For a possible slip, include intermediate views through release
+  and set check_release to true. If contact is hidden, inspect another view or report an uncertain grasp.
 - **Which camera shows it well.** The wrist camera sees what is between and in front of the fingers, larger than the
   head camera does: thin parts are only a few pixels wide in the head camera.
 - **How far to trust a located point.** A located point lies where the depth says. Where the nearest and farthest

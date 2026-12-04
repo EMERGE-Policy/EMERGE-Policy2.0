@@ -42,6 +42,7 @@ from typing import Any
 
 import numpy as np
 
+from robot.base.client.action_comparison import compare_lift
 from robot.base.errors import ArmBusy, ArmHeld, BodyViolation, RobotError
 from robot.base.protocol.actions import Action, ActionFile, Arm, Holder, new_id
 from robot.base.protocol.fileio import read_json
@@ -134,6 +135,47 @@ class RobotClient:
         if camera is None:
             raise RobotError(f"{image} is not a camera image of body {self.body!r}; give one as read_observation gives it")
         return {"camera": camera, **cameras[camera]}
+
+    def compare_action(
+        self, images: Sequence[Path | str], arm: str | None = None,
+        target_pixels: Sequence[Sequence[float]] | None = None, *, check_release: bool = False,
+    ) -> dict[str, Any]:
+        """Pair archived observations in time order and compare the chosen arm at the two endpoints."""
+        limit = 25 if check_release else 12
+        if not 2 <= len(images) <= limit:
+            raise RobotError(f"give between 2 and {limit} images in acquisition order")
+        ticks: list[int] = []
+        first_camera = None
+        for image in images:
+            path = Path(image).resolve()
+            tick = snapshot_tick(self.folder, path)
+            camera = self.read_camera(path)["camera"]
+            if tick is None or not path.is_file():
+                raise RobotError(f"{image} is not an archived image of body {self.body!r}")
+            if ticks and (tick <= ticks[-1] or camera != first_camera):
+                raise RobotError("use increasing snapshots from the same camera")
+            ticks.append(tick)
+            first_camera = camera
+        result: dict[str, Any] = {"camera": first_camera, "arm": arm, "motion": None}
+        if target_pixels is not None and (
+            arm is None or len(target_pixels) != 2 or any(len(p) != 2 for p in target_pixels)
+        ):
+            raise RobotError("matched target pixels need an arm and two [u, v] pairs")
+        if arm is not None:
+            self._own_arm(arm)
+            points = None
+            if target_pixels is not None:
+                located = [self.locate_pixels(image, [pixel])["points"][0]
+                           for image, pixel in zip((images[0], images[-1]), target_pixels, strict=True)]
+                if all(p["point"] is not None and p["depth"] > 0 for p in located):
+                    points = [p["point"] for p in located]
+            before, after = self.read_state(ticks[0]), self.read_state(ticks[-1])
+            if before is None or after is None or arm not in before["arms"] or arm not in after["arms"]:
+                raise RobotError(f"no archived arm state for {arm!r} at one of the endpoints")
+            result["motion"] = compare_lift(before["arms"][arm], after["arms"][arm], points)
+            if target_pixels is not None and points is None:
+                result["motion"]["lift_evidence"] = "insufficient_target_depth"
+        return result
 
     def locate_pixels(self, image: Path | str, pixels: Sequence[Sequence[float]]) -> dict[str, Any]:
         """Where pixels of a snapshot's camera image lie in the body's frame, by the depth taken with that image.
