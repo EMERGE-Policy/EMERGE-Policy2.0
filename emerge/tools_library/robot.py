@@ -34,6 +34,7 @@ import json
 from typing import Annotated, Any
 
 import numpy as np
+from PIL import Image
 from pydantic import Field
 from robot import RobotClient, body_names
 from robot.base.protocol.actions import UNFINISHED
@@ -50,6 +51,19 @@ MARK = 8
 
 # Seconds between two looks at whether the actions send_action waits for have ended.
 ACTION_POLL = 0.1
+
+
+# Included with the review image so that the reader and offline replay use the same evidence standard.
+RELEASE_REVIEW = (
+    "First establish acquisition from target motion coupled to the fingers. Then follow their relative "
+    "motion until the intended handoff, stable support, or completion of the tool stroke. Report LOST if the "
+    "object was acquired and leaves the fingers while unsupported, falls, tumbles, or stops following them "
+    "before that point. Report HELD only with visible sustained control into the intended handoff or use. "
+    "Finding an object near the goal or a brief lift alone is insufficient. EMPTY requires observing the "
+    "target stay behind throughout the pickup. If occlusion or unsampled time prevents distinguishing a "
+    "drop from a deliberate release, report UNKNOWN. Cite the frames supporting acquisition and separation "
+    "or continued control."
+)
 
 
 @tool
@@ -102,6 +116,44 @@ def read_observation(ctx: TurnContext[LibraryDeps], body: str) -> ToolResult | s
     if observation is None:
         return f"body {body!r} has no snapshot yet"
     return ToolResult(content=json.dumps(observation, ensure_ascii=False), images=_images(observation))
+
+
+@tool
+def compare_action(
+    ctx: TurnContext[LibraryDeps], body: str, images: list[str], arm: str | None = None,
+    target_pixels: list[list[float]] | None = None, check_release: bool = False,
+) -> ToolResult:
+    """Compare camera observations across one action. Returns a chronological image strip and measured motion.
+
+    For a lift, inspect whether the same target left its support with the fingers. An empty lift, a slip after
+    pickup and an intentional release are different outcomes. If contact or motion is obscured, report unknown.
+    A partially open gripper after lifting is only aperture evidence. It cannot identify an object.
+
+    Args:
+        body: Body whose archived snapshots supplied the images.
+        images: Original same-camera images in time order, including the approach and the end of the action.
+        arm: Optional arm for measured xyz displacement in body coordinates (metres) and opening (0 to 1).
+        target_pixels: Optional [before, after] pixel coordinates of the same visible rigid object feature.
+            Requires registered depth in both frames. Use an upright body frame to interpret a vertical lift.
+        check_release: For suspected slips, supply up to 25 ordered views spanning pickup through release.
+            Adds the evidence criteria for distinguishing a premature drop from a planned handoff.
+    """
+    root = ctx.deps.session_dir
+    paths = [resolve_path(root, image) for image in images]
+    result = _robot_client(ctx, body).compare_action(paths, arm, target_pixels, check_release=check_release)
+    panels = []
+    for i, (image, path) in enumerate(zip(images, paths, strict=True)):
+        scale = 1.0
+        if check_release and len(images) > 12:
+            with Image.open(path) as source:
+                scale = min(1.0, 384 / max(source.size))
+        panels.append(Panel(image=image, scale=scale, label=f"{i+1}/{len(images)}"))
+    columns = 5 if check_release and len(images) > 12 else min(len(panels), 3)
+    marked = image_process.fn(ctx, panels, columns=columns)
+    if check_release:
+        result["release_review"] = RELEASE_REVIEW
+    result["comparison_image"] = json.loads(marked.content)["image"]
+    return ToolResult(content=json.dumps(result), images=marked.images)
 
 
 def _located_old_result(arguments: dict[str, Any], text: str) -> str:
@@ -291,7 +343,7 @@ async def send_action(
 
 
 TOOLS: list[Tool] = [
-    list_bodies, read_state, read_observation, locate_pixels, read_camera_geometry, read_action, hold, release,
+    list_bodies, read_state, read_observation, compare_action, locate_pixels, read_camera_geometry, read_action, hold, release,
     send_action,
 ]
 
