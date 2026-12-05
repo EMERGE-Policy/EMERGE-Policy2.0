@@ -168,6 +168,7 @@ def _exchange(role: str, peer: str, what: str, payload: dict[str, Any], at: floa
         "what": what,
         "text": payload.get("text", ""),
         "data": payload.get("data"),
+        "tick": payload.get("tick"),
         "refs": payload.get("refs", []),
         "time": at,
     }
@@ -215,6 +216,8 @@ def entry_body(entry: Entry) -> str:
             return "\n".join([*lines, *(f"image: {path}" for path in entry["images"])])
         case "received" | "sent":
             lines = [entry["text"]] if entry["text"] else []
+            if entry.get("tick") is not None:
+                lines.append(f"tick: {entry['tick']}")
             if entry["data"] is not None:
                 lines.append("data: " + json.dumps(entry["data"], ensure_ascii=False))
             lines += [f"ref: {ref['producer_instance']}/{ref['folder']}/{ref['key']}" for ref in entry["refs"]]

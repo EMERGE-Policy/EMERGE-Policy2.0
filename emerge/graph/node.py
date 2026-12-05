@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from emerge.exceptions import NodeError
 from emerge.graph.edge import ANY_OUTCOME
-from emerge.graph.messages import NAME_PATTERN, NodeMessage, Peer, Ref
+from emerge.graph.messages import NAME_PATTERN, NodeMessage, ObservationTick, Peer, Ref
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -137,12 +137,15 @@ class NodeContext(Protocol):
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
+        tick: ObservationTick | None = None,
     ) -> NodeMessage:
         """Send a message to `to`, a node connected to this one, and return it as stamped.
 
+        `tick` names the source observation when the message is about a known simulation snapshot.
         One sent to a node that has not started waits for it, and reaches it first thing once it runs:
         what a node hands on to the one that carries on after it. Raises NodeError when `to` is not
         connected to this node, has ended, or takes requests (`Node.Request`) and `data` is not one.
+        An invalid `tick` also raises NodeError.
         """
         ...
 
