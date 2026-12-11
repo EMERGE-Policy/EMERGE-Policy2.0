@@ -21,7 +21,7 @@ own, and a node of a body reads and writes only there:
         gripper/<arm>/<mesh>        the meshes of the arm's gripper, as body.json    simulation, at start
                                     places them
         action.json                 per arm: who holds it, its current action        its node and simulation
-        history.jsonl               every action that ended, one per line; debugging simulation
+        history.jsonl               every action that ended, one per line; simulation
         state.json                  the latest state of its arms                     simulation
         observation.json            the latest observation of its cameras            simulation
         obs/<tick>/state.json       the state of that tick, kept                     simulation
@@ -85,7 +85,7 @@ def action_path(folder: Path) -> Path:
 
 
 def history_path(folder: Path) -> Path:
-    """history.jsonl of a body's folder: every action of the body that ended, for whoever debugs; nodes do not read it."""
+    """history.jsonl of a body's folder: every action of the body that ended."""
     return folder / "history.jsonl"
 
 
