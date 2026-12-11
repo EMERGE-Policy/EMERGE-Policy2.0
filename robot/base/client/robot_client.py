@@ -36,7 +36,9 @@ its unfinished actions) does not stand in the way of the next one.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -45,10 +47,20 @@ import numpy as np
 from robot.base.errors import ArmBusy, ArmHeld, BodyViolation, RobotError
 from robot.base.protocol.actions import Action, ActionFile, Arm, Holder, new_id
 from robot.base.protocol.fileio import read_json
-from robot.base.protocol.paths import body_dir, body_path, observation_path, robot_dir, snapshot_tick, state_path
+from robot.base.protocol.paths import body_dir, body_path, history_path, observation_path, robot_dir, snapshot_tick, state_path
 
 # How far around a located pixel, in pixels, the nearest and farthest depth are looked for.
 EDGE_RADIUS = 3
+
+
+@dataclass(frozen=True, slots=True)
+class ActionCompletion:
+    """An ended action and the ticks of its execution's surrounding snapshots."""
+
+    arm: str
+    action: Action
+    before_tick: int
+    after_tick: int
 
 
 def body_names(session_dir: Path | str) -> list[str]:
@@ -99,6 +111,30 @@ class RobotClient:
         is the observation taken with it.
         """
         return read_json(state_path(self.folder, tick))
+
+    def read_action_completions(self, offset: int = 0) -> tuple[int, list[ActionCompletion]]:
+        """Read completed history lines from a byte offset, returning the next offset and paired executions.
+
+        Older entries and endings outside a snapshot publication have no pair. An unfinished line is
+        left for the next read, after the simulation has finished appending it.
+        """
+        try:
+            stream = history_path(self.folder).open("rb")
+        except FileNotFoundError:
+            return offset, []
+        completions = []
+        with stream:
+            stream.seek(offset)
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                offset += len(line)
+                record = json.loads(line)
+                if "before_tick" in record and "after_tick" in record:
+                    completions.append(ActionCompletion(
+                        record["arm"], Action.from_json(record), record["before_tick"], record["after_tick"]
+                    ))
+        return offset, completions
 
     def read_observation(self, tick: int | None = None) -> dict[str, Any] | None:
         """The latest observation, or the one of `tick`: {"tick", "cameras": {camera: {"image", "depth",
@@ -181,7 +217,7 @@ class RobotClient:
     def read_action(self, arm: str) -> dict[str, Any] | None:
         """The arm's current action, or the last one it did, with its status and result; None when it has had none.
 
-        Only the current one: the actions before it are in the body's history.jsonl, for debugging, not for nodes.
+        The current one only. Use `read_action_completions` for ended actions with paired snapshots.
         """
         self._own_arm(arm)
         action = ActionFile.read(self.folder).arm(arm).action
@@ -247,7 +283,7 @@ class RobotClient:
                 self._refuse_if_busy(arm, entry)
                 ids[arm] = new_id()
                 entry.action = Action(id=ids[arm], run=self.run, action_type=action["action_type"],
-                                      parameters=dict(action.get("parameters", {})))
+                                      parameters=dict(action.get("parameters", {})), node=self.node)
         return ids
 
     # -- the rules ---------------------------------------------------------------------
