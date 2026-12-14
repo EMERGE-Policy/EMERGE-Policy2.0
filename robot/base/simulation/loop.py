@@ -30,7 +30,7 @@ simulation stopped by an error or Ctrl+C publishes nothing more.
 
 **History.** action.json keeps each arm's current action only, so a tick reads it in the same time however
 long the conversation runs. Every action that ends, however it ends, is added once to its body's
-history.jsonl, for debugging; nodes do not read it.
+history.jsonl. When the execution published a result, its two snapshot ticks accompany each ending.
 
 **Keeping bodies apart.** Every round the simulation checks each body's action.json again against the
 manifest, in case a file was written without a client: an arm the body does not own is dropped, an action type
@@ -323,6 +323,9 @@ class _Simulation:
             # The last of this execution ended: the snapshots go out before the endings become visible, so a
             # node that sees its action end reads the world as it is now. The writer does both, in that order.
             ended, self.ended = self.ended, {}
+            # Capture the previous publication before _publish_snapshot advances it. An execution can
+            # span many ticks, and arms finishing early share the same pair of published snapshots.
+            before_tick = self.published
 
             def end() -> None:
                 # Each result goes to the body that asked, without the names of the other bodies' arms.
@@ -335,7 +338,7 @@ class _Simulation:
                         for other in self.manifest.arms:
                             if other not in self.manifest.body(body).arms:
                                 result = result.replace(other, "another arm")
-                        self._finish(arm, action, result)
+                        self._finish(arm, action, result, before_tick=before_tick, after_tick=tick)
                         logger.info("tick %d: %s action %s %s: %s", tick, arm, action.id, action.status, result)
 
             self._publish_snapshot(then=end)
@@ -418,7 +421,9 @@ class _Simulation:
             logger.exception("saving the scene at tick %d failed; robot/scene keeps the previous one", self.tick)
             temporary.unlink(missing_ok=True)
 
-    def _finish(self, arm: str, action: Action, result: str) -> None:
+    def _finish(
+        self, arm: str, action: Action, result: str, *, before_tick: int | None = None, after_tick: int | None = None
+    ) -> None:
         """End `arm`'s `action` with `result`, and add it to its body's history.jsonl: every action that ends
         goes through here, once."""
         started = self.started.pop(action.id, None)
@@ -426,5 +431,8 @@ class _Simulation:
         self.seen.pop(arm, None)
         # Only this process adds to history.jsonl, and only adds lines: no lock.
         history = history_path(self.folders[self.manifest.body_of_arm(arm).name])
+        record = {"arm": arm, **action.to_json()}
+        if before_tick is not None:
+            record.update(before_tick=before_tick, after_tick=after_tick)
         with history.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"arm": arm, **action.to_json()}, ensure_ascii=False) + "\n")
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
