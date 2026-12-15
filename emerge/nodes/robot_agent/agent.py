@@ -11,8 +11,8 @@ calls finish.
   included: taken by the tools themselves, so the model reads them as it would its own calls, without spending
   calls on them.
 - Tools: the library's robot tools, `use_skill` over its skills (skills/, agent/skills.py), the library's
-  memory tools over its task memory, and its own (tools/). Every call gets `NodeAgentDeps` (nodes/deps.py):
-  the node's context, and the outcome finish records.
+  memory tools over its task memory, and its own (tools/). Every call gets an Operator (tools/programs.py):
+  the node's context, the outcome finish records and programs delivered through connected authors.
 - Task memory: in the instance's folder, `task_memory/`. It starts empty, as the instance starts over.
 - History: held by the process alone. An instance runs once, and one that replaces it starts over. No limits
   of its own: a node that goes on too long is the main agent's to stop. Compaction keeps its requests short as
@@ -47,12 +47,11 @@ from emerge.agent.skills import SkillStore, make_use_skill_tool
 from emerge.agent.state import TurnContext
 from emerge.agent.tool import Toolset
 from emerge.events import Event, EventType
-from emerge.exceptions import NodeError, StopRequested
+from emerge.exceptions import NodeError, StopRequested, ToolError
 from emerge.graph.node import MAIN_AGENT_ID, NodeContext, Outcome
 from emerge.graph.messages import Peer
 from emerge.models.types import Message
-from emerge.nodes.deps import NodeAgentDeps
-from emerge.nodes.robot_agent.tools import finish, main_agent, nodes
+from emerge.nodes.robot_agent.tools import finish, main_agent, nodes, programs
 from emerge.tools_library import robot as library_robot
 from emerge.tools_library.files import IMAGE_SUFFIXES
 from emerge.tools_library.memory import make_task_memory_tools
@@ -69,7 +68,7 @@ class RobotAgent:
 
     def __init__(self, node: NodeContext) -> None:
         self.node = node
-        self.deps = NodeAgentDeps(node)
+        self.deps = programs.Operator(node)
         self.history = History()
         # The connected nodes the last [Connected to you] note listed.
         self._peers: tuple[Peer, ...] = ()
@@ -82,6 +81,8 @@ class RobotAgent:
                 *([use_skill] if use_skill is not None else []),
                 *make_task_memory_tools(task_memory),
                 *nodes.TOOLS,
+                programs.run_program,
+                programs.request_revision,
                 *main_agent.TOOLS,
                 *finish.TOOLS,
             ]
@@ -113,6 +114,7 @@ class RobotAgent:
         Raises StopRequested once the node is to stop, and NodeError when the agent ends its turn without
         having called finish.
         """
+        self.deps.body = body
         ctx = TurnContext.create(self.node.session_dir, deps=self.deps, run_id=self.node.run_id)
         bodies = await library_robot.list_bodies.invoke({}, ctx)
         state = await library_robot.read_state.invoke({"body": body}, ctx)
@@ -171,6 +173,11 @@ class RobotAgent:
             )
         for message in await self.node.take_messages():
             head = "[Message from the main agent]" if message.sender == MAIN_AGENT_ID else f"[From {message.sender}]"
+            try:
+                self.deps.receive(message)
+            except ToolError as error:
+                self.history.append_messages_to_current_turn(Message.user(f"{head}\nRejected program: {error}"))
+                continue
             data = "" if message.data is None else "\n" + json.dumps(message.data, ensure_ascii=False)
             # The images its refs hold, named as the model reads images: relative to the conversation's folder.
             images = [

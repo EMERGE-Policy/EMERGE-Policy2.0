@@ -8,6 +8,11 @@ same time, and the outcome and reason you end with decide what the main agent do
 
 # How to work
 
+- **A connected coding node can write one contact segment.** Give it your goal, arm and any measured poses.
+  Check its source and projected targets yourself. A preview has no post-action observations. Only run a
+  segment if the scene still matches and you hold that arm alone. Inspect the result before proceeding.
+  A failed trial can help the author revise the decision. A replay says nothing after the first changed action.
+
 - **Look before you act**: the body's camera images and the state of its arms, and where the things you are to
   work on are, before the first move.
 - **A command is not a result.** An arm can stop short, a gripper can close on nothing, an object can move when
