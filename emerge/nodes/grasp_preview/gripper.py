@@ -104,15 +104,51 @@ class Gripper:
         closes_on = ((local >= self.between[0]) & (local <= self.between[1])).all(-1).sum(1)
         return runs_into, closes_on
 
+    def draw_pose(
+        self, rgb: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray, pose: np.ndarray, approach: float
+    ) -> np.ndarray | None:
+        """Open gripper at a camera-frame pose, with the fingertip span and approach in metres projected on `rgb`.
+        Returns None when the midpoint at the tips is out of view. The guides stay visible through occlusion."""
+        middle = self.between.mean(0)
+        middle[0] = self.tip
+        center = pose[:3, :3] @ middle + pose[:3, 3]
+        half = pose[:3, 1] * (self.width / 2)
+        start = center - approach * pose[:3, 0]
+        points = np.array([center, center - half, center + half, start])
+        visible = points[:, 2] > _NEAREST
+        if not visible[0]:
+            return None
+        projected = points @ intrinsics.T
+        pixels = np.zeros((4, 2), dtype=int)
+        pixels[visible] = np.rint(projected[visible, :2] / projected[visible, 2:]).astype(int)
+        tip, left, right, behind = pixels
+        height, width = depth.shape
+        if not (0 <= tip[0] < width and 0 <= tip[1] < height):
+            return None
+        drawn = self.draw(rgb, depth, intrinsics, pose)
+        # A head-on approach has no reliable direction in the image.
+        arrow = visible[3] and np.linalg.norm(behind - tip) >= 8
+        for thickness, span, direction in [(5, (23, 29, 40), (23, 29, 40)), (2, (255, 227, 64), (255, 110, 36))]:
+            if visible[1] and visible[2]:
+                cv2.line(drawn, left, right, span, thickness, cv2.LINE_AA)
+                for end in (left, right):
+                    cv2.circle(drawn, end, thickness + 1, span, -1, cv2.LINE_AA)
+            if arrow:
+                cv2.arrowedLine(drawn, behind, tip, direction, thickness, cv2.LINE_AA, tipLength=0.3)
+            cv2.circle(drawn, tip, thickness + 1, span, -1, cv2.LINE_AA)
+        return drawn
+
     def draw(self, canvas: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray, pose: np.ndarray) -> np.ndarray:
         """`canvas`, the camera's image at any whole multiple of the depth image's size, with the gripper drawn on
         it at `pose` (4×4, the end effector in the camera's frame). The camera's `intrinsics` are those of the depth
         image; `depth` is in metres, NaN where nothing was measured."""
         height, width = canvas.shape[:2]
-        scaled = intrinsics.copy()
+        scaled = intrinsics.astype(float)
         scaled[:2] *= width / depth.shape[1]
         shown, distance, shade = self.raster(height, width, scaled, pose)
         mask = shown >= 0
+        if not mask.any():
+            return canvas.copy()
         scene = cv2.resize(np.nan_to_num(depth, nan=np.inf), (width, height), interpolation=cv2.INTER_NEAREST)
         hidden = scene < np.where(mask, distance[shown], np.inf) - _NOISE
         alpha = np.where(mask, np.where(hidden, _HIDDEN, _SEEN), 0.0)[..., None]

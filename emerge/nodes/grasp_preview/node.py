@@ -1,12 +1,11 @@
 """The `grasp_preview` node type: grasps of an object, worked out from one camera image and drawn on that image.
 
 It works for the operating nodes (`robot_agent`) the main agent connects to it, which ask when they want a preview,
-not at every snapshot. A request (`GraspPreviewNode.Request`) names the body, the arm to grasp with, an image its
-wrist camera took at one of the body's snapshots (its path relative to the conversation's folder, as the robot tools
-give it), and the object, in a few words. Only the wrist camera's: it sees the object from where the gripper comes
-in, close up. body.json tells a wrist camera only in words, its description saying it is on the wrist of the arm.
+not at every snapshot. A request names a body, arm, snapshot image and either an object or a proposed end-effector
+pose. A supplied pose is drawn directly on any depth camera's image using that snapshot's camera-to-body matrix.
+Only finding grasps by object name needs the arm's wrist camera, identified by its description in body.json.
 
-Answering one takes no model call of its own, two of the model services' (model_services/):
+Finding grasps by name takes two calls to the model services (model_services/):
 
     1. SAM3 finds the object in the image; its best instance is the target. Its outline is cut where the depth
        jumps, and only its largest piece kept: an outline spilling over the object's edge onto what lies behind or
@@ -23,7 +22,7 @@ Answering one takes no model call of its own, two of the model services' (model_
        would close (gripper.py), the target outlined.
 
 The answer is one message back to the node that asked: its text gives the poses, and its ref, under `previews` with
-the request's seq as key, holds the image. A request it cannot answer (an image that is not of the arm's wrist camera,
+the request's seq as key, holds the image. A request it cannot answer (a pose out of view, no camera depth,
 an arm without a described gripper, a model service down or loading, no target found, no grasp left) gets a message
 saying why all the same, so the asking node never waits for nothing; the image then shows what SAM3 found, if
 anything. Requests are answered one at a time, in order. The node ends once every node connected to it has ended.
@@ -36,7 +35,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, FiniteFloat, model_validator
 
 from model_services import ModelClient, ServiceError, graspnet_server, sam3_server
 from robot import RobotClient, RobotError
@@ -84,7 +83,7 @@ _BACKGROUND = "#202020"
 class GraspPreviewNode(Node):
     name = "grasp_preview"
     description = (
-        "Works out grasps of an object for the robot_agent nodes connected to it, when one asks, and draws them on "
+        "Draws a proposed end-effector pose on a depth camera image, or works out grasps by name and draws them on "
         "the image of the arm's wrist camera it asked about: it finds the object by the node's words (SAM3), proposes "
         "grasps from the image's depth (GraspNet), keeps those the arm's gripper opens wide enough for and takes "
         "without running into what the camera sees, and sends back the best few as end-effector and pregrasp poses "
@@ -97,8 +96,9 @@ class GraspPreviewNode(Node):
     outcomes = ("done",)
 
     class Request(BaseModel):
-        """Grasps of an object you see in an image of the arm's wrist camera, worked out and drawn on that image;
-        an image of another camera is answered with why. SAM3 finds the object by your words; GraspNet proposes
+        """Give exactly one of pose and target. A pose previews the open gripper on any depth camera image, with
+        its fingertip span and approach direction. This checks neither reachability nor collisions. A target asks
+        for grasps on the arm's wrist image. SAM3 finds the object by your words; GraspNet proposes
         grasps from the image's depth; kept are those the arm's gripper opens wide enough for and, wide open, takes
         without running into what the camera saw, coming in straight from a pregrasp pose behind the grasp. The best
         few come back in one message, usually within seconds: the image with the object outlined in magenta and each
@@ -112,12 +112,25 @@ class GraspPreviewNode(Node):
         body: str = Field(description="The body whose camera took the image and whose arm is to grasp.")
         arm: str = Field(description="The arm to grasp with, one of the body's.")
         image: str = Field(
-            description="An image of the arm's wrist camera, its path as read_observation or send_action gave it."
+            description="A depth camera image path from read_observation or send_action. Use the arm's wrist for target."
         )
-        target: str = Field(
+        target: str | None = Field(
+            default=None, min_length=1,
             description='The object, named in a few words as it looks in the image: "white bottle", "the red cup\'s '
             'handle".'
         )
+        pose: list[FiniteFloat] | None = Field(
+            default=None, min_length=7, max_length=7,
+            description="End-effector pose in the body's frame as for move_ee, [x, y, z, qw, qx, qy, qz], metres.",
+        )
+
+        @model_validator(mode="after")
+        def _check_request(self) -> GraspPreviewNode.Request:
+            if (self.pose is None) == (self.target is None):
+                raise ValueError("give exactly one of pose and target")
+            if self.pose is not None and not any(self.pose[3:]):
+                raise ValueError("pose needs a nonzero quaternion")
+            return self
 
     async def run(self, ctx: NodeContext) -> Outcome:
         sam3 = ModelClient(sam3_server.DESCRIPTOR)
@@ -152,7 +165,8 @@ async def _preview(
 ) -> tuple[str, Image.Image | None]:
     """The answer to one request: its text, and the preview image, if there is anything to show."""
     body, arm, path, target = request.body, request.arm, request.image, request.target
-    heading = f"Grasp preview of {path} for {target!r}, arm {arm} of body {body}"
+    subject = repr(target) if request.pose is None else f"pose {request.pose}"
+    heading = f"Grasp preview of {path} for {subject}, arm {arm} of body {body}"
     try:
         robot = RobotClient(ctx.session_dir, body)
         camera = robot.read_camera(ctx.session_dir / path)
@@ -164,9 +178,9 @@ async def _preview(
         return f"{heading} could not be made: body {body!r} has no arm {arm!r}; its arms are {list(grippers)}.", None
     # Which camera is on the arm's wrist, body.json says only in words: in the camera's description.
     wrist = [name for name, words in record["cameras"].items() if f"on the wrist of {arm}" in words]
-    if camera["camera"] not in wrist:
+    if request.pose is None and camera["camera"] not in wrist:
         return (
-            f"{heading} could not be made: grasp previews are made only on images of the arm's wrist camera "
+            f"{heading} could not be made: finding grasps by name requires an image of the arm's wrist camera "
             f"({', '.join(wrist) or 'it has none'}), not of {camera['camera']!r}.",
             None,
         )
@@ -174,11 +188,23 @@ async def _preview(
         return f"{heading} could not be made: its camera {camera['camera']!r} measures no depth.", None
     if not grippers[arm]:
         return f"{heading} could not be made: the robot does not describe the gripper of arm {arm!r}.", None
-    state = robot.read_state(snapshot_tick(robot.folder, Path(camera["image"])))
     rgb = np.asarray(Image.open(camera["image"]).convert("RGB"))
     with np.load(camera["depth"]) as archive:
         depth = archive["depth"]
     intrinsics, to_body = np.asarray(camera["intrinsics"]), np.asarray(camera["extrinsics"])
+    gripper = Gripper(grippers[arm], 1.0)
+    if request.pose is not None:
+        pose = np.linalg.inv(to_body) @ pose_matrix(request.pose)
+        drawn = gripper.draw_pose(rgb, depth, intrinsics, pose, PREGRASP)
+        if drawn is None:
+            return f"{heading}: the fingertip midpoint is outside the camera view or too close to project.", None
+        return (
+            f"{heading}: open gripper in blue, fainter behind measured surfaces. Yellow spans the fingertips. "
+            "The orange arrow points from pregrasp to grasp when the approach projects to a visible length. "
+            "Only a projection. Reachability and collisions have not been checked.",
+            Image.fromarray(drawn),
+        )
+    state = robot.read_state(snapshot_tick(robot.folder, Path(camera["image"])))
     # Every pixel's point in the camera's frame, where the depth measured one and saw no gripper of the body's own:
     # those move with the arms, and are no obstacle to a grasp.
     rows, columns = np.indices(depth.shape)
@@ -192,7 +218,6 @@ async def _preview(
             own |= Gripper(parts, state["arms"][name]["gripper"]).raster(*depth.shape, intrinsics, at)[0] >= 0
     own = cv2.dilate(own, np.ones((2 * _OWN + 1,) * 2, np.uint8)).astype(bool)
     measured = np.isfinite(depth) & (depth > 0) & ~own
-    gripper = Gripper(grippers[arm], 1.0)
     try:
         found = await sam3.infer({"image": rgb, "prompt": target})
         if not len(found["scores"]):
