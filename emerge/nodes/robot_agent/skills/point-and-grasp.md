@@ -24,6 +24,10 @@ description: What there is to know for grasping an object you can see in a camer
     inputs: {"p": <grasp point>, "d": <direction the fingers close along>}
     ```
 
+    Before sending move_ee to a pose you worked out, grasp_preview draws its grasp point, fingers and forward
+    arrow on the snapshot's image against that snapshot's depth, so an approach that is off the spot or behind
+    something in front shows before the arm moves.
+
   - An ego action goes from the gripper's measured pose, a few centimetres or degrees along the gripper's own
     directions, with no pose to work out; its directions are those of the wrist camera's image, and it sweeps
     through no more room than it moves.
