@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EMERGE 抓取预览 Demo</title>
+  <style>
+    :root { --ink: #17334b; --muted: #61788b; --teal: #00777a; --line: #d7e1e7; --paper: #f7fafb; }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: var(--paper); font: 15px/1.65 Inter, "Noto Sans CJK SC", system-ui, sans-serif; }
+    main { width: min(1180px, calc(100% - 36px)); margin: 0 auto; padding: 38px 0 56px; }
+    header { display: flex; justify-content: space-between; align-items: end; gap: 24px; margin-bottom: 24px; }
+    h1 { margin: 0; font-size: clamp(28px, 5vw, 48px); letter-spacing: -.04em; line-height: 1.1; }
+    .subtitle { margin: 10px 0 0; color: var(--muted); }
+    .tag { color: var(--teal); border: 1px solid #9ccbcc; border-radius: 999px; padding: 5px 12px; white-space: nowrap; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(260px, .75fr); gap: 18px; }
+    .card { background: white; border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 12px 35px #17334b0d; }
+    .viewer { padding: 14px; }
+    .viewer img { display: block; width: 100%; border-radius: 11px; background: #102333; }
+    .caption { display: flex; justify-content: space-between; gap: 16px; margin-top: 10px; color: var(--muted); font-size: 13px; }
+    .panel { padding: 22px; }
+    .panel h2 { margin: 0 0 10px; font-size: 18px; }
+    .panel p { margin: 9px 0; color: var(--muted); }
+    .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin: 18px 0 20px; }
+    button { cursor: pointer; border: 1px solid var(--line); background: #fff; color: var(--ink); padding: 10px 12px; border-radius: 10px; font: inherit; text-align: left; }
+    button:hover, button.active { border-color: var(--teal); color: var(--teal); background: #eef8f8; }
+    .metric { display: grid; grid-template-columns: 1fr auto; padding: 8px 0; border-top: 1px solid var(--line); }
+    .metric span:first-child { color: var(--muted); }
+    code { color: #075d60; background: #eef5f6; padding: 2px 5px; border-radius: 5px; }
+    .legend { display: flex; flex-wrap: wrap; gap: 9px 14px; margin-top: 16px; color: var(--muted); font-size: 13px; }
+    .dot { display: inline-block; width: 10px; height: 10px; margin-right: 5px; border-radius: 50%; vertical-align: 0; }
+    footer { margin-top: 22px; color: var(--muted); font-size: 13px; }
+    @media (max-width: 780px) { header { display: block; } .tag { display: inline-block; margin-top: 15px; } .layout { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>抓取预览</h1>
+      <p class="subtitle">在 RGB-D 快照上检查指尖位置、开口方向和接近方向</p>
+    </div>
+    <div class="tag">EMERGE-Policy 2.0</div>
+  </header>
+  <section class="layout">
+    <article class="card viewer">
+      <img id="preview" src="pose-a.png" alt="夹爪抓取预览图">
+      <div class="caption"><span id="caption">姿态 A：指尖连线横跨目标</span><span>局部图 550 × 425</span></div>
+    </article>
+    <aside class="card panel">
+      <h2>选择预览姿态</h2>
+      <p>两种末端姿态共享同一个指尖中点。黄色线段表示全开指尖跨度，橙色箭头表示从预抓取位姿接近目标。</p>
+      <div class="controls">
+        <button class="active" data-image="pose-a.png" data-caption="姿态 A：指尖连线横跨目标">姿态 A</button>
+        <button data-image="pose-b.png" data-caption="姿态 B：指尖连线沿目标延伸">姿态 B</button>
+      </div>
+      <div class="metric"><span>原图指尖中点</span><strong>(500, 240)</strong></div>
+      <div class="metric"><span>X5 全开间距</span><strong>88.8 mm</strong></div>
+      <div class="metric"><span>预抓取距离</span><strong>80 mm</strong></div>
+      <div class="metric"><span>深度遮挡</span><strong>支持</strong></div>
+      <div class="legend">
+        <span><i class="dot" style="background:#28afd7"></i>夹爪网格</span>
+        <span><i class="dot" style="background:#ffe340"></i>指尖跨度</span>
+        <span><i class="dot" style="background:#ff6e24"></i>接近方向</span>
+      </div>
+    </aside>
+  </section>
+  <footer>对应实现：<code>emerge/nodes/grasp_preview/node.py</code> 与 <code>gripper.py</code>。这是静态演示，真实节点通过消息引用返回同类 PNG。</footer>
+</main>
+<script>
+  const preview = document.querySelector('#preview');
+  const caption = document.querySelector('#caption');
+  document.querySelectorAll('button').forEach(button => button.addEventListener('click', () => {
+    document.querySelectorAll('button').forEach(item => item.classList.remove('active'));
+    button.classList.add('active');
+    preview.src = button.dataset.image;
+    caption.textContent = button.dataset.caption;
+  }));
+</script>
+</body>
+</html>
