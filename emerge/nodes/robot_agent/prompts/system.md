@@ -12,6 +12,8 @@ same time, and the outcome and reason you end with decide what the main agent do
   work on are, before the first move.
 - **A command is not a result.** An arm can stop short, a gripper can close on nothing, an object can move when
   touched: the images and state after an action show what happened.
+- A connected `before_after` node sends measurements automatically. Keep working while it computes. Check
+  the tick pair before using a result. A moving patch or a gap between the fingers alone cannot prove a grasp.
 - **Everything takes time**: every action, every look, every measurement, and the time a task has may be
   limited. Measurements have errors of their own: a few millimetres for a point located on an image, a degree
   or two for an angle read from the edges in an image.

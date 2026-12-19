@@ -1,5 +1,7 @@
 # 机器人底层接口（设计草案）
 
+2026-12-15 新增动作前后对比。动作记录保留发起节点，完成一次执行时随快照写入本体的 `actions.json`。见 2.2、2.5 和[节点说明](before-after.md)。
+
 2026-12-04：RoboDojo 规划的路径避开头部相机看到的东西（6.2）。以前 cuRobo 的碰撞世界里只有桌子，模型只到手腕：起点终点都在牌上方 10 cm，路径中途照样沉下去扫过一排立着的麻将牌（make_kong v1、v2 各一次）。现在每次规划前，驱动用这一拍头部相机的深度建 2 cm 的方块（12 cm 以下的格子从桌面填实），去掉手臂自己（碰撞球 2 cm 内）和起点姿态碰到的、目标抓取点 6 cm 内的方块，和桌子一起交给规划器（路径和逆运动学两边）；工具连杆上多 128 个球位，放手指（按夹爪网格和读数）和夹着的东西（夹爪按指令合上、读数大于合空时，抓取点 8 cm 内的点）。RoboDojo 建规划器时给碰撞缓存留 4000 个方块。Isaac 自带的 warp 1.8.2 跑 cuRobo 的碰撞核函数，场景里不止桌子就非法访问内存，驱动在 Isaac 启动前先导入环境里装的 warp（1.11）。找不到路径的原因改成说明会撞到桌子或桌上的东西。仿真复现两次扫牌：原来碰动 2 张、推开 10 张，现在 0 张（一次绕开，一次报无路径）；每次规划多 1.4～2.9 s。试验在 `/data/yuqingchi/tmp/emerge-obstacle/`。
 
 2026-12-04：RoboDojo 的 `stay` 多一个可选参数 `steps`（整数，至少 1，默认 1）：臂停在上一次的指令上走这么多拍，其间场景照常往前走，用来等场景里的事发生（比如 make_kong 等对手出牌），不用一拍一拍地调。说明里写明一般不填、只在等场景里的事时才填，每拍都算进任务的步数上限（RoboDojo 各任务 200 到不到 2000 步）。`steps` 不是至少 1 的整数时动作被拒（6.2）。
@@ -85,6 +87,7 @@ workspace/
           history.jsonl          结束了的动作，一行一个；给人 debug，节点不读
           state.json             最新的本体状态
           observation.json       最新的观测
+          obs/<拍号>/actions.json  本体有动作在这次执行结束时才有，供对比节点读取
           obs/<拍号>/             每一拍的 state.json、observation.json、各相机的 .jpg，和测深度的相机的 _depth.npz
 ```
 
@@ -101,7 +104,7 @@ workspace/
 {
   "left_arm": {
     "holder": {"run": "R3", "node": "A"},
-    "action": {"id": "a3f9c2e17b04", "run": "R3", "action_type": "...", "parameters": {},
+    "action": {"id": "a3f9c2e17b04", "run": "R3", "node": "A", "action_type": "...", "parameters": {},
                "status": "running", "started_at": "2026-11-04T10:00:01.000Z"}
   }
 }
@@ -113,6 +116,7 @@ workspace/
 |---|---|---|
 | `id` | 节点 | 动作编号 |
 | `run` | 节点 | 发这个动作的节点属于哪个 run（`ctx.run_id`） |
+| `node` | 节点 | 发起动作的节点名，可与当前持有者不同。旧记录允许缺省 |
 | `action_type`、`parameters` | 节点 | 动作类型和参数，由驱动定义 |
 | `status` | 底层 | `pending` → `running` → `completed` / `failed` |
 | `result` | 底层 | 一句人能读懂的话，由驱动给出 |
@@ -187,6 +191,7 @@ workspace/
 - **什么时候上传**：一次执行里所有动作都做完、仿真停下时上传一次。停着期间不重复上传，执行过程中也不上传。底层刚启动时也是停着的，所以启动后马上会上传一次。
 - **拍号**：每走一拍加 1，只增不减，按对话计数。对话第一次启动底层时从 0 开始；之后底层重启，接着上次最后的拍号往下数（上次最后一拍加 1）；重置场景就是重启，拍号也不归零。
 - **按拍号存**：每拍的内容存在 `obs/<拍号>/` 下：`state.json`、`observation.json`、各相机的 `.jpg` 和测深度的相机的 `_depth.npz`，存了就不再覆盖，底层重启也不清。`state.json`、`observation.json` 永远是最新一份的副本。图像路径里带着拍号目录，所以拿着一张图，就能找回和它同一拍的深度、相机内外参（`RobotClient.read_camera` 就是这样做的，`locate_pixels` 用它，第 5 节）。
+- **动作对比**。一次执行结束时，在本体的 `obs/<拍号>/actions.json` 写入上一张快照的 `before_tick`、当前 `tick` 和按臂名排列的 `actions`。每条保留 `id`、`run`、`node`、`action_type`、本体系 `parameters` 和 `status`。仅包含本体在该次执行的动作。初始拍和没有动作的本体不写。调用 `RobotClient.executions_since(tick)` 返回最新已发布拍号和游标之后按拍号排序的执行记录，第一次传 -1。旧快照缺少该文件时跳过。
 - **写的顺序**：先把 `obs/<拍号>/` 下的文件写全，再换 `observation.json`，最后换 `state.json`。所以 `state.json` 一显示新拍号，这一拍的所有文件都已经就位：要和它配对的观测，就按它的拍号去读 `obs/<拍号>/observation.json`（`read_observation(state["tick"])`）。
 - **约定**：位姿格式是 `[x, y, z, qw, qx, qy, qz]`；末端位姿和相机外参在同一个坐标系里：本体系（驱动给的是世界系，底层发布时换算，见 2.9）。夹爪取实测开度，范围 0~1，1 表示全开。
 - **扩展**：驱动通过 `get_extra()` 往观测里加别的字段，放在 `observation.json` 的 `extra` 下，比如 RoboDojo 的任务指令。

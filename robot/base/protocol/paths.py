@@ -24,6 +24,7 @@ own, and a node of a body reads and writes only there:
         history.jsonl               every action that ended, one per line; debugging simulation
         state.json                  the latest state of its arms                     simulation
         observation.json            the latest observation of its cameras            simulation
+        obs/<tick>/actions.json     executed commands and previous tick, if any      simulation
         obs/<tick>/state.json       the state of that tick, kept                     simulation
         obs/<tick>/observation.json the observation of that tick, kept               simulation
         obs/<tick>/<camera>.jpg     that tick's images                               simulation
@@ -90,6 +91,11 @@ def history_path(folder: Path) -> Path:
 
 
 # -- snapshots ------------------------------------------------------------------------
+
+
+def completed_path(folder: Path, tick: int) -> Path:
+    """The actions whose execution produced this snapshot, if any."""
+    return tick_dir(folder, tick) / "actions.json"
 
 
 def state_path(folder: Path, tick: int | None = None) -> Path:

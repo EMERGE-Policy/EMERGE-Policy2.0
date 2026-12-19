@@ -45,7 +45,16 @@ import numpy as np
 from robot.base.errors import ArmBusy, ArmHeld, BodyViolation, RobotError
 from robot.base.protocol.actions import Action, ActionFile, Arm, Holder, new_id
 from robot.base.protocol.fileio import read_json
-from robot.base.protocol.paths import body_dir, body_path, observation_path, robot_dir, snapshot_tick, state_path
+from robot.base.protocol.paths import (
+    body_dir,
+    body_path,
+    completed_path,
+    history_dir,
+    observation_path,
+    robot_dir,
+    snapshot_tick,
+    state_path,
+)
 
 # How far around a located pixel, in pixels, the nearest and farthest depth are looked for.
 EDGE_RADIUS = 3
@@ -99,6 +108,26 @@ class RobotClient:
         is the observation taken with it.
         """
         return read_json(state_path(self.folder, tick))
+
+    def executions_since(self, tick: int) -> tuple[int, list[dict[str, Any]]]:
+        """Return the latest published tick and all executions after the cursor through that tick, in order.
+
+        Poll state first. Its publication commits the observation and action record. An observer can miss
+        several stops between polls, and the current action may already have been replaced.
+        """
+        state = self.read_state()
+        if state is None or state["tick"] <= tick:
+            return tick, []
+        latest = state["tick"]
+        last = read_json(completed_path(self.folder, latest))
+        if last and last["before_tick"] == tick:
+            return latest, [last]
+        stops = sorted(int(p.name) for p in history_dir(self.folder).iterdir()
+                       if p.name.isdigit() and tick < int(p.name) < latest)
+        records = [record for stop in stops if (record := read_json(completed_path(self.folder, stop)))]
+        if last:
+            records.append(last)
+        return latest, records
 
     def read_observation(self, tick: int | None = None) -> dict[str, Any] | None:
         """The latest observation, or the one of `tick`: {"tick", "cameras": {camera: {"image", "depth",
@@ -246,7 +275,7 @@ class RobotClient:
                 self._refuse_if_held(arm, entry)
                 self._refuse_if_busy(arm, entry)
                 ids[arm] = new_id()
-                entry.action = Action(id=ids[arm], run=self.run, action_type=action["action_type"],
+                entry.action = Action(id=ids[arm], run=self.run, node=self.node, action_type=action["action_type"],
                                       parameters=dict(action.get("parameters", {})))
         return ids
 
