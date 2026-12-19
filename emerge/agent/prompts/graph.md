@@ -21,7 +21,11 @@
   cannot. Information between nodes flows only along connections, so they decide what each node can see. They
   serve two ends. A node works for another: place a grasp_preview beside a robot_agent that is to grasp
   something and connect the two, and the robot_agent asks it for grasp previews when it wants them, the answers
-  coming into its conversation; a node that takes requests listens only to the nodes connected to it, and you
+  coming into its conversation. Place a before_after beside a robot_agent and connect the two, and it watches
+  the body and sends the robot_agent a before-and-after comparison after each action, without being asked.
+  Treat contact as tentative until a lift shows the object following. Unknown means insufficient evidence;
+  a pair spanning missed snapshots reports motion only. It never commands a retry.
+  A node that takes requests listens only to the nodes connected to it, and you
   send it nothing. And a node hands over to the one after it: connect the node that takes over to the one
   before it, and before ending, the one before hands it what it found, even if the one taking over has not
   started yet: the message waits for it. A connection is written in the `connected` list of either node in the
