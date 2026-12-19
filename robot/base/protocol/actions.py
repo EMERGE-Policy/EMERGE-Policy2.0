@@ -20,7 +20,8 @@ Whether it failed follows from the sentence (`status_of`).
 
 An arm keeps its **current** action only: the one it is doing, or the one it did last. A new action takes
 its place, so the file stays the same size however long a conversation runs, and each tick reads it in the
-same time. What was done before is not for the nodes: the simulation writes every action that ends, once,
+same time. Each execution's closing snapshot keeps the commands for comparison. Separately, the
+simulation writes every action that ends, once,
 to the body's history.jsonl, for whoever debugs. Only the simulation writes it, and only adds lines, so it
 takes no lock and is not read on any tick.
 
@@ -98,7 +99,7 @@ class Holder:
 class Action:
     """One action asked of one arm, and how it went.
 
-    The node that sends it gives `run`, `action_type` and `parameters`: what the arm is to do, never for how
+    The node that sends it gives `run`, `node`, `action_type` and `parameters`: what the arm is to do, never for how
     many ticks, which is the driver's to work out. The simulation fills in the rest as the action starts and
     ends. Its JSON form is every field that is set, in this order; a key it does not know is ignored on reading.
     """
@@ -112,6 +113,7 @@ class Action:
     result: str | None = None
     finished_at: str | None = None
     duration_ms: int | None = None
+    node: str | None = None  # Sender, independent of the holder. Older files omit it.
 
     def __post_init__(self) -> None:
         # A status read from a file becomes a Status.

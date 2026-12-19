@@ -73,10 +73,18 @@ from typing import Any
 import numpy as np
 
 from robot.base.protocol import snapshots
-from robot.base.protocol.actions import Action, ActionFile, Arm, Status
+from robot.base.protocol.actions import Action, ActionFile, Arm, Status, status_of
 from robot.base.protocol.fileio import write_json
 from robot.base.protocol.frames import pose_to_world
-from robot.base.protocol.paths import body_dir, body_path, gripper_dir, history_path, robot_dir, scene_path
+from robot.base.protocol.paths import (
+    body_dir,
+    body_path,
+    completed_path,
+    gripper_dir,
+    history_path,
+    robot_dir,
+    scene_path,
+)
 from robot.base.simulation.capture import cut, take, take_images
 from robot.base.simulation.driver import RobotDriver
 from robot.base.simulation.recorder import Recorder
@@ -338,7 +346,7 @@ class _Simulation:
                         self._finish(arm, action, result)
                         logger.info("tick %d: %s action %s %s: %s", tick, arm, action.id, action.status, result)
 
-            self._publish_snapshot(then=end)
+            self._publish_snapshot(then=end, ended=ended)
         self._save_scene()
         return True
 
@@ -391,13 +399,36 @@ class _Simulation:
 
     # -- what every tick and every ending goes through ----------------------------------
 
-    def _publish_snapshot(self, then: Callable[[], None] | None = None) -> None:
-        """Take this tick's snapshot now and hand it to the writer; `then` runs once its files are in place."""
+    def _publish_snapshot(
+        self, then: Callable[[], None] | None = None, ended: dict[str, tuple[str, str]] | None = None,
+    ) -> None:
+        """Capture one stop. Publish its per-body commands before state commits the stop."""
         moment = take(self.driver, self.manifest, self.tick)
-        self.published = self.tick
-        self.writer.snapshot(lambda: snapshots.publish_all(self.folder, cut(
-            moment, self.manifest, folder=self.folder, session_dir=self.session_dir,
-            jpeg_quality=self.jpeg_quality), moment.episode), then)
+        before, self.published = self.published, self.tick
+        commands: dict[str, dict[str, Any]] = {}
+        for action_id, (arm, result) in (ended or {}).items():
+            action = self.seen.get(arm)
+            if action is None or action.id != action_id or not action.unfinished:
+                continue
+            body = self.manifest.body_of_arm(arm).name
+            commands.setdefault(body, {})[arm] = {
+                "id": action.id, "node": action.node, "run": action.run, "action_type": action.action_type,
+                "parameters": action.parameters, "status": status_of(result),
+            }
+
+        def publish() -> None:
+            for body, actions in commands.items():
+                try:
+                    write_json(completed_path(self.folders[body], moment.tick), {
+                        "before_tick": before, "tick": moment.tick, "actions": actions,
+                    })
+                except OSError:
+                    logger.exception("Cannot write optional action record for %s at %d", body, moment.tick)
+            snapshots.publish_all(self.folder, cut(
+                moment, self.manifest, folder=self.folder, session_dir=self.session_dir,
+                jpeg_quality=self.jpeg_quality), moment.episode)
+
+        self.writer.snapshot(publish, then)
 
     def _record(self) -> None:
         """Add this tick's images to the videos, when recording: asked of the driver now, as the world stands

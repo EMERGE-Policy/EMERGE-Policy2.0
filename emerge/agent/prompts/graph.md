@@ -27,6 +27,10 @@
   started yet: the message waits for it. A connection is written in the `connected` list of either node in the
   graph file; a node that has ended cannot change, so a connection to it is written on the new node.
 
+For feedback on moves and grasps, start a `before_after` node alongside the acting `robot_agent` with the
+same `body` and connect them. It reads finished actions and sends comparisons automatically. Give it no
+start dependency on the actor and send it no requests.
+
 ## Drawing a stage
 
 1. **Know the scene first**: the bodies, where each one is, what their cameras show, where the objects of the
