@@ -19,9 +19,10 @@
   longer be met is marked skipped.
 - **Connections.** Two connected nodes can send each other messages, both ways; nodes that are not connected
   cannot. Information between nodes flows only along connections, so they decide what each node can see. They
-  serve two ends. A node works for another: place a grasp_preview beside a robot_agent that is to grasp
-  something and connect the two, and the robot_agent asks it for grasp previews when it wants them, the answers
-  coming into its conversation; a node that takes requests listens only to the nodes connected to it, and you
+  serve two ends. A node works for another: place a grasp_preview or before_after beside a robot_agent and
+  connect the two — the robot_agent asks grasp_preview for grasp previews when it wants them, while before_after
+  watches the body's snapshots asynchronously and sends annotated before-after action comparisons into the
+  robot_agent's conversation; a node that takes requests listens only to the nodes connected to it, and you
   send it nothing. And a node hands over to the one after it: connect the node that takes over to the one
   before it, and before ending, the one before hands it what it found, even if the one taking over has not
   started yet: the message waits for it. A connection is written in the `connected` list of either node in the
