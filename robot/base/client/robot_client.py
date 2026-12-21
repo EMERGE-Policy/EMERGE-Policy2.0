@@ -36,6 +36,7 @@ its unfinished actions) does not stand in the way of the next one.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -45,7 +46,15 @@ import numpy as np
 from robot.base.errors import ArmBusy, ArmHeld, BodyViolation, RobotError
 from robot.base.protocol.actions import Action, ActionFile, Arm, Holder, new_id
 from robot.base.protocol.fileio import read_json
-from robot.base.protocol.paths import body_dir, body_path, observation_path, robot_dir, snapshot_tick, state_path
+from robot.base.protocol.paths import (
+    body_dir,
+    body_path,
+    history_path,
+    observation_path,
+    robot_dir,
+    snapshot_tick,
+    state_path,
+)
 
 # How far around a located pixel, in pixels, the nearest and farthest depth are looked for.
 EDGE_RADIUS = 3
@@ -181,11 +190,31 @@ class RobotClient:
     def read_action(self, arm: str) -> dict[str, Any] | None:
         """The arm's current action, or the last one it did, with its status and result; None when it has had none.
 
-        Only the current one: the actions before it are in the body's history.jsonl, for debugging, not for nodes.
+        Only the current one: `read_history` gives the completed action records before it, with their snapshot pair.
         """
         self._own_arm(arm)
         action = ActionFile.read(self.folder).arm(arm).action
         return action.to_json() if action is not None else None
+
+    def read_history(self, after: int = 0) -> tuple[list[dict[str, Any]], int]:
+        """Completed action records appended to this body's history.jsonl after byte offset `after`, and the
+        offset to pass next time.
+
+        Reads only whole, newline-terminated lines: a line still being written is left for the next call. Each
+        record has the action's fields and its arm; `node`, `before_tick` and `after_tick` are present when the
+        writer recorded them. Raises when a complete line is not valid JSON.
+        """
+        path = history_path(self.folder)
+        if not path.is_file():
+            return [], after
+        with path.open("rb") as stream:
+            stream.seek(after)
+            data = stream.read()
+        end = data.rfind(b"\n")
+        if end < 0:
+            return [], after
+        records = [json.loads(line) for line in data[: end + 1].decode("utf-8").splitlines() if line.strip()]
+        return records, after + end + 1
 
     def held_without_action(self) -> list[str]:
         """The arms of the body this node holds that have no pending or running action, in the body's order.
@@ -247,7 +276,7 @@ class RobotClient:
                 self._refuse_if_busy(arm, entry)
                 ids[arm] = new_id()
                 entry.action = Action(id=ids[arm], run=self.run, action_type=action["action_type"],
-                                      parameters=dict(action.get("parameters", {})))
+                                      parameters=dict(action.get("parameters", {})), node=self.node)
         return ids
 
     # -- the rules ---------------------------------------------------------------------

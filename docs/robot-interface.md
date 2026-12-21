@@ -1,5 +1,7 @@
 # 机器人底层接口（设计草案）
 
+2026-12-21：动作记录补上发起节点和快照拍号，供 `action_comparison` 节点做异步的前后对比。`Action` 新增 `node`（`RobotClient.send_action` 从调用者写入，`run` 内哪个节点发的）、`before_tick`、`after_tick`；一次执行结束、快照写好以后，这三项写进这条动作的记录（结束后的 `action.json` 和 `history.jsonl` 都有）。被替换、被停止、换 run、仿真重启等没有完成一次执行的动作可以没有拍号。多拍执行在中途被打断（换 run 或被替换）时，下一执行开始前先补发当前状态的快照，`before_tick` 不会指向没有落盘的拍。完成的记录只写进 `history.jsonl` 的 `execution_id`、`execution_size` 标明同一批执行；`execution_size` 按本体分别计数，因为每本体有各自的 history；同批记录可能逐行追加，读的人要收齐这一批。`RobotClient` 新增 `read_history(after=0) -> (records, next_offset)`：从字节偏移读换行结尾的完整记录并交出下次的偏移，写到一半的行留给下次。`read_action` 仍是当前或最近一条动作；历史不再只给人看，节点也可以增量读。快照格式不变。新增的 `action_comparison` 只读节点见 README 第 3 项。
+
 2026-12-04：RoboDojo 规划的路径避开头部相机看到的东西（6.2）。以前 cuRobo 的碰撞世界里只有桌子，模型只到手腕：起点终点都在牌上方 10 cm，路径中途照样沉下去扫过一排立着的麻将牌（make_kong v1、v2 各一次）。现在每次规划前，驱动用这一拍头部相机的深度建 2 cm 的方块（12 cm 以下的格子从桌面填实），去掉手臂自己（碰撞球 2 cm 内）和起点姿态碰到的、目标抓取点 6 cm 内的方块，和桌子一起交给规划器（路径和逆运动学两边）；工具连杆上多 128 个球位，放手指（按夹爪网格和读数）和夹着的东西（夹爪按指令合上、读数大于合空时，抓取点 8 cm 内的点）。RoboDojo 建规划器时给碰撞缓存留 4000 个方块。Isaac 自带的 warp 1.8.2 跑 cuRobo 的碰撞核函数，场景里不止桌子就非法访问内存，驱动在 Isaac 启动前先导入环境里装的 warp（1.11）。找不到路径的原因改成说明会撞到桌子或桌上的东西。仿真复现两次扫牌：原来碰动 2 张、推开 10 张，现在 0 张（一次绕开，一次报无路径）；每次规划多 1.4～2.9 s。试验在 `/data/yuqingchi/tmp/emerge-obstacle/`。
 
 2026-12-04：RoboDojo 的 `stay` 多一个可选参数 `steps`（整数，至少 1，默认 1）：臂停在上一次的指令上走这么多拍，其间场景照常往前走，用来等场景里的事发生（比如 make_kong 等对手出牌），不用一拍一拍地调。说明里写明一般不填、只在等场景里的事时才填，每拍都算进任务的步数上限（RoboDojo 各任务 200 到不到 2000 步）。`steps` 不是至少 1 的整数时动作被拒（6.2）。
@@ -82,7 +84,7 @@ workspace/
           body.json              本体是什么：臂、相机、动作，各自的说明，每条臂夹爪的形状（2.8）
           gripper/<臂>/           那条臂夹爪各部分的网格，body.json 的 grippers 指向它们（2.8）
           action.json            每条臂：谁在用、当前动作
-          history.jsonl          结束了的动作，一行一个；给人 debug，节点不读
+          history.jsonl          结束了的动作，一行一个；调试和 action_comparison 读
           state.json             最新的本体状态
           observation.json       最新的观测
           obs/<拍号>/             每一拍的 state.json、observation.json、各相机的 .jpg，和测深度的相机的 _depth.npz
@@ -101,7 +103,7 @@ workspace/
 {
   "left_arm": {
     "holder": {"run": "R3", "node": "A"},
-    "action": {"id": "a3f9c2e17b04", "run": "R3", "action_type": "...", "parameters": {},
+    "action": {"id": "a3f9c2e17b04", "run": "R3", "node": "A", "action_type": "...", "parameters": {},
                "status": "running", "started_at": "2026-11-04T10:00:01.000Z"}
   }
 }
@@ -113,15 +115,18 @@ workspace/
 |---|---|---|
 | `id` | 节点 | 动作编号 |
 | `run` | 节点 | 发这个动作的节点属于哪个 run（`ctx.run_id`） |
+| `node` | 节点 | 在这个 run 里发动作的节点 id（`ctx.node_id`，即 `RobotClient` 构造时的 `node`） |
 | `action_type`、`parameters` | 节点 | 动作类型和参数，由驱动定义 |
 | `status` | 底层 | `pending` → `running` → `completed` / `failed` |
 | `result` | 底层 | 一句人能读懂的话，由驱动给出 |
 | `started_at`、`finished_at`、`duration_ms` | 底层 | 开始时间、结束时间、用时 |
+| `before_tick`、`after_tick` | 底层（结束时） | 这次执行前后的快照拍号；没有完成一次执行的动作可以没有 |
+| `execution_id`、`execution_size` | 底层（只进历史） | 同一批结束的一次执行共用一个 id；size 是该本体 history 内这个批次的记录数；没有完成一次执行的记录没有 |
 
 - **holder**：谁在用这条臂，由节点写，记 run 和节点名；为 null 表示没人用。节点做完任务、不再发动作时，把它清成 null（即"放开"），底层就不再等这条臂。
 - **没占住也能发**：没人占的臂也能接动作，只是仿真不会为它停下来等。被同一个 run 里别的节点占着的臂，发动作会被拒（`ArmHeld`）。
 - **一次一个**：一条臂同时只能有一个没结束的动作，本 run 的动作还没结束时再发会被拒（`ArmBusy`）；新动作直接取代当前动作，所以文件大小固定，每拍读它的开销不随对话变长。
-- **历史（给人 debug 用，节点不读）**：每个动作结束时（完成、失败、换 run、重启、停止；重置也是停止再重启），底层往本体文件夹的 `history.jsonl` 追加一行完整记录（多一个 `arm` 字段）。只有底层写、只追加，不加锁，也不在每拍的读写路径上。`tail -f robot/left/history.jsonl` 就能看。
+- **历史（调试和 `action_comparison` 读）**：每个动作结束时（完成、失败、换 run、重启、停止；重置也是停止再重启），底层往本体文件夹的 `history.jsonl` 追加一行完整记录（多一个 `arm` 字段）。一次执行走到最后一个动作结束、快照写好后，这一批结束的记录还带上 `before_tick`、`after_tick`：同一次执行的动作共用一对拍号；并带 `execution_id`、`execution_size` 标明同一批（size 只数这个本体的 history 行），记录可能逐行追加。动作本身没有走完一次执行（被替换、被停止等）时，拍号和这两个批次字段可以没有。只有底层写、只追加，不加锁，也不在每拍的读写路径上。节点用 `RobotClient.read_history` 读；`tail -f robot/left/history.jsonl` 也能看。
 - **被取代**：节点可以用新动作顶掉别的 run 留下、还没结束的动作。底层记得上一轮看到的未结束动作，发现它不见了，就在 `history.jsonl` 里记一行 "Failed: replaced by another action."，历史不会漏。
 - **换 run**：同一个对话里，主 agent 结束一个 run、再开一个新的，场景和拍号都接着用。上一个 run 的节点已经停了，它留下的 holder 和没做完的动作不能留给新 run：别的 run 占着的臂，对新 run 的节点来说算没人占；底层一看到新 run 的请求，就把旧 run 的 holder 清掉，把它没做完的动作记为 failed，结果写 "Failed: run ended."。
 - **加锁**：两边写这个文件都要加锁，写完后整体替换。
@@ -757,7 +762,12 @@ class RobotClient:
 
     def read_action(self, arm: str) -> dict | None:
         """这条臂当前的动作（或最近做完的那个），包括状态、结果等。没有过动作时返回 None。
-        以前的动作在本体的 history.jsonl 里，是给人 debug 的，节点不读。"""
+        更早的在本体的 history.jsonl 里，用 read_history 读。"""
+
+    def read_history(self, after: int = 0) -> tuple[list[dict], int]:
+        """从 history.jsonl 的字节偏移 after 起，读换行结尾的完整动作记录，交出 (records, next_offset)。
+        records 每条有 arm 和动作的字段，完成一次执行的还有 node、before_tick、after_tick；写到一半的行
+        留给下一次调用。下一次把 next_offset 作为 after 传回来就接着读。"""
 
     def held_without_action(self) -> list[str]:
         """这个本体上这个节点占着、却没有 pending 或 running 动作的臂，按本体里的顺序。要给 run 和 node，没给抛 RobotError。

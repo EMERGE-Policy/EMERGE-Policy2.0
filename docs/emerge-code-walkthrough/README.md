@@ -62,7 +62,7 @@
 | `agent` 通用模块（messages、tool、middleware、state、context、loop、skills、permissions、memory） | models、callbacks、events、exceptions、config（context.py 取压缩设置 `CompactionConfig`） | 不依赖 runtime、storage、graph，也不依赖 inbox、control、session，Agent 节点可单独复用 |
 | `tools_library`（共享工具库：robot、files、images、compute、memory） | agent 通用模块、robot、exceptions | 任何 agent 都能用的工具；不依赖 runtime、storage、graph，节点进程能直接加载 |
 | `agent` 主 Agent（agent、session、inbox、control、tools） | 以上全部 | `agent/__init__.py` 延迟导入这些名字，导入通用模块时不会拖进 runtime |
-| `nodes`（emerge 自带的节点类型：`robot_agent`、`grasp_preview`、`verify`） | graph（`Node`、`NodeContext`）、agent 通用模块、tools_library、robot、model_services（客户端）、exceptions | 不依赖 runtime、storage：节点在自己的进程里只经 `NodeContext` 和运行时打交道；每个对话的注册表都先装上它们 |
+| `nodes`（emerge 自带的节点类型：`robot_agent`、`grasp_preview`、`action_comparison`、`verify`） | graph（`Node`、`NodeContext`）、agent 通用模块、tools_library、robot、model_services（客户端）、exceptions | 不依赖 runtime、storage：节点在自己的进程里只经 `NodeContext` 和运行时打交道；每个对话的注册表都先装上它们 |
 | `model_services`（仓库顶层，和 emerge、robot 平级：SAM3、GraspNet 各一个服务进程，协议、客户端、启动器） | 不依赖 emerge、robot、tui；服务进程里才导入 torch 和模型包 | emerge 的 `grasp_preview` 节点用它的客户端，TUI 用它的启动器（`ModelServices`） |
 
 ### 1.3 设计规则落在代码哪里
