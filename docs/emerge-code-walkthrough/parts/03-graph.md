@@ -157,6 +157,7 @@
 | `NodeMessage.seq` | 执行侧 | `>= 1`，按收件实例编号，主 Agent 发的和节点发的共用一个序列 |
 | `NodeMessage.timestamp` | 执行侧 | 发出时的钟表时间（float） |
 | `NodeMessage.content_time` | 执行侧，由 bus 盖章 | 必填 int，`>= 0`。整个运行共用一条递增时间线，跨节点也能比较先后；同一个计数器也给节点状态记录和节点与主 Agent 之间的事件盖章（`Event.content_time`，模型 token 这类过程事件为 `None`，`emerge/events.py:49-51`）。节点不能设置它，`send_message` 也没有这个参数。它与图片帧号无关 |
+| `NodeMessage.tick` | 发送方（主 Agent 或节点），可选 | 默认 `None`；给了就必须是 `>= 0` 的整数。它是内容所关于的机器人观测拍号，不是到达时间，也不由 bus 填；晚到的旧快照仍可带旧拍号。`ctx.send_message(..., tick=n)` 和两个 `send_to_node` 工具都接受它，排队的旧消息重开后照常带着 |
 | `NodeMessage.text` | 主 Agent 或发送方节点 | `""` |
 | `NodeMessage.data` | 主 Agent 或发送方节点 | 默认 `None`；给了就必须是 Mapping，给 list 会报 `ValidationError`。会被冻结。只放小结构（请求、计数、标志），内容本体走 `refs`。收件方声明了 `Request` 时，节点发来的每条消息的 `data` 都是一个请求 |
 | `NodeMessage.refs` | 主 Agent 或发送方节点 | `tuple[Ref, ...]`；给 dict 会自动转成 `Ref` |

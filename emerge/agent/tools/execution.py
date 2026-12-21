@@ -137,7 +137,13 @@ async def end_run(ctx: TurnContext[MainAgentDeps], stopped: bool = False) -> str
 
 
 @tool
-async def send_to_node(ctx: TurnContext[MainAgentDeps], node_id: str, text: str, data: dict[str, Any] | None = None) -> str:
+async def send_to_node(
+    ctx: TurnContext[MainAgentDeps],
+    node_id: str,
+    text: str,
+    data: dict[str, Any] | None = None,
+    tick: int | None = None,
+) -> str:
     """Send a message to a node of the current run. Whether and how the node reads it is up to its
     type; this only reports whether it was delivered, or queued for a node that has not started yet. A
     node that takes requests (describe_node_type shows them) takes them only from the nodes connected
@@ -148,10 +154,14 @@ async def send_to_node(ctx: TurnContext[MainAgentDeps], node_id: str, text: str,
         text: The message.
         data: Optional small JSON data for the node; content such as images stays in files and is
             referred to by path.
+        tick: Optional robot observation tick this message is about, taken from a snapshot or a previous
+            message. It is not the delivery time; leave it out when the message is not about one.
     """
     deps = ctx.deps
     try:
-        delivery = await deps.runtime.send_to_node(deps.run_id_to_change(), node_id, text=text, data=data)
+        delivery = await deps.runtime.send_to_node(
+            deps.run_id_to_change(), node_id, text=text, data=data, tick=tick
+        )
     except RuntimeControlError as e:
         raise ToolError(f"not delivered: {e}") from None
     if delivery.queued:

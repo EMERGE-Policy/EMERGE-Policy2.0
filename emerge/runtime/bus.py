@@ -74,7 +74,7 @@ class Kind(StrEnum):
     EVENT = "event"  # {event: Event.to_dict()}
     ASK = "ask"  # {req, question}; the reply carries {answer}
     SNAPSHOT = "snapshot"  # {data}
-    SEND = "send"  # {req, to, text, data, refs}; the reply carries the NodeMessage as stamped
+    SEND = "send"  # {req, to, text, data, refs, tick}; the reply carries the NodeMessage as stamped
     EXIT = "exit"  # {result, outcome, reason, error, returned}; the last thing sent
     # bus -> node
     CONTROL = "control"  # {op: pause | resume | stop}
@@ -167,6 +167,7 @@ class LifecycleHandler(Protocol):
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
         sender: NodeProcess | None = None,
+        tick: int | None = None,
     ) -> tuple[NodeRuntimeState, NodeMessage, bool]: ...
 
 
@@ -288,6 +289,7 @@ class MessageBus:
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
+        tick: int | None = None,
     ) -> NodeMessage:
         """Stamp a message to one instance, from the main agent (`sender` None) or from a node process, and
         hand it over: its seq among that instance's messages and its place on the timeline.
@@ -304,6 +306,7 @@ class MessageBus:
                 seq=seq,
                 timestamp=time.time(),
                 content_time=content_time,
+                tick=tick,
                 text=text or "",
                 data=data,
                 refs=tuple(refs),
@@ -462,6 +465,7 @@ class MessageBus:
                 text=message["text"],
                 data=message["data"],
                 refs=[Ref.model_validate(ref) for ref in message["refs"]],
+                tick=message.get("tick"),
                 sender=process,
             )
         except RuntimeControlError as e:

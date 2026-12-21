@@ -194,7 +194,10 @@ class RuntimeNodeContext:
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
+        tick: int | None = None,
     ) -> NodeMessage:
+        if tick is not None and (isinstance(tick, bool) or not isinstance(tick, int) or tick < 0):
+            raise NodeError(f"tick must be a non-negative integer, got {tick!r}")
         refs = tuple(refs)
         for ref in refs:
             if not isinstance(ref, Ref):
@@ -212,6 +215,7 @@ class RuntimeNodeContext:
                 "text": text or "",
                 "data": None if data is None else _json_ready(data, "data"),
                 "refs": [ref.model_dump(mode="json") for ref in refs],
+                "tick": tick,
             }
         )
         return NodeMessage.model_validate(result)

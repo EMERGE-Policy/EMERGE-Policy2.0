@@ -99,14 +99,19 @@ class NodeMessage(_Frozen):
     The framework only delivers it, in the order sent; whether the node reads it and what it means
     are up to the node. One sent to a node that has not started waits for it and reaches it first
     thing once it runs. Execution fills `sender`, `seq` (numbered per instance that gets it),
-    `timestamp` and `content_time`; the sender supplies `text`, `data` and `refs`. A node whose type
-    takes requests (`Node.Request`) gets every message with one as its `data`.
+    `timestamp` and `content_time`; the sender supplies `text`, `data`, `refs` and, when the payload is
+    about an observation, its `tick`. A node whose type takes requests (`Node.Request`) gets every message
+    with one as its `data`.
 
     Content time is the message's place on the run's one graph-wide timeline: a single increasing
     integer the bus stamps as it delivers, so a larger number is always later, across nodes too. The
     same counter stamps the node state records and the events nodes and the main agent send each
     other (`Event.content_time`, None on process events such as model tokens). `timestamp` is the
     wall-clock moment it was sent and answers a different question.
+
+    `tick` is the robot observation the payload is about, as the snapshot that produced it gives it, or
+    None when the message is not about one. It is supplied by the sender, not stamped by the bus: content
+    can be about an older snapshot and still arrive later on `content_time`'s timeline.
 
     `data` holds small JSON structures (a request, counts, flags). Content bodies belong in the
     conversation's folder and are reached through `refs`.
@@ -117,6 +122,7 @@ class NodeMessage(_Frozen):
     seq: int = Field(ge=1)
     timestamp: float
     content_time: int = Field(ge=0)
+    tick: int | None = Field(default=None, ge=0)
     text: str = ""
     data: FrozenJson | None = None
     refs: tuple[Ref, ...] = ()

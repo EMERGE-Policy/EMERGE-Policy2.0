@@ -620,7 +620,7 @@ supervisor 为每个要启动的实例建一个 `NodeProcess`，用 spawn 起子
 | `model.*`、`tool.*`、`agent.message`、`agent.compacted` | 节点里的模型客户端、agent 循环和它的 `CompactionMiddleware` 经 `ctx.emitter` 发出（都在 `NODE_EVENT_TYPES` 里，bus.py:53-65） | 否 | 节点给的 | bus.py:446-449 |
 | `node.ask` | 提问入库之后 | 是 | ask_id, question | bus.py:451-458 |
 | `node.answer` | 回答入库之后 | 是 | ask_id, answer | bus.py:310-317 |
-| `node.message` | `MessageBus.deliver`：主 Agent 发的，或节点 send 来的，送到或排上队时，记在收件方 | 是 | sender, seq, timestamp, content_time, text, data, refs（整条 `NodeMessage`） | bus.py:311 |
+| `node.message` | `MessageBus.deliver`：主 Agent 发的，或节点 send 来的，送到或排上队时，记在收件方 | 是 | sender, seq, timestamp, content_time, tick, text, data, refs（整条 `NodeMessage`） | bus.py:311 |
 | `node.message_sent` | 节点发的那条，同时记在发件方 | 是（与 `node.message` 同号） | to，加上同样的字段 | bus.py:312-320 |
 
 ## 疑点（待核实）
