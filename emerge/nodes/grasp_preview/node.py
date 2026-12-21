@@ -31,12 +31,13 @@ anything. Requests are answered one at a time, in order. The node ends once ever
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from model_services import ModelClient, ServiceError, graspnet_server, sam3_server
 from robot import RobotClient, RobotError
@@ -77,6 +78,7 @@ _JUMP = 0.01
 _SCALE = 2
 # How the preview image's parts are drawn.
 _TARGET = (255, 64, 255)
+_APPROACH = (255, 214, 54)
 _FONT = ImageFont.load_default(size=22)
 _BACKGROUND = "#202020"
 
@@ -90,7 +92,9 @@ class GraspPreviewNode(Node):
         "without running into what the camera sees, and sends back the best few as end-effector and pregrasp poses "
         "with the image, each grasp drawn as the open gripper. Place one beside a robot_agent node that is to grasp "
         "something, and connect the two. It moves nothing, calls no model of its own, waits for requests, and ends "
-        "with done once every node connected to it has ended."
+        "with done once every node connected to it has ended. If a request gives a `pose` instead of a `target`, "
+        "it skips the model services: it checks the open gripper and its straight approach against the wrist "
+        "camera's depth, and draws that pose and its approach arrow on the image."
     )
     acts_on_environment = False
     # done: every node connected to it has ended, and it answered what they asked while they ran.
@@ -107,17 +111,42 @@ class GraspPreviewNode(Node):
         found, the message says why. The grasps fit what the image shows of the object and its surroundings: what
         the camera did not see is neither grasped nor avoided. So before asking, have the object as whole as you can
         in the wrist camera's view, not largely hidden and not half off the edge of the image, moving the arm first
-        if need be. The poses hold while the object stays where it was, wherever the arm moves meanwhile."""
+        if need be. The poses hold while the object stays where it was, wherever the arm moves meanwhile. If pose
+        is given instead of target, SAM3 and GraspNet are not called: the open gripper is drawn at the supplied
+        end-effector pose (body frame, [x, y, z, qw, qx, qy, qz], as move_ee takes it) and its straight approach
+        from PREGRASP behind is checked for collisions with what the depth shows. The answer gives the hit count,
+        whether the pose is visible in this camera and the pose; it does not check reachability or whether the
+        gripper would close on a particular object. Give exactly one of target or pose."""
 
         body: str = Field(description="The body whose camera took the image and whose arm is to grasp.")
         arm: str = Field(description="The arm to grasp with, one of the body's.")
         image: str = Field(
             description="An image of the arm's wrist camera, its path as read_observation or send_action gave it."
         )
-        target: str = Field(
-            description='The object, named in a few words as it looks in the image: "white bottle", "the red cup\'s '
-            'handle".'
+        target: str | None = Field(
+            default=None,
+            description='The object to find and propose grasps for, named in a few words as it looks in the image: '
+            '"white bottle", "the red cup\'s handle". Required unless pose is given.',
         )
+        pose: list[float] | None = Field(
+            default=None,
+            description="An end-effector pose to draw and check directly instead of finding grasps: "
+            "[x, y, z, qw, qx, qy, qz] in the body's frame, metres, as move_ee takes it. Give exactly one of "
+            "target or pose. This mode needs no model service and reports the depth-visible collision count.",
+        )
+
+        @model_validator(mode="after")
+        def one_of_target_or_pose(self) -> GraspPreviewNode.Request:
+            if (self.target is None) == (self.pose is None):
+                raise ValueError("give exactly one of target or pose")
+            if self.target is not None and not self.target.strip():
+                raise ValueError("target must name an object, or leave it out and give pose")
+            if self.pose is not None:
+                if len(self.pose) != 7 or not all(math.isfinite(value) for value in self.pose):
+                    raise ValueError("pose must have seven finite numbers: [x, y, z, qw, qx, qy, qz]")
+                if math.sqrt(sum(value * value for value in self.pose[3:])) < 1e-6:
+                    raise ValueError("pose's quaternion [qw, qx, qy, qz] must not be zero")
+            return self
 
     async def run(self, ctx: NodeContext) -> Outcome:
         sam3 = ModelClient(sam3_server.DESCRIPTOR)
@@ -152,7 +181,11 @@ async def _preview(
 ) -> tuple[str, Image.Image | None]:
     """The answer to one request: its text, and the preview image, if there is anything to show."""
     body, arm, path, target = request.body, request.arm, request.image, request.target
-    heading = f"Grasp preview of {path} for {target!r}, arm {arm} of body {body}"
+    heading = (
+        f"Pose preview of {path} for arm {arm} of body {body}"
+        if request.pose is not None
+        else f"Grasp preview of {path} for {target!r}, arm {arm} of body {body}"
+    )
     try:
         robot = RobotClient(ctx.session_dir, body)
         camera = robot.read_camera(ctx.session_dir / path)
@@ -193,6 +226,9 @@ async def _preview(
     own = cv2.dilate(own, np.ones((2 * _OWN + 1,) * 2, np.uint8)).astype(bool)
     measured = np.isfinite(depth) & (depth > 0) & ~own
     gripper = Gripper(grippers[arm], 1.0)
+    if request.pose is not None:
+        return _pose_preview(request, heading, rgb, depth, cloud, measured, intrinsics, to_body, gripper)
+    assert target is not None
     try:
         found = await sam3.infer({"image": rgb, "prompt": target})
         if not len(found["scores"]):
@@ -253,6 +289,60 @@ async def _preview(
         "is. Scores only rank these grasps against each other."
     )
     return "\n".join(lines), image
+
+
+def _pose_preview(
+    request: GraspPreviewNode.Request,
+    heading: str,
+    rgb: np.ndarray,
+    depth: np.ndarray,
+    cloud: np.ndarray,
+    measured: np.ndarray,
+    intrinsics: np.ndarray,
+    to_body: np.ndarray,
+    gripper: Gripper,
+) -> tuple[str, Image.Image]:
+    """Text and image for a supplied end-effector pose: visibility, depth collision along the approach and a ghost."""
+    assert request.pose is not None
+    pose_body = pose_matrix(request.pose)
+    pose_camera = np.linalg.inv(to_body) @ pose_body
+    near = measured & (np.linalg.norm(cloud - pose_camera[:3, 3], axis=-1) < _REACH)
+    runs_into, _ = gripper.check(
+        pose_camera[None], _thinned(cloud[near]), np.empty((0, 3), dtype=float), PREGRASP
+    )
+    hits = int(runs_into[0])
+    visible = bool((gripper.raster(*depth.shape, intrinsics, pose_camera)[0] >= 0).any())
+    behind_body = pose_body.copy()
+    behind_body[:3, 3] -= PREGRASP * pose_body[:3, 0]
+    lines = [
+        f"{heading}: end-effector pose {rounded(matrix_pose(pose_body))} in body {request.body}'s frame, "
+        f"as move_ee takes it; its pregrasp {rounded(matrix_pose(behind_body))} is {PREGRASP * 100:.0f} cm behind "
+        "along the fingers, and the yellow arrow points from there to the grasp."
+    ]
+    if hits > _TOUCH:
+        lines.append(
+            f"Depth check: {hits} sampled points of what the wrist camera sees are hit by the open gripper or its "
+            f"straight {PREGRASP * 100:.0f} cm approach (more than {_TOUCH} allowed): this pose would run into "
+            "something the depth shows."
+        )
+    else:
+        lines.append(
+            f"Depth check: {hits} sampled points are hit (at most {_TOUCH} allowed): no collision is seen with what "
+            f"the wrist camera's depth shows along the straight {PREGRASP * 100:.0f} cm approach."
+        )
+    if not visible:
+        lines.append(
+            "No part of the open gripper projects inside this wrist camera image: the pose is behind it or outside it."
+        )
+    else:
+        lines.append(
+            "The open gripper is drawn as a translucent blue ghost at the pose; the yellow arrow shows the approach."
+        )
+    lines.append(
+        "Only the depth in this wrist image and this straight approach were checked: hidden points, reachability, "
+        "the rest of the arm's path and whether the fingers would close on an object are not checked."
+    )
+    return "\n".join(lines), _draw_pose(rgb, depth, intrinsics, gripper, pose_camera, visible)
 
 
 def _choose(
@@ -324,6 +414,38 @@ def _draw(
         pen.text((8, y + 6), f"{number}", fill="white", font=_FONT)
         preview.paste(Image.fromarray(drawn), (0, y + band))
     return preview
+
+
+def _draw_pose(
+    rgb: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray, gripper: Gripper, pose: np.ndarray, visible: bool
+) -> Image.Image:
+    """The wrist image with the open gripper ghost at `pose` and an arrow from the pregrasp along its x axis."""
+    if not visible:
+        return Image.fromarray(rgb.copy())
+    height, width = rgb.shape[:2]
+    canvas = cv2.resize(rgb, (width * _SCALE, height * _SCALE), interpolation=cv2.INTER_LINEAR)
+    drawn = gripper.draw(canvas, depth, intrinsics, pose)
+    scaled = intrinsics.copy()
+    scaled[:2] *= _SCALE
+    behind = pose.copy()
+    behind[:3, 3] -= PREGRASP * pose[:3, 0]
+    start = _project(behind[:3, 3], scaled, drawn.shape[1], drawn.shape[0])
+    end = _project(pose[:3, 3], scaled, drawn.shape[1], drawn.shape[0])
+    if start is not None and end is not None:
+        cv2.arrowedLine(drawn, start, end, _APPROACH, 2 * _SCALE, cv2.LINE_AA, tipLength=0.15)
+        cv2.circle(drawn, end, 4 * _SCALE, _APPROACH, -1, cv2.LINE_AA)
+    return Image.fromarray(cv2.resize(drawn, (width, height), interpolation=cv2.INTER_AREA))
+
+
+def _project(point: np.ndarray, intrinsics: np.ndarray, width: int, height: int) -> tuple[int, int] | None:
+    x, y, z = (float(value) for value in point[:3])
+    if z <= 1e-6:
+        return None
+    column = intrinsics[0, 0] * x / z + intrinsics[0, 2]
+    row = intrinsics[1, 1] * y / z + intrinsics[1, 2]
+    if not (0 <= column < width and 0 <= row < height):
+        return None
+    return round(column), round(row)
 
 
 def _thinned(points: np.ndarray) -> np.ndarray:
