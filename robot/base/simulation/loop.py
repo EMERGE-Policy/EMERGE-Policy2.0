@@ -30,7 +30,8 @@ simulation stopped by an error or Ctrl+C publishes nothing more.
 
 **History.** action.json keeps each arm's current action only, so a tick reads it in the same time however
 long the conversation runs. Every action that ends, however it ends, is added once to its body's
-history.jsonl, for debugging; nodes do not read it.
+history.jsonl. Its record names the requesting node, and an action that completed an execution also records
+the snapshot ticks on either side of it; nodes read the completed records through `RobotClient.read_history`.
 
 **Keeping bodies apart.** Every round the simulation checks each body's action.json again against the
 manifest, in case a file was written without a client: an arm the body does not own is dropped, an action type
@@ -65,6 +66,7 @@ import os
 import shutil
 import signal
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -73,7 +75,7 @@ from typing import Any
 import numpy as np
 
 from robot.base.protocol import snapshots
-from robot.base.protocol.actions import Action, ActionFile, Arm, Status
+from robot.base.protocol.actions import Action, ActionFile, Arm, Status, new_id
 from robot.base.protocol.fileio import write_json
 from robot.base.protocol.frames import pose_to_world
 from robot.base.protocol.paths import body_dir, body_path, gripper_dir, history_path, robot_dir, scene_path
@@ -197,6 +199,8 @@ class _Simulation:
         # still, and the endings are written after the snapshot that closes the execution; one failed meanwhile
         # (its run ended) is passed over then.
         self.ended: dict[str, tuple[str, str]] = {}
+        # The snapshot tick just before the execution under way, for the snapshot pair its endings record.
+        self.execution_before_tick: int | None = None
         # Writes snapshots and scenes while the clock goes on.
         self.writer = Writer()
         # Encodes the videos, when recording: a frame a tick, in real time.
@@ -287,6 +291,14 @@ class _Simulation:
                 deciding = any(arm.holder is not None and name not in pending
                                for action_file in files.values() for name, arm in action_file.arms.items())
                 actions = {} if deciding else pending
+            if actions and all(action.status == Status.PENDING for action in actions.values()):
+                # An earlier execution can be interrupted after some ticks but before its closing snapshot:
+                # a new run takes over or one of its actions is replaced. The next execution starts from this
+                # state, so publish that snapshot first; its before_tick must name a snapshot that exists.
+                if self.published != self.tick:
+                    self._publish_snapshot()
+                self.ended.clear()
+                self.execution_before_tick = self.tick
             for action in actions.values():
                 if action.status == Status.PENDING:
                     action.start()
@@ -318,15 +330,20 @@ class _Simulation:
         self.tick += 1
         tick = self.tick
         self._record()
-        self.ended.update({execution[arm]["id"]: (arm, result) for arm, result in results.items()})
+        self.ended.update(
+            {execution[arm]["id"]: (arm, result) for arm, result in results.items()}
+        )
         if set(execution) <= set(results):
             # The last of this execution ended: the snapshots go out before the endings become visible, so a
             # node that sees its action end reads the world as it is now. The writer does both, in that order.
             ended, self.ended = self.ended, {}
+            before_tick, self.execution_before_tick = self.execution_before_tick, None
+            execution_id = new_id()
 
             def end() -> None:
                 # Each result goes to the body that asked, without the names of the other bodies' arms.
                 with self.edit_all() as files:
+                    completed = []
                     for action_id, (arm, result) in ended.items():
                         body = self.manifest.body_of_arm(arm).name
                         action = files[body].arm(arm).action
@@ -335,7 +352,19 @@ class _Simulation:
                         for other in self.manifest.arms:
                             if other not in self.manifest.body(body).arms:
                                 result = result.replace(other, "another arm")
-                        self._finish(arm, action, result)
+                        completed.append((arm, action, result))
+                    counts = Counter(self.manifest.body_of_arm(arm).name for arm, _, _ in completed)
+                    for arm, action, result in completed:
+                        self._finish(
+                            arm,
+                            action,
+                            result,
+                            before_tick=before_tick,
+                            after_tick=tick,
+                            execution_id=execution_id,
+                            # Each body has its own history file; its readers can only count its own lines.
+                            execution_size=counts[self.manifest.body_of_arm(arm).name],
+                        )
                         logger.info("tick %d: %s action %s %s: %s", tick, arm, action.id, action.status, result)
 
             self._publish_snapshot(then=end)
@@ -418,13 +447,28 @@ class _Simulation:
             logger.exception("saving the scene at tick %d failed; robot/scene keeps the previous one", self.tick)
             temporary.unlink(missing_ok=True)
 
-    def _finish(self, arm: str, action: Action, result: str) -> None:
+    def _finish(
+        self,
+        arm: str,
+        action: Action,
+        result: str,
+        *,
+        before_tick: int | None = None,
+        after_tick: int | None = None,
+        execution_id: str | None = None,
+        execution_size: int | None = None,
+    ) -> None:
         """End `arm`'s `action` with `result`, and add it to its body's history.jsonl: every action that ends
         goes through here, once."""
         started = self.started.pop(action.id, None)
         action.end(result, None if started is None else round((time.monotonic() - started) * 1000))
+        action.before_tick = before_tick
+        action.after_tick = after_tick
         self.seen.pop(arm, None)
         # Only this process adds to history.jsonl, and only adds lines: no lock.
         history = history_path(self.folders[self.manifest.body_of_arm(arm).name])
+        record = {"arm": arm, **action.to_json()}
+        if execution_id is not None:
+            record.update(execution_id=execution_id, execution_size=execution_size)
         with history.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"arm": arm, **action.to_json()}, ensure_ascii=False) + "\n")
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")

@@ -20,9 +20,10 @@ Whether it failed follows from the sentence (`status_of`).
 
 An arm keeps its **current** action only: the one it is doing, or the one it did last. A new action takes
 its place, so the file stays the same size however long a conversation runs, and each tick reads it in the
-same time. What was done before is not for the nodes: the simulation writes every action that ends, once,
-to the body's history.jsonl, for whoever debugs. Only the simulation writes it, and only adds lines, so it
-takes no lock and is not read on any tick.
+same time. The simulation writes every action that ends, once, to the body's history.jsonl: the record keeps
+the requesting node and, for an action that completed an execution, the snapshot pair around it. A node reads
+the completed records through `RobotClient.read_history`, not on the simulation's tick. Only the simulation
+writes the file, and only adds lines, so it takes no lock.
 
 The **holder** of an arm is the node of a run that has it to itself: while it holds the arm and the arm has
 no action, the simulation waits for it. A holder of another run than the one being served counts as nobody.
@@ -112,6 +113,11 @@ class Action:
     result: str | None = None
     finished_at: str | None = None
     duration_ms: int | None = None
+    # The node within `run` that sent it, and the snapshots on either side of the execution that carried it out.
+    # History records written before these fields existed leave them out.
+    node: str | None = None
+    before_tick: int | None = None
+    after_tick: int | None = None
 
     def __post_init__(self) -> None:
         # A status read from a file becomes a Status.
