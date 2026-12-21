@@ -24,7 +24,11 @@ MAX_WAIT = 300
 
 @tool
 async def send_to_node(
-    ctx: TurnContext[NodeAgentDeps], node: str, request: dict[str, Any] | None = None, text: str = ""
+    ctx: TurnContext[NodeAgentDeps],
+    node: str,
+    request: dict[str, Any] | None = None,
+    text: str = "",
+    tick: int | None = None,
 ) -> str:
     """Send a message to a node connected to you, without waiting for its answer: what it sends back comes as a
     message headed [From <node>], between your calls, often within seconds. The note headed [Connected to you] says
@@ -41,8 +45,10 @@ async def send_to_node(
         node: The node to send to, as [Connected to you] names it.
         request: The request, with the fields its entry in [Connected to you] lists; for a node that takes requests.
         text: Words for the node, if it reads them.
+        tick: Optional observation tick the message is about, when it comes from a snapshot or a message
+            that named one. It is not the delivery time; omit it for a message not about an observation.
     """
-    await ctx.deps.node.send_message(node, text=text, data=request)
+    await ctx.deps.node.send_message(node, text=text, data=request, tick=tick)
     return f"sent to {node}; what it sends back comes as a message headed [From {node}]"
 
 

@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field
 from model_services import ModelClient, ServiceError, graspnet_server, sam3_server
 from robot import RobotClient, RobotError
 from robot.base.protocol.frames import matrix_pose, pose_matrix
-from robot.base.protocol.paths import snapshot_tick
+from robot.base.protocol.paths import body_dir, robot_dir, snapshot_tick
 
 from emerge.exceptions import NodeError
 from emerge.graph.node import Node, NodeContext, Outcome
@@ -125,7 +125,8 @@ class GraspPreviewNode(Node):
         answered = 0
         try:
             async for message in ctx.iter_messages():
-                text, image = await _preview(ctx, self.Request.model_validate(message.data), sam3, graspnet)
+                request = self.Request.model_validate(message.data)
+                text, image = await _preview(ctx, request, sam3, graspnet)
                 refs = []
                 if image is not None:
                     ref = Ref(
@@ -136,7 +137,9 @@ class GraspPreviewNode(Node):
                     image.save(folder / "preview.png")
                     refs.append(ref)
                 try:
-                    await ctx.send_message(message.sender, text=text, refs=refs)
+                    await ctx.send_message(
+                        message.sender, text=text, refs=refs, tick=_source_tick(ctx.session_dir, request)
+                    )
                 except NodeError:
                     # The node that asked has ended meanwhile, or was disconnected: nothing is left to take the answer.
                     continue
@@ -145,6 +148,14 @@ class GraspPreviewNode(Node):
             await sam3.close()
             await graspnet.close()
         return Outcome("done", f"answered {answered} request(s); every node connected to it has ended")
+
+
+def _source_tick(session_dir: Path, request: GraspPreviewNode.Request) -> int | None:
+    """The snapshot tick of the request's image, when it is one of that body's; none otherwise."""
+    image = Path(request.image)
+    if not image.is_absolute():
+        image = session_dir / image
+    return snapshot_tick(body_dir(robot_dir(session_dir), request.body).resolve(), image.resolve())
 
 
 async def _preview(

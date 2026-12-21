@@ -49,7 +49,7 @@ from emerge.agent.tool import Toolset
 from emerge.events import Event, EventType
 from emerge.exceptions import NodeError, StopRequested
 from emerge.graph.node import MAIN_AGENT_ID, NodeContext, Outcome
-from emerge.graph.messages import Peer
+from emerge.graph.messages import NodeMessage, Peer
 from emerge.models.types import Message
 from emerge.nodes.deps import NodeAgentDeps
 from emerge.nodes.robot_agent.tools import finish, main_agent, nodes
@@ -62,6 +62,15 @@ SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 
 # How often a turn at work looks whether the node is to stop, in seconds.
 _STOP_POLL = 0.2
+
+
+def _incoming_text(message: NodeMessage) -> str:
+    """A message as the robot agent reads it, with its optional source observation tick beside the heading."""
+    head = "[Message from the main agent]" if message.sender == MAIN_AGENT_ID else f"[From {message.sender}]"
+    if message.tick is not None:
+        head += f" [source tick {message.tick}]"
+    data = "" if message.data is None else "\n" + json.dumps(message.data, ensure_ascii=False)
+    return f"{head}\n{message.text}{data}"
 
 
 class RobotAgent:
@@ -170,8 +179,7 @@ class RobotAgent:
                 Event(type=EventType.AGENT_MESSAGE, run_id=ctx.run_id, payload={"role": "user", "text": note})
             )
         for message in await self.node.take_messages():
-            head = "[Message from the main agent]" if message.sender == MAIN_AGENT_ID else f"[From {message.sender}]"
-            data = "" if message.data is None else "\n" + json.dumps(message.data, ensure_ascii=False)
+            text = _incoming_text(message)
             # The images its refs hold, named as the model reads images: relative to the conversation's folder.
             images = [
                 path.relative_to(self.node.session_dir).as_posix()
@@ -179,4 +187,4 @@ class RobotAgent:
                 for path in sorted(self.node.ref_dir(ref).iterdir())
                 if path.suffix.lower() in IMAGE_SUFFIXES
             ]
-            self.history.append_messages_to_current_turn(Message.user(f"{head}\n{message.text}{data}", images=images))
+            self.history.append_messages_to_current_turn(Message.user(text, images=images))

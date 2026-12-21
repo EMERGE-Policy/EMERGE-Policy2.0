@@ -169,6 +169,7 @@ def _exchange(role: str, peer: str, what: str, payload: dict[str, Any], at: floa
         "text": payload.get("text", ""),
         "data": payload.get("data"),
         "refs": payload.get("refs", []),
+        "tick": payload.get("tick"),
         "time": at,
     }
 
@@ -190,9 +191,9 @@ def entry_heading(entry: Entry) -> str:
         case "input":
             return "⇐ input"
         case "received":
-            return f"⇐ {entry['peer']} · {entry['what']}"
+            return f"⇐ {entry['peer']} · {entry['what']}" + _tick_suffix(entry)
         case "sent":
-            return f"⇒ {entry['peer']} · {entry['what']}"
+            return f"⇒ {entry['peer']} · {entry['what']}" + _tick_suffix(entry)
         case "log":
             level = "" if entry["level"] == "INFO" else f"{entry['level']} "
             first = entry["message"].partition("\n")[0]
@@ -203,6 +204,10 @@ def entry_heading(entry: Entry) -> str:
             return f"◇ {entry['text']}"
         case _:
             return "event"
+
+
+def _tick_suffix(entry: Entry) -> str:
+    return "" if entry.get("tick") is None else f" · tick {entry['tick']}"
 
 
 def entry_body(entry: Entry) -> str:

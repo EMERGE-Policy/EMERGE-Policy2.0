@@ -137,12 +137,15 @@ class NodeContext(Protocol):
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
+        tick: int | None = None,
     ) -> NodeMessage:
         """Send a message to `to`, a node connected to this one, and return it as stamped.
 
         One sent to a node that has not started waits for it, and reaches it first thing once it runs:
         what a node hands on to the one that carries on after it. Raises NodeError when `to` is not
         connected to this node, has ended, or takes requests (`Node.Request`) and `data` is not one.
+        `tick` optionally names the observation the message is about; it is separate from the delivery
+        `content_time` the bus stamps.
         """
         ...
 

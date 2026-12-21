@@ -392,9 +392,10 @@ class Supervisor:
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
+        tick: int | None = None,
     ) -> NodeMessage:
         """Deliver a main-agent message to the node's current instance; refused once the node has ended."""
-        _, message, _ = await self.deliver(node_id, text=text, data=data, refs=refs)
+        _, message, _ = await self.deliver(node_id, text=text, data=data, refs=refs, tick=tick)
         return message
 
     async def deliver(
@@ -405,6 +406,7 @@ class Supervisor:
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
         sender: NodeProcess | None = None,
+        tick: int | None = None,
     ) -> tuple[NodeRuntimeState, NodeMessage, bool]:
         """Hand a message to the node's current instance: the main agent's, or, with `sender`, one from that
         node process. Also tells which instance got it and whether it waits for that one to start.
@@ -454,6 +456,7 @@ class Supervisor:
                 text=text,
                 data=data,
                 refs=refs,
+                tick=tick,
             )
             return record, message, queued
 

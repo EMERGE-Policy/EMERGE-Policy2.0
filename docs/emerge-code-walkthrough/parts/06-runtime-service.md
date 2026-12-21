@@ -140,7 +140,7 @@
 | `NodeView` | `node_id, instance_id, type, description, state, outcome, reason, error, acts_on_environment` | frozen |
 | `RunStatusReport` | `run: Run, nodes, pending_asks, graph_file: GraphFileStatus` | frozen |
 | `NodeDetail` | `node, params, code, snapshot, artifacts_dir, replacements, instances` | `artifacts_dir` 为 `runs/<run>/nodes/<node>/<instance>` |
-| `NodeDelivery` | `node_id, instance_id, seq, content_time, queued` | `seq` 按实例编号 |
+| `NodeDelivery` | `node_id, instance_id, seq, content_time, tick, queued` | `seq` 按实例编号；`tick` 是发送方给的可选来源观测拍号 |
 
 ### 锁与并发
 

@@ -89,6 +89,8 @@ class NodeDelivery(BaseModel):
     instance_id: str
     seq: int
     content_time: int
+    # The source observation tick the message named, if any; None for one not about an observation.
+    tick: int | None = None
     # The instance has not started: it gets the message, kept in Storage until then, when it does.
     queued: bool
 
@@ -251,12 +253,20 @@ class RuntimeService:
         text: str | None = None,
         data: Mapping[str, Any] | None = None,
         refs: Iterable[Ref] = (),
+        tick: int | None = None,
     ) -> NodeDelivery:
         """Hand a message to the node's current instance; refused, with its state, once it has ended."""
         handle = self._open_handle(run_id)
-        record, message, queued = await handle.supervisor.deliver(node_id, text=text, data=data, refs=refs)
+        record, message, queued = await handle.supervisor.deliver(
+            node_id, text=text, data=data, refs=refs, tick=tick
+        )
         return NodeDelivery(
-            node_id=node_id, instance_id=record.instance_id, seq=message.seq, content_time=message.content_time, queued=queued
+            node_id=node_id,
+            instance_id=record.instance_id,
+            seq=message.seq,
+            content_time=message.content_time,
+            tick=message.tick,
+            queued=queued,
         )
 
     # -- looking --------------------------------------------------------------------
