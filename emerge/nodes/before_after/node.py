@@ -36,9 +36,11 @@ _LIFT_METRES = 0.02
 
 @dataclass(frozen=True, slots=True)
 class _Contact:
-    """Last tick of contact and whether the surface has already followed a lift."""
+    """The latest contiguous tick and the fixed reference for the whole grasp."""
 
     tick: int
+    reference_tick: int
+    pose: list[float]
     raised: bool
 
 
@@ -124,27 +126,46 @@ def _compare(
         text += f" Failed action: {action.result}"
 
     # A lift often follows a separate close. Never carry contact across a gap or an explicit release.
-    contiguous = prior is not None and prior.tick == first and old["gripper"] > _EMPTY_LIMIT
-    continuing = contiguous and command is None
-    contact = completed and (grip == "possible contact" or continuing)
-    raised = contiguous and prior is not None and prior.raised
+    if prior is not None and (prior.tick != first or old["gripper"] <= _EMPTY_LIMIT):
+        prior = None
+    contact = completed and (grip == "possible contact" or (prior is not None and command is None))
+    # A combined close-and-lift only has a pre-lift image at the start of the action.
+    if prior is not None:
+        reference, pose = prior.reference_tick, prior.pose
+    elif end[2] > start[2]:
+        reference, pose = first, start
+    else:
+        reference, pose = last, end
+    raised = prior is not None and prior.raised
+    rise = end[2] - pose[2]
     lift: dict[str, Any] | None = None
-    if contact and (raised or end[2] - start[2] >= _LIFT_METRES):
-        lift = {"status": "uncertain", "phase": "after lift" if raised else "lift"}
+    if contact and (raised or rise >= _LIFT_METRES - 1e-9):
+        lift = {"status": "uncertain", "phase": "after lift" if raised else "lift",
+                "reference_tick": reference, "rise_cm": round(100 * rise, 3)}
         data["lift"] = lift
     previous, current = robot.read_observation(first), robot.read_observation(last)
     if previous is None or current is None:
         view = "Missing observation, object change unknown."
     else:
         output.parent.mkdir(parents=True, exist_ok=True)
-        view = compare_view(session_dir, previous, current, start, end, output, lift=lift)
+        view = compare_view(session_dir, previous, current, start, end, output,
+                            lift=lift if reference == first else None)
+    # Keep the annotated pair local to the action. Only the lift residual spans several actions.
+    if lift is not None and reference != first and current is not None:
+        anchor = robot.read_observation(reference)
+        if anchor is not None:
+            compare_view(session_dir, anchor, current, pose, end, None, lift=lift)
     if lift is not None:
         if new["gripper"] <= _EMPTY_LIMIT:
             lift["status"] = "possible slip or missed grasp"
-        text += f" Lift check: {lift['status']} (visual cue only)."
-        contact = lift["status"] == "follows"
+        text += f" Lift from tick {reference} ({rise * 100:+.2f} cm): {lift['status']} (visual cue only)."
+        # A missed initial lift can be checked again as the arm rises. A slip ends a confirmed hold.
+        contact = lift["status"] == "follows" or (
+            not raised and "residual_cm" in lift and new["gripper"] > _EMPTY_LIMIT
+        )
+        raised = lift["status"] == "follows"
     if contacts is not None and contact:
-        contacts[key] = _Contact(last, lift is not None)
+        contacts[key] = _Contact(last, reference, pose, raised)
     return f"{text} {view}", data
 
 

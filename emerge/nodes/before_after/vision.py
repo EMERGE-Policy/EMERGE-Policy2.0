@@ -24,6 +24,9 @@ _DEPTH_CHANGE = 0.01
 _RGB_CHANGE = 30
 # Maximum disagreement between the two 3-D translations during a lift, in metres.
 _LIFT_TOLERANCE = 0.015
+# Allow small calibration offsets in the image plane and along the optical axis, in metres.
+_SEARCH_RADIUS = 0.01
+_HAND_DEPTH_GAP = 0.04
 # Panel and annotation colours in RGB.
 _BACKGROUND = (19, 32, 48)
 _GRIPPER = (64, 232, 224)
@@ -40,12 +43,14 @@ class _Track:
 
 
 def compare_view(
-    session_dir: Path, before: dict[str, Any], after: dict[str, Any], start: list[float], end: list[float], output: Path,
+    session_dir: Path, before: dict[str, Any], after: dict[str, Any], start: list[float], end: list[float],
+    output: Path | None,
     *, lift: dict[str, Any] | None = None,
 ) -> str:
-    """Summarise local changes and save an annotated pair to `output` when a common fixed view is available."""
+    """Compare a fixed view. A lift-only reference comparison leaves the action image untouched."""
     cameras = before["cameras"]
     common = [name for name in cameras if name in after["cameras"]]
+    selected = None
     for name in sorted(common, key=lambda n: not (cameras[n]["depth"] and after["cameras"][n]["depth"])):
         first, last = cameras[name], after["cameras"][name]
         if not all(np.allclose(first[k], last[k], atol=1e-5, rtol=0) for k in ("intrinsics", "extrinsics")):
@@ -75,6 +80,7 @@ def compare_view(
         rgb = f"RGB {changed.mean():.1%} changed"
         depth = "depth unavailable"
         shift = None
+        track = None
         a, b = (_depth(session_dir, view["depth"], (height, width)) for view in (first, last))
         if a is not None and b is not None:
             a, b = a[area], b[area]
@@ -95,10 +101,20 @@ def compare_view(
         if shift is not None:
             motion = f"foreground shift ({shift[0]:+d}, {shift[1]:+d}) px"
         travel = float(np.linalg.norm(local[1] - local[0]) * 100)
-        _draw(images, (before["tick"], after["tick"]), pixels, travel, (x, y), changed, (rgb, depth, motion), output)
         caveat = " (may include gripper)" if shift is not None else ""
-        return f"{name} near gripper: {rgb}, {depth}, {motion}{caveat}."
-    return "No common fixed view with readable images and both gripper centres in bounds. Object motion unknown."
+        # Keep the first usable comparison as a fallback if every fixed camera is occluded.
+        reliable = track is not None and (track.translation is not None or (lift is None and shift is not None))
+        if selected is None or reliable:
+            summary = f"{name} near gripper: {rgb}, {depth}, {motion}{caveat}."
+            selected = summary, images, pixels, travel, (x, y), changed, (rgb, depth, motion)
+        if reliable:
+            break
+    if selected is None:
+        return "No common fixed view with readable images and both gripper centres in bounds. Object motion unknown."
+    summary, images, pixels, travel, origin, changed, labels = selected
+    if output is not None:
+        _draw(images, (before["tick"], after["tick"]), pixels, travel, origin, changed, labels, output)
+    return summary
 
 
 def _depth(session_dir: Path, path: str | None, shape: tuple[int, int]) -> np.ndarray | None:
@@ -113,6 +129,28 @@ def _depth(session_dir: Path, path: str | None, shape: tuple[int, int]) -> np.nd
     return depth if depth.shape == shape else None
 
 
+def _seed(
+    depth: np.ndarray, cx: int, cy: int, hand_depth: float, focal: float,
+) -> tuple[int, int] | None:
+    """Recover a small projection error only when a single nearby surface has support at finger depth."""
+    level = depth[cy, cx]
+    if level > 0 and abs(level - hand_depth) <= _HAND_DEPTH_GAP:
+        return cx, cy
+    radius = max(2, round(_SEARCH_RADIUS * focal / hand_depth))
+    rows, cols = np.ogrid[:depth.shape[0], :depth.shape[1]]
+    distance = (rows - cy) ** 2 + (cols - cx) ** 2
+    nearby = (distance <= radius ** 2) & (np.abs(depth - hand_depth) <= _HAND_DEPTH_GAP) & (depth > 0)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(nearby.astype(np.uint8))
+    candidates = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= 8) + 1
+    if len(candidates) == 1:
+        y, x = np.unravel_index(np.argmin(np.where(labels == candidates[0], distance, np.inf)), depth.shape)
+        return int(x), int(y)
+    # A surface behind the fingers may still support a 2-D slide. Never use it as lift evidence.
+    if not nearby.any() and np.isfinite(level) and level > hand_depth:
+        return cx, cy
+    return None
+
+
 def _track(
     old: np.ndarray, new: np.ndarray, delta: np.ndarray, depth: np.ndarray, last: np.ndarray,
     centre: np.ndarray, origin: tuple[int, int], intrinsics: np.ndarray, hand_depth: float,
@@ -123,16 +161,26 @@ def _track(
     neighbour must never take over if the selected patch stays still or disappears behind a finger.
     """
     cx, cy = centre - origin
-    level = depth[cy, cx]
-    if not np.isfinite(level) or level <= 0:
+    seed = _seed(depth, cx, cy, hand_depth, intrinsics[0, 0])
+    if seed is None:
         return None
+    cx, cy = seed
+    level = depth[cy, cx]
     surface = (np.abs(depth - level) <= _DEPTH_CHANGE).astype(np.uint8)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(surface)
     index = labels[cy, cx]
+    moving = labels == index
+    # Separate touching objects of different colours without splitting off small texture marks.
+    colour = np.abs(old.astype(np.int16) - old[cy, cx]).max(axis=2) <= 60
+    if np.count_nonzero(moving & ~colour) >= 64:
+        _, parts, boxes, _ = cv2.connectedComponentsWithStats((moving & colour).astype(np.uint8))
+        part = parts[cy, cx]
+        if boxes[part, cv2.CC_STAT_AREA] >= 64:
+            moving = parts == part
+            stats, index = boxes, part
     x, y, width, height, size = stats[index]
     if not 64 <= size < 0.8 * depth.size or min(width, height) < 4:
         return None
-    moving = labels == index
     x0, y0 = max(0, x - 4), max(0, y - 4)
     patch = old[y0:y + height + 4, x0:x + width + 4]
     if patch.std(axis=(0, 1)).max() < 8:
@@ -161,14 +209,15 @@ def _track(
     # A pure lift along the optical axis can have zero pixel shift. Estimate its depth independently.
     values = last[rows + dv, cols + du]
     values = values[np.isfinite(values) & (values > 0)]
-    if len(values) < 0.8 * size or abs(level - hand_depth) > 0.04:
+    if len(values) < 0.8 * size or abs(level - hand_depth) > _HAND_DEPTH_GAP:
         return _Track(shift, None)
     z = float(np.median(values))
     if np.count_nonzero(np.abs(values - z) <= _DEPTH_CHANGE) < 0.8 * size:
         return _Track(shift, None)
     if (du or dv) and shift is None:
         return _Track(None, None)
-    uv = np.array([centre, centre + (du, dv)])
+    point = np.array(seed) + origin
+    uv = np.array([point, point + (du, dv)])
     rays = (uv - intrinsics[:2, 2]) / intrinsics.diagonal()[:2]
     points = np.column_stack((rays, np.ones(2))) * np.array([[level], [z]])
     return _Track(shift, points[1] - points[0])
