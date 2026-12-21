@@ -30,7 +30,7 @@ simulation stopped by an error or Ctrl+C publishes nothing more.
 
 **History.** action.json keeps each arm's current action only, so a tick reads it in the same time however
 long the conversation runs. Every action that ends, however it ends, is added once to its body's
-history.jsonl, for debugging; nodes do not read it.
+history.jsonl. Its sender and snapshot ticks let a comparison node follow actions across replacements.
 
 **Keeping bodies apart.** Every round the simulation checks each body's action.json again against the
 manifest, in case a file was written without a client: an arm the body does not own is dropped, an action type
@@ -289,6 +289,8 @@ class _Simulation:
                 actions = {} if deciding else pending
             for action in actions.values():
                 if action.status == Status.PENDING:
+                    # An action queued during another execution starts at that execution's closing snapshot.
+                    action.before_tick = self.tick
                     action.start()
                     self.started[action.id] = time.monotonic()
             execution = {}
@@ -335,6 +337,8 @@ class _Simulation:
                         for other in self.manifest.arms:
                             if other not in self.manifest.body(body).arms:
                                 result = result.replace(other, "another arm")
+                        # Arms that finished early share the closing snapshot with the last arm to finish.
+                        action.after_tick = tick
                         self._finish(arm, action, result)
                         logger.info("tick %d: %s action %s %s: %s", tick, arm, action.id, action.status, result)
 

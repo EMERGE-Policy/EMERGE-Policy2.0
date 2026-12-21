@@ -181,7 +181,7 @@ class RobotClient:
     def read_action(self, arm: str) -> dict[str, Any] | None:
         """The arm's current action, or the last one it did, with its status and result; None when it has had none.
 
-        Only the current one: the actions before it are in the body's history.jsonl, for debugging, not for nodes.
+        Only the current one: earlier actions are in the body's history.jsonl.
         """
         self._own_arm(arm)
         action = ActionFile.read(self.folder).arm(arm).action
@@ -246,7 +246,7 @@ class RobotClient:
                 self._refuse_if_held(arm, entry)
                 self._refuse_if_busy(arm, entry)
                 ids[arm] = new_id()
-                entry.action = Action(id=ids[arm], run=self.run, action_type=action["action_type"],
+                entry.action = Action(id=ids[arm], run=self.run, node=self.node, action_type=action["action_type"],
                                       parameters=dict(action.get("parameters", {})))
         return ids
 
