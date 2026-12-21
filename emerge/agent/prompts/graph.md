@@ -22,7 +22,9 @@
   serve two ends. A node works for another: place a grasp_preview beside a robot_agent that is to grasp
   something and connect the two, and the robot_agent asks it for grasp previews when it wants them, the answers
   coming into its conversation; a node that takes requests listens only to the nodes connected to it, and you
-  send it nothing. And a node hands over to the one after it: connect the node that takes over to the one
+  send it nothing. A node can also report without being asked: place an action_review beside a robot_agent working
+  the same body and connect the two, and it sends the agent a short before/after summary and an annotated image
+  after each snapshot. And a node hands over to the one after it: connect the node that takes over to the one
   before it, and before ending, the one before hands it what it found, even if the one taking over has not
   started yet: the message waits for it. A connection is written in the `connected` list of either node in the
   graph file; a node that has ended cannot change, so a connection to it is written on the new node.
