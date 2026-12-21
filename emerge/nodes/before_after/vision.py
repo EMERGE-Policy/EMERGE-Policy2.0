@@ -6,6 +6,7 @@ is a motion cue, not an object identity: the arm itself can move through the sam
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from zipfile import BadZipFile
 
@@ -21,6 +22,8 @@ _MARGIN = 0.07
 _DEPTH_CHANGE = 0.01
 # A change in any colour channel, above typical JPEG noise.
 _RGB_CHANGE = 30
+# Maximum disagreement between the two 3-D translations during a lift, in metres.
+_LIFT_TOLERANCE = 0.015
 # Panel and annotation colours in RGB.
 _BACKGROUND = (19, 32, 48)
 _GRIPPER = (64, 232, 224)
@@ -28,8 +31,17 @@ _CHANGE = (255, 177, 65)
 _FONT = ImageFont.load_default(size=20)
 
 
+@dataclass(frozen=True, slots=True)
+class _Track:
+    """Translation of a uniquely matched surface in pixels and camera coordinates (metres)."""
+
+    pixels: tuple[int, int] | None
+    translation: np.ndarray | None
+
+
 def compare_view(
-    session_dir: Path, before: dict[str, Any], after: dict[str, Any], start: list[float], end: list[float], output: Path
+    session_dir: Path, before: dict[str, Any], after: dict[str, Any], start: list[float], end: list[float], output: Path,
+    *, lift: dict[str, Any] | None = None,
 ) -> str:
     """Summarise local changes and save an annotated pair to `output` when a common fixed view is available."""
     cameras = before["cameras"]
@@ -70,7 +82,13 @@ def compare_view(
             if valid.any():
                 delta = np.subtract(b, a, out=np.zeros_like(a), where=valid)
                 depth = f"depth {(np.abs(delta[valid]) > _DEPTH_CHANGE).mean():.1%} of valid"
-                shift = _shift(old, new, delta, a)
+                track = _track(old, new, delta, a, b, pixels[0].astype(int), (x, y), intrinsics, local[0, 2])
+                if track is not None:
+                    shift = track.pixels
+                    if lift is not None and track.translation is not None:
+                        error = float(np.linalg.norm(track.translation - (local[1] - local[0])))
+                        lift["residual_cm"] = round(error * 100, 2)
+                        lift["status"] = "follows" if error <= _LIFT_TOLERANCE else "possible slip or missed grasp"
                 changed |= np.abs(delta) > _DEPTH_CHANGE
 
         motion = "no visible change" if not changed.any() else "object motion uncertain"
@@ -95,43 +113,65 @@ def _depth(session_dir: Path, path: str | None, shape: tuple[int, int]) -> np.nd
     return depth if depth.shape == shape else None
 
 
-def _shift(old: np.ndarray, new: np.ndarray, delta: np.ndarray, depth: np.ndarray) -> tuple[int, int] | None:
-    """Image displacement of a patch that left and appeared closer than the old background elsewhere.
+def _track(
+    old: np.ndarray, new: np.ndarray, delta: np.ndarray, depth: np.ndarray, last: np.ndarray,
+    centre: np.ndarray, origin: tuple[int, int], intrinsics: np.ndarray, hand_depth: float,
+) -> _Track | None:
+    """Follow the surface at the initial finger centre. A second match makes the identity ambiguous.
 
-    Comparing centroids of the two change masks would overestimate short moves when the silhouettes overlap.
-    Grow the departing strip to include the connected surface at its old depth. Match that patch including
-    its edge, and require a new foreground region at the destination.
+    Use the original surface even for a short slide where only a narrow strip has left. A larger moving
+    neighbour must never take over if the selected patch stays still or disappears behind a finger.
     """
-    left = (delta > _DEPTH_CHANGE).astype(np.uint8)
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(left)
-    if count < 2:
+    cx, cy = centre - origin
+    level = depth[cy, cx]
+    if not np.isfinite(level) or level <= 0:
         return None
-    index = 1 + stats[1:, cv2.CC_STAT_AREA].argmax()
-    x, y, width, height, size = stats[index]
-    if size < 64 or min(width, height) < 4:
-        return None
-    # For short slides, the destination of the departing strip alone is still inside the old silhouette.
-    moving = labels == index
-    level = np.median(depth[moving])
     surface = (np.abs(depth - level) <= _DEPTH_CHANGE).astype(np.uint8)
-    _, regions, boxes, _ = cv2.connectedComponentsWithStats(surface)
-    region = np.bincount(regions[moving]).argmax()
-    if region and boxes[region, cv2.CC_STAT_AREA] < 0.8 * depth.size:
-        x, y, width, height, _ = boxes[region]
-        moving = regions == region
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(surface)
+    index = labels[cy, cx]
+    x, y, width, height, size = stats[index]
+    if not 64 <= size < 0.8 * depth.size or min(width, height) < 4:
+        return None
+    moving = labels == index
     x0, y0 = max(0, x - 4), max(0, y - 4)
     patch = old[y0:y + height + 4, x0:x + width + 4]
     if patch.std(axis=(0, 1)).max() < 8:
         return None
     scores = cv2.matchTemplate(new, patch, cv2.TM_CCOEFF_NORMED)
     _, score, _, (u, v) = cv2.minMaxLoc(scores)
+    if score < 0.8:
+        return None
+    # A lookalike in either image can exchange places with the target. Ignore the peak's own neighbourhood.
+    rx, ry = max(2, width // 2), max(2, height // 2)
+    original = cv2.matchTemplate(old, patch, cv2.TM_CCOEFF_NORMED)
+    for response, a, b, best in ((scores, u, v, score), (original, x0, y0, 1.0)):
+        response[max(0, b-ry):b+ry+1, max(0, a-rx):a+rx+1] = -1
+        if response.max() >= best - 0.05:
+            return None
     du, dv = int(u - x0), int(v - y0)
-    if score < 0.8 or (du == 0 and dv == 0):
-        return None
     rows, cols = np.where(moving)
-    if np.count_nonzero(delta[rows + dv, cols + du] < -_DEPTH_CHANGE) < 0.5 * size:
-        return None
-    return du, dv
+    arrival = delta[rows + dv, cols + du] < -_DEPTH_CHANGE
+    _, _, strips, _ = cv2.connectedComponentsWithStats((moving & (delta > _DEPTH_CHANGE)).astype(np.uint8))
+    shift = None
+    for _, _, w, h, area in strips[1:]:
+        if min(w, h) >= 4 and area >= 64 and (du or dv) and arrival.sum() >= 0.5 * area:
+            shift = (du, dv)
+            break
+
+    # A pure lift along the optical axis can have zero pixel shift. Estimate its depth independently.
+    values = last[rows + dv, cols + du]
+    values = values[np.isfinite(values) & (values > 0)]
+    if len(values) < 0.8 * size or abs(level - hand_depth) > 0.04:
+        return _Track(shift, None)
+    z = float(np.median(values))
+    if np.count_nonzero(np.abs(values - z) <= _DEPTH_CHANGE) < 0.8 * size:
+        return _Track(shift, None)
+    if (du or dv) and shift is None:
+        return _Track(None, None)
+    uv = np.array([centre, centre + (du, dv)])
+    rays = (uv - intrinsics[:2, 2]) / intrinsics.diagonal()[:2]
+    points = np.column_stack((rays, np.ones(2))) * np.array([[level], [z]])
+    return _Track(shift, points[1] - points[0])
 
 
 def _draw(

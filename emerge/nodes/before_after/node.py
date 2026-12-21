@@ -30,6 +30,16 @@ logger = logging.getLogger(__name__)
 
 # A RoboDojo X5 closes on air at about 0.19. Only a command below that stop tests for contact.
 _EMPTY_LIMIT = 0.20
+# Minimum increase in body Z to start checking whether a contacted surface follows a lift.
+_LIFT_METRES = 0.02
+
+
+@dataclass(frozen=True, slots=True)
+class _Contact:
+    """Last tick of contact and whether the surface has already followed a lift."""
+
+    tick: int
+    raised: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,16 +84,21 @@ def _motion(start: list[float], end: list[float]) -> tuple[float, float]:
     return float(100 * np.linalg.norm(a[:3] - b[:3])), float(np.degrees(2 * np.arccos(min(1.0, cosine))))
 
 
-def _compare(session_dir: Path, pair: _Pair, output: Path) -> tuple[str, dict[str, Any]]:
+def _compare(
+    session_dir: Path, pair: _Pair, output: Path, contacts: dict[tuple[str, str, str], _Contact] | None = None,
+) -> tuple[str, dict[str, Any]]:
     """Read exactly the recorded snapshots. Keep state measurements even if no view can be compared."""
     arm, action = pair.arm, pair.action
     robot = RobotClient(session_dir, pair.body)
     first, last = action.before_tick, action.after_tick
+    assert first is not None and last is not None and action.node is not None
     data: dict[str, Any] = {
         "body": pair.body, "arm": arm, "action_id": action.id, "before_tick": first, "after_tick": last,
         "status": action.status.value,
     }
     label = f"{action.action_type} on {pair.body}/{arm}, ticks {first} -> {last}"
+    key = (pair.body, arm, action.node)
+    prior = contacts.pop(key, None) if contacts is not None else None
     before, after = robot.read_state(first), robot.read_state(last)
     if before is None or after is None or arm not in before["arms"] or arm not in after["arms"]:
         return f"{label}: missing arm state, comparison unavailable.", data
@@ -108,11 +123,28 @@ def _compare(session_dir: Path, pair: _Pair, output: Path) -> tuple[str, dict[st
     elif not completed:
         text += f" Failed action: {action.result}"
 
+    # A lift often follows a separate close. Never carry contact across a gap or an explicit release.
+    contiguous = prior is not None and prior.tick == first and old["gripper"] > _EMPTY_LIMIT
+    continuing = contiguous and command is None
+    contact = completed and (grip == "possible contact" or continuing)
+    raised = contiguous and prior is not None and prior.raised
+    lift: dict[str, Any] | None = None
+    if contact and (raised or end[2] - start[2] >= _LIFT_METRES):
+        lift = {"status": "uncertain", "phase": "after lift" if raised else "lift"}
+        data["lift"] = lift
     previous, current = robot.read_observation(first), robot.read_observation(last)
     if previous is None or current is None:
-        return text + " Missing observation, object change unknown.", data
-    output.parent.mkdir(parents=True, exist_ok=True)
-    view = compare_view(session_dir, previous, current, start, end, output)
+        view = "Missing observation, object change unknown."
+    else:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        view = compare_view(session_dir, previous, current, start, end, output, lift=lift)
+    if lift is not None:
+        if new["gripper"] <= _EMPTY_LIMIT:
+            lift["status"] = "possible slip or missed grasp"
+        text += f" Lift check: {lift['status']} (visual cue only)."
+        contact = lift["status"] == "follows"
+    if contacts is not None and contact:
+        contacts[key] = _Contact(last, lift is not None)
     return f"{text} {view}", data
 
 
@@ -123,7 +155,7 @@ class BeforeAfterNode(Node):
     description = (
         "Connect to robot_agent nodes from the start. Automatically compares each operator's own actions in "
         "this run, sending measured motion, move_ee target error, finger readings and local scene changes with "
-        "paired views when available. Gripper readings suggest contact, not a secure grasp. Takes no requests, "
+        "paired views when available. Contact and lift consistency are only clues. Takes no requests, "
         "uses no model, moves nothing and ends when all connected operators have ended."
     )
     outcomes = ("done",)
@@ -131,6 +163,7 @@ class BeforeAfterNode(Node):
 
     async def run(self, ctx: NodeContext) -> Outcome:
         offsets: dict[str, int] = {}
+        contacts: dict[tuple[str, str, str], _Contact] = {}
         sent = 0
         while await ctx.wait_for_run_permission():
             operators = {p.node for p in ctx.peers() if p.type == "robot_agent" and p.state != "ended"}
@@ -145,7 +178,7 @@ class BeforeAfterNode(Node):
                 assert action.node is not None
                 ref = Ref(producer=ctx.node_id, producer_instance=ctx.instance_id, folder="comparisons", key=action.id)
                 output = ctx.ref_dir(ref) / "comparison.png"
-                text, data = await asyncio.to_thread(_compare, ctx.session_dir, pair, output)
+                text, data = await asyncio.to_thread(_compare, ctx.session_dir, pair, output, contacts)
                 try:
                     await ctx.send_message(action.node, text=text, data=data, refs=[ref] if output.is_file() else [])
                 except NodeError:
