@@ -195,7 +195,7 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
             xs, ys = [x for x, _ in points], [y for _, y in points]
             if max(xs) < 0 or min(xs) >= size[0] or max(ys) < 0 or min(ys) >= size[1]:
                 outside.append(index)
-            _annotate(draw, annotation, points)
+            draw_annotation(draw, annotation, points)
         entry: dict[str, Any] = {
             "source": relative_path(root, source),
             "source_size": [width, height],
@@ -239,8 +239,8 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
 TOOLS: list[Tool] = [image_process]
 
 
-def _annotate(draw: ImageDraw.ImageDraw, annotation: Annotation, points: list[tuple[float, float]]) -> None:
-    """Draw `annotation` at `points`, its points in the panel's pixels."""
+def draw_annotation(draw: ImageDraw.ImageDraw, annotation: Annotation, points: list[tuple[float, float]]) -> None:
+    """Draw `annotation` at `points`, in the image's own pixels."""
     color = annotation.color
     match annotation.kind:
         case "point":
