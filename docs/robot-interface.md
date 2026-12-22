@@ -1,5 +1,7 @@
 # 机器人底层接口（设计草案）
 
+2026-12-21：为异步动作对比增加动作发送者 `sender` 与 `obs/<拍号>/execution.json`。后者只记同一本体在该次执行中完成或失败的命令，保留动作前的实际快照拍号。在状态文件发布前写完。驱动接口、动作参数和调度顺序不变。见 2.2 与 [动作前后对比](before-after.md)。
+
 2026-12-04：RoboDojo 规划的路径避开头部相机看到的东西（6.2）。以前 cuRobo 的碰撞世界里只有桌子，模型只到手腕：起点终点都在牌上方 10 cm，路径中途照样沉下去扫过一排立着的麻将牌（make_kong v1、v2 各一次）。现在每次规划前，驱动用这一拍头部相机的深度建 2 cm 的方块（12 cm 以下的格子从桌面填实），去掉手臂自己（碰撞球 2 cm 内）和起点姿态碰到的、目标抓取点 6 cm 内的方块，和桌子一起交给规划器（路径和逆运动学两边）；工具连杆上多 128 个球位，放手指（按夹爪网格和读数）和夹着的东西（夹爪按指令合上、读数大于合空时，抓取点 8 cm 内的点）。RoboDojo 建规划器时给碰撞缓存留 4000 个方块。Isaac 自带的 warp 1.8.2 跑 cuRobo 的碰撞核函数，场景里不止桌子就非法访问内存，驱动在 Isaac 启动前先导入环境里装的 warp（1.11）。找不到路径的原因改成说明会撞到桌子或桌上的东西。仿真复现两次扫牌：原来碰动 2 张、推开 10 张，现在 0 张（一次绕开，一次报无路径）；每次规划多 1.4～2.9 s。试验在 `/data/yuqingchi/tmp/emerge-obstacle/`。
 
 2026-12-04：RoboDojo 的 `stay` 多一个可选参数 `steps`（整数，至少 1，默认 1）：臂停在上一次的指令上走这么多拍，其间场景照常往前走，用来等场景里的事发生（比如 make_kong 等对手出牌），不用一拍一拍地调。说明里写明一般不填、只在等场景里的事时才填，每拍都算进任务的步数上限（RoboDojo 各任务 200 到不到 2000 步）。`steps` 不是至少 1 的整数时动作被拒（6.2）。
@@ -86,6 +88,7 @@ workspace/
           state.json             最新的本体状态
           observation.json       最新的观测
           obs/<拍号>/             每一拍的 state.json、observation.json、各相机的 .jpg，和测深度的相机的 _depth.npz
+                                 完整执行结束时另有 execution.json
 ```
 
 - 文件里出现的路径（比如图像和深度文件的路径）一律相对对话文件夹，和 2.0 的约定一样，主 agent 拿到就能用 `read_file` 打开；`RobotClient.read_observation` 交出去时换成绝对路径（第 5 节）。
@@ -101,7 +104,7 @@ workspace/
 {
   "left_arm": {
     "holder": {"run": "R3", "node": "A"},
-    "action": {"id": "a3f9c2e17b04", "run": "R3", "action_type": "...", "parameters": {},
+    "action": {"id": "a3f9c2e17b04", "run": "R3", "sender": "A", "action_type": "...", "parameters": {},
                "status": "running", "started_at": "2026-11-04T10:00:01.000Z"}
   }
 }
@@ -112,6 +115,7 @@ workspace/
 | 字段 | 谁写 | 说明 |
 |---|---|---|
 | `id` | 节点 | 动作编号 |
+| `sender` | 客户端 | 发动作时的节点名，与是否占臂无关。缺失时不推断发送者。 |
 | `run` | 节点 | 发这个动作的节点属于哪个 run（`ctx.run_id`） |
 | `action_type`、`parameters` | 节点 | 动作类型和参数，由驱动定义 |
 | `status` | 底层 | `pending` → `running` → `completed` / `failed` |
@@ -754,6 +758,10 @@ class RobotClient:
         动作只说做什么，走几拍由驱动算。返回 {臂: 动作 id}。
         只要有一条臂或动作类型不是这个本体的（抛 BodyViolation）、还有本 run 没结束的动作（抛 ArmBusy），
         或者被本 run 别的节点占着（抛 ArmHeld），这一次就一个动作都不写。别的 run 留下的没结束的动作会被顶掉。"""
+
+    def read_execution(self, tick: int) -> dict | None:
+        """已发布拍号对应的执行记录。before_tick 指向开始前的快照，actions 按臂记录动作。
+        初始快照、中途停止和原先没有该记录的快照返回 None。"""
 
     def read_action(self, arm: str) -> dict | None:
         """这条臂当前的动作（或最近做完的那个），包括状态、结果等。没有过动作时返回 None。

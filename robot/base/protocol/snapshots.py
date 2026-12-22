@@ -15,6 +15,7 @@ order readers can rely on:
 
     1. obs/<tick>/<camera>.jpg        the images and depth images, written while the snapshot is taken
        obs/<tick>/<camera>_depth.npz
+       obs/<tick>/execution.json     preceding snapshot tick and this body's commands on a completed execution
     2. obs/<tick>/state.json          the two halves, kept under the tick
        obs/<tick>/observation.json
     3. observation.json               the latest observation

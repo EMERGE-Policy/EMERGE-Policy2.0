@@ -1,0 +1,16 @@
+{
+  "format": "emerge.graph-spec/v1",
+  "nodes": {
+    "pick": {
+      "type": "robot_agent",
+      "description": "Observe the block during the requested grasp.",
+      "params": {"body": "left", "task": "Grasp the marked block with left_arm and check if it lifts."}
+    },
+    "review": {
+      "type": "before_after",
+      "description": "Compare consecutive snapshots and return evidence.",
+      "params": {"body": "left"},
+      "connected": ["pick"]
+    }
+  }
+}

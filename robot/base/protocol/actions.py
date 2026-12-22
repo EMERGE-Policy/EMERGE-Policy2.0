@@ -3,7 +3,7 @@
     {
       "left_arm": {
         "holder": {"run": "...", "node": "..."} | null,
-        "action": {"id", "run", "action_type", "parameters", "status", ...} | null
+        "action": {"id", "run", "sender", "action_type", "parameters", "status", ...} | null
       },
       ...
     }
@@ -98,7 +98,7 @@ class Holder:
 class Action:
     """One action asked of one arm, and how it went.
 
-    The node that sends it gives `run`, `action_type` and `parameters`: what the arm is to do, never for how
+    The node that sends it gives `run`, `sender`, `action_type` and `parameters`: what the arm is to do, never for how
     many ticks, which is the driver's to work out. The simulation fills in the rest as the action starts and
     ends. Its JSON form is every field that is set, in this order; a key it does not know is ignored on reading.
     """
@@ -112,6 +112,8 @@ class Action:
     result: str | None = None
     finished_at: str | None = None
     duration_ms: int | None = None
+    # An arm need not be held to send an action. Its holder cannot tell who sent it.
+    sender: str | None = None
 
     def __post_init__(self) -> None:
         # A status read from a file becomes a Status.

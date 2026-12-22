@@ -27,6 +27,10 @@
   started yet: the message waits for it. A connection is written in the `connected` list of either node in the
   graph file; a node that has ended cannot change, so a connection to it is written on the new node.
 
+For automatic feedback on motion or a grasp, place a before_after node on the same body as the
+robot_agent and connect them at the start of the stage. It sends the operator a comparison after each
+action without a request. Contact and motion near the gripper alone cannot identify a held object.
+
 ## Drawing a stage
 
 1. **Know the scene first**: the bodies, where each one is, what their cameras show, where the objects of the

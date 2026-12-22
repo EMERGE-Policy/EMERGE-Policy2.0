@@ -73,10 +73,10 @@ from typing import Any
 import numpy as np
 
 from robot.base.protocol import snapshots
-from robot.base.protocol.actions import Action, ActionFile, Arm, Status
+from robot.base.protocol.actions import Action, ActionFile, Arm, Status, status_of
 from robot.base.protocol.fileio import write_json
 from robot.base.protocol.frames import pose_to_world
-from robot.base.protocol.paths import body_dir, body_path, gripper_dir, history_path, robot_dir, scene_path
+from robot.base.protocol.paths import body_dir, body_path, execution_path, gripper_dir, history_path, robot_dir, scene_path
 from robot.base.simulation.capture import cut, take, take_images
 from robot.base.simulation.driver import RobotDriver
 from robot.base.simulation.recorder import Recorder
@@ -338,7 +338,7 @@ class _Simulation:
                         self._finish(arm, action, result)
                         logger.info("tick %d: %s action %s %s: %s", tick, arm, action.id, action.status, result)
 
-            self._publish_snapshot(then=end)
+            self._publish_snapshot(ended, then=end)
         self._save_scene()
         return True
 
@@ -391,13 +391,32 @@ class _Simulation:
 
     # -- what every tick and every ending goes through ----------------------------------
 
-    def _publish_snapshot(self, then: Callable[[], None] | None = None) -> None:
+    def _publish_snapshot(
+        self, ended: dict[str, tuple[str, str]] | None = None, then: Callable[[], None] | None = None
+    ) -> None:
         """Take this tick's snapshot now and hand it to the writer; `then` runs once its files are in place."""
         moment = take(self.driver, self.manifest, self.tick)
-        self.published = self.tick
-        self.writer.snapshot(lambda: snapshots.publish_all(self.folder, cut(
-            moment, self.manifest, folder=self.folder, session_dir=self.session_dir,
-            jpeg_quality=self.jpeg_quality), moment.episode), then)
+        before, self.published = self.published, self.tick
+        # Keep the command in body coordinates, even for arms that finished early. Never attach a
+        # replacement action to the old execution, or expose another body's commands.
+        receipts: dict[str, dict[str, Any]] = {name: {} for name in self.folders}
+        for action_id, (arm, result) in (ended or {}).items():
+            action = self.seen.get(arm)
+            if action is not None and action.id == action_id:
+                receipts[self.manifest.body_of_arm(arm).name][arm] = {
+                    "id": action_id, "run": action.run, "sender": action.sender, "status": status_of(result),
+                    "action_type": action.action_type, "parameters": action.parameters,
+                }
+
+        def write() -> None:
+            views = cut(moment, self.manifest, folder=self.folder, session_dir=self.session_dir,
+                        jpeg_quality=self.jpeg_quality)
+            if ended and before is not None:
+                for body, folder in self.folders.items():
+                    write_json(execution_path(folder, moment.tick), {"before_tick": before, "actions": receipts[body]})
+            snapshots.publish_all(self.folder, views, moment.episode)
+
+        self.writer.snapshot(write, then)
 
     def _record(self) -> None:
         """Add this tick's images to the videos, when recording: asked of the driver now, as the world stands
