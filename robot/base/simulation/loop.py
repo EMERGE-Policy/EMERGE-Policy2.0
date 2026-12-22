@@ -30,7 +30,7 @@ simulation stopped by an error or Ctrl+C publishes nothing more.
 
 **History.** action.json keeps each arm's current action only, so a tick reads it in the same time however
 long the conversation runs. Every action that ends, however it ends, is added once to its body's
-history.jsonl, for debugging; nodes do not read it.
+history.jsonl. When both endpoints have snapshots, the history names their ticks for comparison.
 
 **Keeping bodies apart.** Every round the simulation checks each body's action.json again against the
 manifest, in case a file was written without a client: an arm the body does not own is dropped, an action type
@@ -188,8 +188,8 @@ class _Simulation:
         self.published: int | None = None
         # The run being served; None until one shows up.
         self.run_id: str | None = None
-        # When each running action started (time.monotonic()), for its duration.
-        self.started: dict[str, float] = {}
+        # Per running action: start time for its duration, and the snapshot at its start, if any.
+        self.started: dict[str, tuple[float, int | None]] = {}
         # Each arm's unfinished action as last seen, by arm: one that is gone the next time was replaced
         # (by another run's node) and ends in history.jsonl all the same.
         self.seen: dict[str, Action] = {}
@@ -290,7 +290,10 @@ class _Simulation:
             for action in actions.values():
                 if action.status == Status.PENDING:
                     action.start()
-                    self.started[action.id] = time.monotonic()
+                    # A new run can replace an action mid-motion. The last snapshot then predates this
+                    # action and would attribute part of the previous run's motion to its replacement.
+                    before = self.tick if self.published == self.tick else None
+                    self.started[action.id] = time.monotonic(), before
             execution = {}
             for arm, action in actions.items():
                 # Poses come in the body's frame; the driver works in the world's. Anything that is not a pose
@@ -335,7 +338,7 @@ class _Simulation:
                         for other in self.manifest.arms:
                             if other not in self.manifest.body(body).arms:
                                 result = result.replace(other, "another arm")
-                        self._finish(arm, action, result)
+                        self._finish(arm, action, result, after_tick=tick)
                         logger.info("tick %d: %s action %s %s: %s", tick, arm, action.id, action.status, result)
 
             self._publish_snapshot(then=end)
@@ -418,13 +421,16 @@ class _Simulation:
             logger.exception("saving the scene at tick %d failed; robot/scene keeps the previous one", self.tick)
             temporary.unlink(missing_ok=True)
 
-    def _finish(self, arm: str, action: Action, result: str) -> None:
+    def _finish(self, arm: str, action: Action, result: str, *, after_tick: int | None = None) -> None:
         """End `arm`'s `action` with `result`, and add it to its body's history.jsonl: every action that ends
         goes through here, once."""
-        started = self.started.pop(action.id, None)
+        started, before_tick = self.started.pop(action.id, (None, None))
         action.end(result, None if started is None else round((time.monotonic() - started) * 1000))
         self.seen.pop(arm, None)
         # Only this process adds to history.jsonl, and only adds lines: no lock.
         history = history_path(self.folders[self.manifest.body_of_arm(arm).name])
+        record = {"arm": arm, **action.to_json()}
+        if before_tick is not None and after_tick is not None:
+            record.update(before_tick=before_tick, after_tick=after_tick)
         with history.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"arm": arm, **action.to_json()}, ensure_ascii=False) + "\n")
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
