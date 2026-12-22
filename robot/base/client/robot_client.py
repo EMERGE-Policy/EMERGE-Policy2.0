@@ -45,7 +45,9 @@ import numpy as np
 from robot.base.errors import ArmBusy, ArmHeld, BodyViolation, RobotError
 from robot.base.protocol.actions import Action, ActionFile, Arm, Holder, new_id
 from robot.base.protocol.fileio import read_json
-from robot.base.protocol.paths import body_dir, body_path, observation_path, robot_dir, snapshot_tick, state_path
+from robot.base.protocol.paths import (
+    body_dir, body_path, history_dir, observation_path, robot_dir, snapshot_actions_path, snapshot_tick, state_path,
+)
 
 # How far around a located pixel, in pixels, the nearest and farthest depth are looked for.
 EDGE_RADIUS = 3
@@ -178,6 +180,19 @@ class RobotClient:
             })
         return {"camera": camera, "points": points}
 
+    def snapshot_actions_since(self, tick: int) -> tuple[int, list[dict[str, Any]]]:
+        """Latest published tick and executed actions by arm, in publication order after tick.
+
+        A state marks its tick complete. Multiple simulation ticks can separate two published snapshots.
+        """
+        latest = self.read_state()
+        if latest is None or latest["tick"] <= tick:
+            return tick, []
+        ticks = sorted(int(p.name) for p in history_dir(self.folder).iterdir()
+                       if p.name.isdigit() and tick < int(p.name) <= latest["tick"])
+        records = [record for t in ticks if (record := read_json(snapshot_actions_path(self.folder, t))) is not None]
+        return latest["tick"], records
+
     def read_action(self, arm: str) -> dict[str, Any] | None:
         """The arm's current action, or the last one it did, with its status and result; None when it has had none.
 
@@ -246,7 +261,7 @@ class RobotClient:
                 self._refuse_if_held(arm, entry)
                 self._refuse_if_busy(arm, entry)
                 ids[arm] = new_id()
-                entry.action = Action(id=ids[arm], run=self.run, action_type=action["action_type"],
+                entry.action = Action(id=ids[arm], run=self.run, node=self.node, action_type=action["action_type"],
                                       parameters=dict(action.get("parameters", {})))
         return ids
 

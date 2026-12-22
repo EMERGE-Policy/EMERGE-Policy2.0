@@ -76,7 +76,9 @@ from robot.base.protocol import snapshots
 from robot.base.protocol.actions import Action, ActionFile, Arm, Status
 from robot.base.protocol.fileio import write_json
 from robot.base.protocol.frames import pose_to_world
-from robot.base.protocol.paths import body_dir, body_path, gripper_dir, history_path, robot_dir, scene_path
+from robot.base.protocol.paths import (
+    body_dir, body_path, gripper_dir, history_path, robot_dir, scene_path, snapshot_actions_path,
+)
 from robot.base.simulation.capture import cut, take, take_images
 from robot.base.simulation.driver import RobotDriver
 from robot.base.simulation.recorder import Recorder
@@ -338,7 +340,19 @@ class _Simulation:
                         self._finish(arm, action, result)
                         logger.info("tick %d: %s action %s %s: %s", tick, arm, action.id, action.status, result)
 
-            self._publish_snapshot(then=end)
+            # Capture the sender before another action can overwrite action.json. Include only the
+            # actions in this execution, even when one arm finished several ticks before the others.
+            records: dict[str, dict[str, Any]] = {}
+            for action_id, (arm, _) in ended.items():
+                action = self.seen.get(arm)
+                if action is None or action.id != action_id or action.node is None:
+                    continue
+                body = self.manifest.body_of_arm(arm).name
+                records.setdefault(body, {})[arm] = {
+                    "id": action.id, "run": action.run, "node": action.node,
+                    "action_type": action.action_type, "parameters": action.parameters,
+                }
+            self._publish_snapshot(then=end, actions=records)
         self._save_scene()
         return True
 
@@ -391,13 +405,28 @@ class _Simulation:
 
     # -- what every tick and every ending goes through ----------------------------------
 
-    def _publish_snapshot(self, then: Callable[[], None] | None = None) -> None:
+    def _publish_snapshot(
+        self, then: Callable[[], None] | None = None, actions: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         """Take this tick's snapshot now and hand it to the writer; `then` runs once its files are in place."""
         moment = take(self.driver, self.manifest, self.tick)
+        previous = self.published
         self.published = self.tick
-        self.writer.snapshot(lambda: snapshots.publish_all(self.folder, cut(
-            moment, self.manifest, folder=self.folder, session_dir=self.session_dir,
-            jpeg_quality=self.jpeg_quality), moment.episode), then)
+
+        def publish() -> None:
+            if actions:
+                for body, by_arm in actions.items():
+                    try:
+                        write_json(snapshot_actions_path(self.folders[body], moment.tick),
+                                   {"before": previous, "after": moment.tick, "actions": by_arm})
+                    except OSError:
+                        # A comparison record must never prevent the action's state from being published.
+                        logger.exception("could not record actions for %s at tick %d", body, moment.tick)
+            snapshots.publish_all(self.folder, cut(
+                moment, self.manifest, folder=self.folder, session_dir=self.session_dir,
+                jpeg_quality=self.jpeg_quality), moment.episode)
+
+        self.writer.snapshot(publish, then)
 
     def _record(self) -> None:
         """Add this tick's images to the videos, when recording: asked of the driver now, as the world stands

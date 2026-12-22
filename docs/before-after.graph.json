@@ -1,0 +1,19 @@
+{
+  "format": "emerge.graph-spec/v1",
+  "nodes": {
+    "review": {
+      "type": "before_after",
+      "description": "Compare the left arm's snapshots and report to its operator.",
+      "params": {"body": "left", "camera": "cam_head"},
+      "connected": ["pick"]
+    },
+    "pick": {
+      "type": "robot_agent",
+      "description": "Check the left gripper in simulation.",
+      "params": {
+        "body": "left",
+        "task": "In simulation only, with the left arm clear and empty, open its gripper and check the reading. Keep the arm in place. If not clear or empty, stop without acting."
+      }
+    }
+  }
+}

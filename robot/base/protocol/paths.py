@@ -25,6 +25,7 @@ own, and a node of a body reads and writes only there:
         state.json                  the latest state of its arms                     simulation
         observation.json            the latest observation of its cameras            simulation
         obs/<tick>/state.json       the state of that tick, kept                     simulation
+        obs/<tick>/actions.json     the actions that led to this snapshot, if any    simulation
         obs/<tick>/observation.json the observation of that tick, kept               simulation
         obs/<tick>/<camera>.jpg     that tick's images                               simulation
         obs/<tick>/<camera>_depth.npz
@@ -90,6 +91,10 @@ def history_path(folder: Path) -> Path:
 
 
 # -- snapshots ------------------------------------------------------------------------
+
+
+def snapshot_actions_path(folder: Path, tick: int) -> Path:
+    return tick_dir(folder, tick) / "actions.json"
 
 
 def state_path(folder: Path, tick: int | None = None) -> Path:

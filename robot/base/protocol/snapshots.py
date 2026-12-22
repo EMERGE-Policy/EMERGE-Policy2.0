@@ -13,7 +13,8 @@ simulation needs to bring the world back. Nodes never see it.)
 A snapshot is published once and never changed, so nothing here takes a lock. Its files are written in an
 order readers can rely on:
 
-    1. obs/<tick>/<camera>.jpg        the images and depth images, written while the snapshot is taken
+    1. obs/<tick>/actions.json        for an execution, its previous tick and this body's commands with senders
+       obs/<tick>/<camera>.jpg        the images and depth images, written while the snapshot is taken
        obs/<tick>/<camera>_depth.npz
     2. obs/<tick>/state.json          the two halves, kept under the tick
        obs/<tick>/observation.json
