@@ -45,7 +45,9 @@ import numpy as np
 from robot.base.errors import ArmBusy, ArmHeld, BodyViolation, RobotError
 from robot.base.protocol.actions import Action, ActionFile, Arm, Holder, new_id
 from robot.base.protocol.fileio import read_json
-from robot.base.protocol.paths import body_dir, body_path, observation_path, robot_dir, snapshot_tick, state_path
+from robot.base.protocol.paths import (
+    body_dir, body_path, execution_path, observation_path, robot_dir, snapshot_tick, state_path,
+)
 
 # How far around a located pixel, in pixels, the nearest and farthest depth are looked for.
 EDGE_RADIUS = 3
@@ -178,6 +180,14 @@ class RobotClient:
             })
         return {"camera": camera, "points": points}
 
+    def read_execution(self, tick: int) -> dict[str, Any] | None:
+        """The execution that ended at this published tick, or None on an initial or interrupted snapshot.
+
+        `before_tick` names the snapshot it started on. `actions` gives this body's participating arms only,
+        each with id, run, sender, action_type, parameters in the body's frame, and final status.
+        """
+        return read_json(execution_path(self.folder, tick))
+
     def read_action(self, arm: str) -> dict[str, Any] | None:
         """The arm's current action, or the last one it did, with its status and result; None when it has had none.
 
@@ -246,7 +256,7 @@ class RobotClient:
                 self._refuse_if_held(arm, entry)
                 self._refuse_if_busy(arm, entry)
                 ids[arm] = new_id()
-                entry.action = Action(id=ids[arm], run=self.run, action_type=action["action_type"],
+                entry.action = Action(id=ids[arm], run=self.run, sender=self.node, action_type=action["action_type"],
                                       parameters=dict(action.get("parameters", {})))
         return ids
 

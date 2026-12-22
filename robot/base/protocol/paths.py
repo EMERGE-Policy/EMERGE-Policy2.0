@@ -26,6 +26,7 @@ own, and a node of a body reads and writes only there:
         observation.json            the latest observation of its cameras            simulation
         obs/<tick>/state.json       the state of that tick, kept                     simulation
         obs/<tick>/observation.json the observation of that tick, kept               simulation
+        obs/<tick>/execution.json   preceding tick and actions ending here           simulation
         obs/<tick>/<camera>.jpg     that tick's images                               simulation
         obs/<tick>/<camera>_depth.npz
                                     that tick's depth images, of cameras with depth  simulation
@@ -100,6 +101,11 @@ def state_path(folder: Path, tick: int | None = None) -> Path:
 def observation_path(folder: Path, tick: int | None = None) -> Path:
     """observation.json, the latest observation; or, given `tick`, the observation kept for it."""
     return folder / "observation.json" if tick is None else tick_dir(folder, tick) / "observation.json"
+
+
+def execution_path(folder: Path, tick: int) -> Path:
+    """Actions of this body that produced this snapshot. Absent at the start of a simulation."""
+    return tick_dir(folder, tick) / "execution.json"
 
 
 def image_path(folder: Path, tick: int, camera: str) -> Path:
