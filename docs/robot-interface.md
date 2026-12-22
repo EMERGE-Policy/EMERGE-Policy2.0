@@ -1,5 +1,7 @@
 # 机器人底层接口（设计草案）
 
+动作前后对比更新：动作记录增加可选的发送节点 `node`。执行结束时，底层把本体有发送者的动作写入 `obs/<拍号>/actions.json`，供对比节点按拍号读取（2.2、第 5 节）。驱动接口不变。
+
 2026-12-04：RoboDojo 规划的路径避开头部相机看到的东西（6.2）。以前 cuRobo 的碰撞世界里只有桌子，模型只到手腕：起点终点都在牌上方 10 cm，路径中途照样沉下去扫过一排立着的麻将牌（make_kong v1、v2 各一次）。现在每次规划前，驱动用这一拍头部相机的深度建 2 cm 的方块（12 cm 以下的格子从桌面填实），去掉手臂自己（碰撞球 2 cm 内）和起点姿态碰到的、目标抓取点 6 cm 内的方块，和桌子一起交给规划器（路径和逆运动学两边）；工具连杆上多 128 个球位，放手指（按夹爪网格和读数）和夹着的东西（夹爪按指令合上、读数大于合空时，抓取点 8 cm 内的点）。RoboDojo 建规划器时给碰撞缓存留 4000 个方块。Isaac 自带的 warp 1.8.2 跑 cuRobo 的碰撞核函数，场景里不止桌子就非法访问内存，驱动在 Isaac 启动前先导入环境里装的 warp（1.11）。找不到路径的原因改成说明会撞到桌子或桌上的东西。仿真复现两次扫牌：原来碰动 2 张、推开 10 张，现在 0 张（一次绕开，一次报无路径）；每次规划多 1.4～2.9 s。试验在 `/data/yuqingchi/tmp/emerge-obstacle/`。
 
 2026-12-04：RoboDojo 的 `stay` 多一个可选参数 `steps`（整数，至少 1，默认 1）：臂停在上一次的指令上走这么多拍，其间场景照常往前走，用来等场景里的事发生（比如 make_kong 等对手出牌），不用一拍一拍地调。说明里写明一般不填、只在等场景里的事时才填，每拍都算进任务的步数上限（RoboDojo 各任务 200 到不到 2000 步）。`steps` 不是至少 1 的整数时动作被拒（6.2）。
@@ -101,7 +103,7 @@ workspace/
 {
   "left_arm": {
     "holder": {"run": "R3", "node": "A"},
-    "action": {"id": "a3f9c2e17b04", "run": "R3", "action_type": "...", "parameters": {},
+    "action": {"id": "a3f9c2e17b04", "run": "R3", "node": "A", "action_type": "...", "parameters": {},
                "status": "running", "started_at": "2026-11-04T10:00:01.000Z"}
   }
 }
@@ -113,6 +115,7 @@ workspace/
 |---|---|---|
 | `id` | 节点 | 动作编号 |
 | `run` | 节点 | 发这个动作的节点属于哪个 run（`ctx.run_id`） |
+| `node` | 节点 | 实际发送者（`ctx.node_id`），与是否持有机械臂无关。旧记录可以没有此字段 |
 | `action_type`、`parameters` | 节点 | 动作类型和参数，由驱动定义 |
 | `status` | 底层 | `pending` → `running` → `completed` / `failed` |
 | `result` | 底层 | 一句人能读懂的话，由驱动给出 |
@@ -125,6 +128,8 @@ workspace/
 - **被取代**：节点可以用新动作顶掉别的 run 留下、还没结束的动作。底层记得上一轮看到的未结束动作，发现它不见了，就在 `history.jsonl` 里记一行 "Failed: replaced by another action."，历史不会漏。
 - **换 run**：同一个对话里，主 agent 结束一个 run、再开一个新的，场景和拍号都接着用。上一个 run 的节点已经停了，它留下的 holder 和没做完的动作不能留给新 run：别的 run 占着的臂，对新 run 的节点来说算没人占；底层一看到新 run 的请求，就把旧 run 的 holder 清掉，把它没做完的动作记为 failed，结果写 "Failed: run ended."。
 - **加锁**：两边写这个文件都要加锁，写完后整体替换。
+
+执行结束的快照在发布 `state.json` 前写入 `obs/<拍号>/actions.json`。其中 `before` 是执行前最近一次发布的拍号，`after` 是本次快照拍号，两者可以相差多拍。`actions` 按臂记录 `id`、`run`、`node`、`action_type`、`parameters`。只有本体在本次执行中有带发送者的动作时才写。动作是否成功仍以动作结果和观测为准。
 
 ### 2.3 state.json（本体状态）
 
@@ -754,6 +759,9 @@ class RobotClient:
         动作只说做什么，走几拍由驱动算。返回 {臂: 动作 id}。
         只要有一条臂或动作类型不是这个本体的（抛 BodyViolation）、还有本 run 没结束的动作（抛 ArmBusy），
         或者被本 run 别的节点占着（抛 ArmHeld），这一次就一个动作都不写。别的 run 留下的没结束的动作会被顶掉。"""
+
+    def snapshot_actions_since(self, tick: int) -> tuple[int, list[dict[str, Any]]]:
+        """返回最新已发布的拍号和 tick 之后按拍号排列的本体动作记录，供下次从返回的拍号继续读。"""
 
     def read_action(self, arm: str) -> dict | None:
         """这条臂当前的动作（或最近做完的那个），包括状态、结果等。没有过动作时返回 None。

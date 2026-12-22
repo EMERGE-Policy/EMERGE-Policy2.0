@@ -26,6 +26,9 @@
   before it, and before ending, the one before hands it what it found, even if the one taking over has not
   started yet: the message waits for it. A connection is written in the `connected` list of either node in the
   graph file; a node that has ended cannot change, so a connection to it is written on the new node.
+- For automatic action feedback, start a `before_after` node alongside a `robot_agent` on the same body
+  and connect them. Use a fixed camera such as `cam_head`. The comparison goes back to the sender of each
+  new action without a request. A moving patch can include the fingers, so it cannot establish a grasp alone.
 
 ## Drawing a stage
 
