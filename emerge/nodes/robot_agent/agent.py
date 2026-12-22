@@ -52,7 +52,7 @@ from emerge.graph.node import MAIN_AGENT_ID, NodeContext, Outcome
 from emerge.graph.messages import Peer
 from emerge.models.types import Message
 from emerge.nodes.deps import NodeAgentDeps
-from emerge.nodes.robot_agent.tools import finish, main_agent, nodes
+from emerge.nodes.robot_agent.tools import finish, main_agent, nodes, programs
 from emerge.tools_library import robot as library_robot
 from emerge.tools_library.files import IMAGE_SUFFIXES
 from emerge.tools_library.memory import make_task_memory_tools
@@ -81,6 +81,7 @@ class RobotAgent:
                 *library_robot.TOOLS,
                 *([use_skill] if use_skill is not None else []),
                 *make_task_memory_tools(task_memory),
+                *programs.TOOLS,
                 *nodes.TOOLS,
                 *main_agent.TOOLS,
                 *finish.TOOLS,

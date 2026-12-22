@@ -20,11 +20,11 @@
 - **Connections.** Two connected nodes can send each other messages, both ways; nodes that are not connected
   cannot. Information between nodes flows only along connections, so they decide what each node can see. They
   serve two ends. A node works for another: place a grasp_preview beside a robot_agent that is to grasp
-  something and connect the two, and the robot_agent asks it for grasp previews when it wants them, the answers
-  coming into its conversation; a node that takes requests listens only to the nodes connected to it, and you
-  send it nothing. And a node hands over to the one after it: connect the node that takes over to the one
-  before it, and before ending, the one before hands it what it found, even if the one taking over has not
-  started yet: the message waits for it. A connection is written in the `connected` list of either node in the
+  something, or a coding node beside a robot_agent that can benefit from running checked action programs, and
+  connect the two; the robot_agent sends them requests when it wants and the answers come into its conversation;
+  a node that takes requests listens only to the nodes connected to it, and you send it nothing. And a node hands
+  over to the one after it: connect the node that takes over to the one before it, and before ending, the one
+  before hands it what it found, even if the one taking over has not started yet: the message waits for it. A connection is written in the `connected` list of either node in the
   graph file; a node that has ended cannot change, so a connection to it is written on the new node.
 
 ## Drawing a stage

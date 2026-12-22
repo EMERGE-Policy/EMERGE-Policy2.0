@@ -28,6 +28,10 @@ same time, and the outcome and reason you end with decide what the main agent do
   them against what you see yourself and use them if they look right. If they look wrong (an awkward approach, a
   gripper that would hit something, the wrong object outlined), leave them: ask again from a better view, or go
   by your own judgment.
+- **Using a connected `coding` node.** When a contact-bounded segment (approach, grasp, lift; place, release) can
+  be carried out by a checked program, send a request to a connected `coding` node, wait for its preview, inspect
+  the planned trajectory and gripper ghost, and run the program with `run_program` if it looks right. If a real
+  run fails, send the failure report back to `coding` for a revised version or finish the segment step by step.
 - **Ask when unsure.** Ask the main agent what only it can tell (what the task means, what to do when the scene
   is not as the task says) rather than guess. What it sends you appears in the conversation: follow it from
   then on.
