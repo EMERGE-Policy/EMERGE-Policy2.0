@@ -3,7 +3,7 @@
     {
       "left_arm": {
         "holder": {"run": "...", "node": "..."} | null,
-        "action": {"id", "run", "action_type", "parameters", "status", ...} | null
+        "action": {"id", "run", "action_type", "node", "parameters", "status", ...} | null
       },
       ...
     }
@@ -98,14 +98,17 @@ class Holder:
 class Action:
     """One action asked of one arm, and how it went.
 
-    The node that sends it gives `run`, `action_type` and `parameters`: what the arm is to do, never for how
-    many ticks, which is the driver's to work out. The simulation fills in the rest as the action starts and
-    ends. Its JSON form is every field that is set, in this order; a key it does not know is ignored on reading.
+    The node that sends it gives `run`, `action_type`, `node` and `parameters`: what the arm is to do, never for
+    how many ticks, which is the driver's to work out, and who sent it, so that whoever reviews an action knows
+    whose it was. The simulation fills in the rest as the action starts and ends. Its JSON form is every field
+    that is set, in this order; a key it does not know is ignored on reading.
     """
 
     id: str
     run: str
     action_type: str
+    # The node of `run` that sent it; None in an action.json written before actions named their sender.
+    node: str | None = None
     parameters: dict[str, Any] = field(default_factory=dict)
     status: Status = Status.PENDING
     started_at: str | None = None

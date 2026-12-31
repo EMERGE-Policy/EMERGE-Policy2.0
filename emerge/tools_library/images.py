@@ -18,6 +18,9 @@ What it writes goes to `images/<tick>/<node_id>-<time>-<random>.png` in the conv
 another call's image. Camera sources get their tick from their snapshot path; processed sources inherit the
 tick of their images folder. A composite goes under the newest source tick, or `unassigned` when no source
 has one. The tick is that of the sources, not of the world when this tool runs.
+
+`compose` makes the same image without saving it, for a node that draws on the conversation's images and keeps
+what it draws where its messages refer to it (the action_review node, in a ref of its own).
 """
 
 from __future__ import annotations
@@ -26,7 +29,7 @@ import json
 import math
 import uuid
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from PIL import Image, ImageColor, ImageDraw, ImageFont, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -37,6 +40,9 @@ from emerge.exceptions import ToolError
 from emerge.tools_library import LibraryDeps
 from emerge.tools_library.files import relative_path, resolve_path
 from robot.base.protocol.paths import body_dir, robot_dir, snapshot_tick
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # The longest side, in pixels, of a panel after scaling and of the whole result.
 MAX_SIDE = 4096
@@ -145,6 +151,32 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
         columns: How many panels a row of the grid holds; all of them in one row when left out.
     """
     root = ctx.deps.session_dir.resolve()
+    canvas, report = compose(root, panels, columns)
+    ticks: list[int] = []
+    for entry in report:
+        source = resolve_path(root, entry["source"])
+        tick = None
+        if source.is_relative_to(robot_dir(root)):
+            body = source.relative_to(robot_dir(root)).parts[0]
+            tick = snapshot_tick(body_dir(robot_dir(root), body), source)
+        elif source.parent.parent == root / "images" and source.parent.name.isdigit():
+            tick = int(source.parent.name)
+        if tick is not None:
+            ticks.append(tick)
+    directory = str(max(ticks)) if ticks else "unassigned"
+    name = f"{ctx.deps.node_id}-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}.png"
+    target = root / "images" / directory / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(target)
+    shown = relative_path(root, target)
+    result = {"image": shown, "size": list(canvas.size), "panels": report}
+    return ToolResult(content=json.dumps(result, ensure_ascii=False), images=[shown])
+
+
+def compose(root: Path, panels: list[Panel], columns: int | None = None) -> tuple[Image.Image, list[dict[str, Any]]]:
+    """The image `image_process` makes of `panels`, `columns` to a row, unsaved; and, for each panel, its source
+    (relative to `root`, the conversation's folder), size, crop, scale and offset in the image, its label, and the
+    annotations outside its crop. Raises ToolError for panels it cannot make, saying which and why."""
     if not panels:
         raise ToolError("panels is empty; give one panel per source image")
     columns = len(panels) if columns is None else columns
@@ -152,7 +184,6 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
         raise ToolError(f"columns is {columns}; it must be from 1 to {len(panels)}, the number of panels")
     done: list[Image.Image] = []
     report: list[dict[str, Any]] = []
-    ticks: list[int] = []
     for number, panel in enumerate(panels):
         source = resolve_path(root, panel.image)
         if not source.is_file():
@@ -163,14 +194,6 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
                 image = opened.convert("RGB")
         except UnidentifiedImageError:
             raise ToolError(f"panel {number}: {panel.image} is not an image") from None
-        tick = None
-        if source.is_relative_to(robot_dir(root)):
-            body = source.relative_to(robot_dir(root)).parts[0]
-            tick = snapshot_tick(body_dir(robot_dir(root), body), source)
-        elif source.parent.parent == root / "images" and source.parent.name.isdigit():
-            tick = int(source.parent.name)
-        if tick is not None:
-            ticks.append(tick)
         width, height = image.size
         left, top, right, bottom = panel.crop if panel.crop is not None else (0, 0, width, height)
         if not (0 <= left < right <= width and 0 <= top < bottom <= height):
@@ -226,14 +249,7 @@ def image_process(ctx: TurnContext[LibraryDeps], panels: list[Panel], columns: i
             _write(draw, (x + PADDING, y + PADDING), panel.label, "white")
         canvas.paste(image, (x, y + band))
         entry["offset"] = [x, y + band]
-    directory = str(max(ticks)) if ticks else "unassigned"
-    name = f"{ctx.deps.node_id}-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}.png"
-    target = root / "images" / directory / name
-    target.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(target)
-    shown = relative_path(root, target)
-    result = {"image": shown, "size": list(canvas.size), "panels": report}
-    return ToolResult(content=json.dumps(result, ensure_ascii=False), images=[shown])
+    return canvas, report
 
 
 TOOLS: list[Tool] = [image_process]

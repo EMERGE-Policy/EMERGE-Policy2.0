@@ -33,8 +33,10 @@ emerge/
   tools_library/   共享工具库，任何 agent 都能挑：robot.py、files.py（read_file、glob、grep）、images.py、compute.py、
                    memory.py（单任务 memory 的三个工具，按各 agent 自己的 memory 生成）
   nodes/           emerge 自带的节点类型，每个对话都注册：robot_agent/（操作本体的节点 Agent：node、agent、tools/、prompts/、skills/）、
-                   grasp_preview/（操作节点要时才算抓取、画在图上的普通代码节点：node、gripper）、
-                   verify/（只靠看判断场景里一件事成不成立：node、prompts/）；deps.py（节点里 agent 共用的 deps）
+                   grasp_preview/（操作节点要时才算抓取、画在图上的普通代码节点：node）、
+                   action_review/（操作节点每个动作结束后自己对比前后两拍、发回给它的普通代码节点：node、review）、
+                   verify/（只靠看判断场景里一件事成不成立：node、prompts/）；deps.py（节点里 agent 共用的 deps）、
+                   gripper.py（body.json 里的夹爪：查碰撞、画虚影、量两指间距，grasp_preview 和 action_review 共用）
   application.py cli.py   把上面组装成一个应用
   workspace_template/     新工作区整个复制它：config.json、AGENTS.md、USER.md、memory/（全局 memory：ego 动作的示例图和说明）
 robot/             机器人层，和 emerge 平级
@@ -108,7 +110,7 @@ checkpoints/       模型服务的权重，不进版本管理
 | 共享工具库的规矩 | `emerge/tools_library/__init__.py` 的模块 docstring |
 | 全局 memory 和单任务 memory | `emerge/agent/memory.py` 的模块 docstring，`references/architecture.md` 的 Memory 一节 |
 | 主 Agent 的提示词 | `emerge/agent/prompts/` |
-| emerge 自带节点（robot_agent、grasp_preview、verify）的组成和规矩 | `emerge/nodes/robot_agent/`、`emerge/nodes/grasp_preview/`、`emerge/nodes/verify/` 各模块的 docstring，提示词在各自的 `prompts/` |
+| emerge 自带节点（robot_agent、grasp_preview、action_review、verify）的组成和规矩 | `emerge/nodes/robot_agent/`、`emerge/nodes/grasp_preview/`、`emerge/nodes/action_review/`、`emerge/nodes/verify/` 各模块的 docstring，提示词在各自的 `prompts/` |
 | 模型服务的协议、启停、每个服务的输入输出格式 | `model_services/` 各模块的 docstring，`references/architecture.md` 的模型服务一节 |
 
 导读里的行号是按 2026-11-21 的代码写的，代码改动后会偏移，以当前代码为准。

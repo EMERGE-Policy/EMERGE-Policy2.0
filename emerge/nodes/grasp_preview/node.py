@@ -20,7 +20,7 @@ Answering one takes no model call of its own, two of the model services' (model_
        each other only the best stays, and the best CANDIDATES remain.
     4. Each is turned into the end effector's pose in the body's frame, the wrist camera's side up, with its
        pregrasp pose; and drawn on the camera's image, as it is: the gripper as a translucent blue ghost where it
-       would close (gripper.py), the target outlined.
+       would close (nodes/gripper.py), the target outlined.
 
 The answer is one message back to the node that asked: its text gives the poses, and its ref, under `previews` with
 the request's seq as key, holds the image. A request it cannot answer (an image that is not of the arm's wrist camera,
@@ -46,7 +46,7 @@ from robot.base.protocol.paths import snapshot_tick
 from emerge.exceptions import NodeError
 from emerge.graph.node import Node, NodeContext, Outcome
 from emerge.graph.messages import Ref
-from emerge.nodes.grasp_preview.gripper import Gripper
+from emerge.nodes.gripper import Gripper
 from emerge.tools_library import DECIMALS, rounded
 
 # How many grasps a preview shows at most.
