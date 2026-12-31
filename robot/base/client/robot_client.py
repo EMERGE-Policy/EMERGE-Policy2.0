@@ -246,7 +246,7 @@ class RobotClient:
                 self._refuse_if_held(arm, entry)
                 self._refuse_if_busy(arm, entry)
                 ids[arm] = new_id()
-                entry.action = Action(id=ids[arm], run=self.run, action_type=action["action_type"],
+                entry.action = Action(id=ids[arm], run=self.run, action_type=action["action_type"], node=self.node,
                                       parameters=dict(action.get("parameters", {})))
         return ids
 

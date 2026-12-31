@@ -1,5 +1,7 @@
 """An arm's gripper as its body.json describes it, at a pose: what it would run into, what it would close on, and
-where a camera would see it.
+where a camera would see it. The nodes that work with grippers share it: grasp_preview checks grasps with it and
+draws them, action_review measures how far apart the fingers are at a reading and leaves the grippers out of what
+changed in the scene.
 
 The parts are body.json's (`GripperPart`): meshes placed in the end effector's frame, the fingers moved by their
 `opening` to the opening asked for, 1 wide open as the gripper comes in to a grasp. The checks take each part as the
